@@ -1,0 +1,1154 @@
+import { cssColorToHex } from "./color.ts";
+import { PdfSource, toPngDataUrl } from "./pdf-render.ts";
+import type { PageBitmap, TextItem } from "./pdf-render.ts";
+import type { Component, Page, PdfDoc } from "./types.ts";
+import { blankPage, clampComponent, defaultComponent, rotatedSize, uid } from "./types.ts";
+import "./editor.css";
+
+export type Tool = "select" | "text" | "image" | "rect" | "highlight" | "whiteout" | "edittext";
+type Handle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+
+const HANDLES: Handle[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
+const GRID = 4;
+const DRAG_THRESHOLD = 4;
+const TOOL_KEYS: Record<string, Tool> = { v: "select", t: "text", i: "image", r: "rect", h: "highlight", w: "whiteout", e: "edittext" };
+
+function snap(value: number, enabled: boolean): number {
+  return enabled ? Math.round(value / GRID) * GRID : value;
+}
+
+export class PdfEditor {
+  doc: PdfDoc;
+  pageIndex = 0;
+  selectedId: string | null = null;
+  tool: Tool = "select";
+  zoom = 1;
+  panX = 48;
+  panY = 36;
+  status = "Ready";
+  onChange: ((doc: PdfDoc) => void) | null = null;
+  /** Whether plain wheel/trackpad scroll pans the canvas (off for inline cards). */
+  wheelPans = true;
+
+  private source: PdfSource | null = null;
+  private bitmaps = new Map<string, PageBitmap>();
+  private textItems = new Map<string, TextItem[]>();
+  private history: PdfDoc[] = [];
+  private future: PdfDoc[] = [];
+  private committed: PdfDoc;
+  private editing = false;
+  private spaceDown = false;
+  private userZoomed = false;
+  private pendingImageId: string | null = null;
+  private lastClick: { id: string; at: number } | null = null;
+  private drag:
+    | { kind: "move" | "resize" | "pan"; handle?: Handle; startX: number; startY: number; origin: Component; moved: boolean }
+    | null = null;
+
+  constructor(private readonly root: HTMLElement, doc: PdfDoc) {
+    this.doc = structuredClone(doc);
+    this.committed = structuredClone(doc);
+    this.bind();
+    this.fit();
+    this.render();
+  }
+
+  setDoc(doc: PdfDoc, status = "Loaded") {
+    this.finishTextEdit();
+    this.doc = structuredClone(doc);
+    this.committed = structuredClone(doc);
+    this.pageIndex = 0;
+    this.selectedId = null;
+    this.history = [];
+    this.future = [];
+    this.status = status;
+    this.userZoomed = false;
+    this.render();
+    this.fit();
+  }
+
+  /** The original PDF bytes for `doc`; pages render from these. */
+  async setSource(bytes: Uint8Array | null) {
+    this.bitmaps.clear();
+    this.textItems.clear();
+    this.source = bytes ? await PdfSource.load(bytes) : null;
+    this.render();
+  }
+
+  getDoc(): PdfDoc {
+    this.finishTextEdit();
+    return structuredClone(this.doc);
+  }
+
+  refit() {
+    this.userZoomed = false;
+    requestAnimationFrame(() => this.fit());
+  }
+
+  adoptId(id: string) {
+    this.doc.id = id;
+    this.committed.id = id;
+  }
+
+  private current(): Page {
+    return this.doc.pages[this.pageIndex] ?? this.doc.pages[0]!;
+  }
+
+  private selected(): Component | undefined {
+    return this.current().components.find((component) => component.id === this.selectedId);
+  }
+
+  private commit(label?: string, redraw = true) {
+    if (this.editing) this.finishTextEdit(false);
+    this.history.push(this.committed);
+    if (this.history.length > 60) this.history.shift();
+    this.future = [];
+    this.doc.updatedAt = new Date().toISOString();
+    this.doc.source = "user";
+    this.committed = structuredClone(this.doc);
+    if (label) this.status = label;
+    this.onChange?.(this.getDoc());
+    if (redraw) this.render();
+  }
+
+  private mutateSelected(patch: Partial<Component>, label?: string, redraw = true) {
+    const page = this.current();
+    const index = page.components.findIndex((component) => component.id === this.selectedId);
+    if (index < 0) return;
+    page.components[index] = clampComponent({ ...page.components[index]!, ...patch }, page);
+    this.commit(label, redraw);
+  }
+
+  private bind() {
+    this.root.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((button) => {
+      button.addEventListener("click", () => this.setTool(button.dataset.tool as Tool));
+    });
+    this.el("fit-btn").addEventListener("click", () => {
+      this.userZoomed = false;
+      this.fit();
+    });
+    this.el("add-page").addEventListener("click", () => this.addPage());
+    this.el("delete-btn").addEventListener("click", () => this.removeSelected());
+    this.el("front-btn").addEventListener("click", () => this.nudgeLayer(1));
+    this.el("back-btn").addEventListener("click", () => this.nudgeLayer(-1));
+
+    const viewport = this.el("viewport");
+    viewport.addEventListener("pointerdown", (event) => this.onPointerDown(event));
+    viewport.addEventListener("pointermove", (event) => this.onHover(event));
+    window.addEventListener("pointermove", (event) => this.onPointerMove(event));
+    window.addEventListener("pointerup", () => this.onPointerUp());
+    viewport.addEventListener(
+      "wheel",
+      (event) => {
+        if (!this.wheelPans && !(event.ctrlKey || event.metaKey)) return;
+        event.preventDefault();
+        this.userZoomed = true;
+        if (event.ctrlKey || event.metaKey) {
+          const factor = Math.exp(-Math.max(-100, Math.min(100, event.deltaY)) * 0.0035);
+          this.zoomAt(this.zoom * factor, event.clientX, event.clientY);
+        } else {
+          this.panX -= event.deltaX;
+          this.panY -= event.deltaY;
+          this.applyTransform();
+        }
+      },
+      { passive: false },
+    );
+    viewport.addEventListener("dblclick", (event) => this.onDoubleClick(event));
+    viewport.addEventListener("dragover", (event) => event.preventDefault());
+    viewport.addEventListener("drop", (event) => void this.onDrop(event));
+
+    this.el<HTMLInputElement>("file").addEventListener("change", () => {
+      const file = this.el<HTMLInputElement>("file").files?.[0];
+      this.el<HTMLInputElement>("file").value = "";
+      if (file) void this.assignImage(file);
+    });
+
+    window.addEventListener("keydown", (event) => this.onKey(event));
+    window.addEventListener("keyup", (event) => {
+      if (event.code === "Space") this.spaceDown = false;
+    });
+    new ResizeObserver(() => {
+      if (!this.userZoomed) this.fit();
+    }).observe(viewport);
+  }
+
+  private setTool(tool: Tool) {
+    this.finishTextEdit();
+    this.tool = tool;
+    const hints: Record<Tool, string> = {
+      select: "Select",
+      text: "Click the page to add text",
+      image: "Click the page to place an image",
+      rect: "Click the page to add a rectangle",
+      highlight: "Click the page to add a highlight",
+      whiteout: "Click the page to cover something",
+      edittext: "Click a line of text to edit it",
+    };
+    this.status = hints[tool];
+    if (tool === "edittext") void this.ensureTextItems();
+    this.renderTools();
+    this.renderOverlay();
+    this.renderStatus();
+  }
+
+  private el<T extends HTMLElement = HTMLElement>(id: string): T {
+    const node = this.root.querySelector<T>(`#${id}`);
+    if (!node) throw new Error(`Missing #${id}`);
+    return node;
+  }
+
+  private fit() {
+    const viewport = this.el("viewport");
+    const pad = 40;
+    const width = viewport.clientWidth;
+    const height = viewport.clientHeight;
+    if (width < 40 || height < 40) return;
+    const page = this.current();
+    this.zoom = Math.max(0.1, Math.min((width - pad) / page.width, (height - pad) / page.height));
+    this.panX = (width - page.width * this.zoom) / 2;
+    this.panY = (height - page.height * this.zoom) / 2;
+    this.applyTransform();
+    this.renderStatus();
+  }
+
+  private applyTransform() {
+    this.el("stage").style.transform = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
+  }
+
+  private zoomAt(next: number, clientX: number, clientY: number) {
+    const zoom = Math.min(6, Math.max(0.1, next));
+    const rect = this.el("viewport").getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const ratio = zoom / this.zoom;
+    this.panX = px - (px - this.panX) * ratio;
+    this.panY = py - (py - this.panY) * ratio;
+    this.zoom = zoom;
+    this.applyTransform();
+    this.renderStatus();
+  }
+
+  private startPan(event: PointerEvent) {
+    this.drag = {
+      kind: "pan",
+      startX: event.clientX - this.panX,
+      startY: event.clientY - this.panY,
+      origin: this.selected() ?? defaultComponent("rect", 0, 0),
+      moved: false,
+    };
+    this.userZoomed = true;
+    this.el("viewport").classList.add("panning");
+  }
+
+  private clientToPage(event: PointerEvent | MouseEvent | DragEvent): { x: number; y: number } {
+    const rect = this.el("page").getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return { x: 0, y: 0 };
+    const page = this.current();
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * page.width,
+      y: ((event.clientY - rect.top) / rect.height) * page.height,
+    };
+  }
+
+  private hit(x: number, y: number): Component | undefined {
+    return [...this.current().components]
+      .reverse()
+      .find((c) => x >= c.x && y >= c.y && x <= c.x + c.width && y <= c.y + c.height);
+  }
+
+  private hitText(x: number, y: number): TextItem | undefined {
+    const items = this.textItems.get(this.pageKey()) ?? [];
+    return items.find((t) => x >= t.x - 2 && y >= t.y - 2 && x <= t.x + t.width + 2 && y <= t.y + t.height + 2);
+  }
+
+  private onPointerDown(event: PointerEvent) {
+    if (this.editing) {
+      const target = event.target as HTMLElement;
+      if (!target.closest(".el.editing")) this.finishTextEdit();
+      return;
+    }
+    const target = event.target as HTMLElement;
+    if (target.closest(".handle")) {
+      const origin = this.selected();
+      if (!origin) return;
+      this.drag = {
+        kind: "resize",
+        handle: target.dataset.handle as Handle,
+        startX: event.clientX,
+        startY: event.clientY,
+        origin: structuredClone(origin),
+        moved: false,
+      };
+      event.preventDefault();
+      return;
+    }
+    if (event.button === 1 || this.spaceDown) {
+      this.startPan(event);
+      return;
+    }
+
+    const point = this.clientToPage(event);
+    if (this.tool === "edittext") {
+      const item = this.hitText(point.x, point.y);
+      if (item) {
+        this.editExistingText(item);
+        return;
+      }
+      this.startPan(event);
+      return;
+    }
+    if (this.tool !== "select") {
+      this.placeComponent(this.tool, point.x, point.y);
+      return;
+    }
+
+    const hit = this.hit(point.x, point.y);
+    const now = performance.now();
+    const isDouble = !!hit && !!this.lastClick && this.lastClick.id === hit.id && now - this.lastClick.at < 450;
+    this.lastClick = hit ? { id: hit.id, at: now } : null;
+
+    if (hit && isDouble && hit.type === "text") {
+      this.selectedId = hit.id;
+      this.lastClick = null;
+      event.preventDefault();
+      this.startTextEdit();
+      this.renderLayers();
+      this.renderProps();
+      return;
+    }
+
+    const changed = (hit?.id ?? null) !== this.selectedId;
+    this.selectedId = hit?.id ?? null;
+    if (hit) {
+      this.drag = { kind: "move", startX: event.clientX, startY: event.clientY, origin: structuredClone(hit), moved: false };
+    } else {
+      this.startPan(event);
+    }
+    this.renderOverlay();
+    if (changed) {
+      this.renderLayers();
+      this.renderProps();
+    }
+  }
+
+  /** Edit-text tool: outline the line under the cursor. */
+  private onHover(event: PointerEvent) {
+    if (this.tool !== "edittext" || this.drag) return;
+    const point = this.clientToPage(event);
+    const item = this.hitText(point.x, point.y);
+    const hover = this.root.querySelector<HTMLElement>(".text-hover");
+    if (!item) {
+      hover?.remove();
+      return;
+    }
+    const box = hover ?? document.createElement("div");
+    box.className = "text-hover";
+    box.style.left = `${item.x - 2}px`;
+    box.style.top = `${item.y - 2}px`;
+    box.style.width = `${item.width + 4}px`;
+    box.style.height = `${item.height + 4}px`;
+    if (!hover) this.el("overlay").append(box);
+  }
+
+  private onPointerMove(event: PointerEvent) {
+    if (!this.drag) return;
+    if (this.drag.kind === "pan") {
+      this.panX = event.clientX - this.drag.startX;
+      this.panY = event.clientY - this.drag.startY;
+      this.applyTransform();
+      return;
+    }
+    const dist = Math.hypot(event.clientX - this.drag.startX, event.clientY - this.drag.startY);
+    if (dist > DRAG_THRESHOLD) this.drag.moved = true;
+    if (!this.drag.moved && this.drag.kind === "move") return;
+
+    const useGrid = !event.altKey;
+    const page = this.current();
+    const rect = this.el("page").getBoundingClientRect();
+    const dx = ((event.clientX - this.drag.startX) / rect.width) * page.width;
+    const dy = ((event.clientY - this.drag.startY) / rect.height) * page.height;
+    const origin = this.drag.origin;
+    const next =
+      this.drag.kind === "move"
+        ? { ...origin, x: snap(origin.x + dx, useGrid), y: snap(origin.y + dy, useGrid) }
+        : resizeBox(origin, this.drag.handle!, dx, dy, useGrid);
+    const index = page.components.findIndex((component) => component.id === origin.id);
+    if (index < 0) return;
+    page.components[index] = clampComponent(next, page);
+    this.renderPage();
+    this.renderOverlay();
+  }
+
+  private onPointerUp() {
+    if (!this.drag) return;
+    const drag = this.drag;
+    this.drag = null;
+    if (drag.kind === "pan") {
+      this.el("viewport").classList.remove("panning");
+      return;
+    }
+    if (drag.moved) this.commit("Moved");
+  }
+
+  private onDoubleClick(event: MouseEvent) {
+    if (this.editing) return;
+    const point = this.clientToPage(event);
+    const hit = this.hit(point.x, point.y);
+    if (hit?.type === "text") {
+      this.selectedId = hit.id;
+      this.startTextEdit();
+    }
+  }
+
+  private async onDrop(event: DragEvent) {
+    event.preventDefault();
+    const file = event.dataTransfer?.files?.[0];
+    if (!file?.type.startsWith("image/")) return;
+    const point = this.clientToPage(event);
+    const created = this.placeComponent("image", point.x, point.y, false);
+    this.pendingImageId = created.id;
+    await this.assignImage(file);
+  }
+
+  private placeComponent(type: Exclude<Tool, "select" | "edittext">, x: number, y: number, pickImage = true) {
+    const created = defaultComponent(type, 0, 0);
+    created.x = snap(x - created.width / 2, true);
+    created.y = snap(y - created.height / 2, true);
+    const page = this.current();
+    page.components.push(clampComponent(created, page));
+    this.selectedId = created.id;
+    this.tool = "select";
+    if (type === "image" && pickImage) {
+      this.pendingImageId = created.id;
+      this.el<HTMLInputElement>("file").click();
+    }
+    this.commit(`Added ${created.name.toLowerCase()}`);
+    if (type === "text") this.startTextEdit();
+    return created;
+  }
+
+  /**
+   * "Edit" a line of the original: cover it with a page-coloured rectangle
+   * and put an editable text layer with the same words, size and weight on
+   * top. The PDF's own text stays in the file underneath (searchable), which
+   * is how every web PDF editor does this.
+   */
+  private editExistingText(item: TextItem) {
+    const page = this.current();
+    const pad = 1.5;
+    const cover: Component = {
+      ...defaultComponent("whiteout", item.x - pad, item.y - pad),
+      name: `Cover: ${item.text.slice(0, 20)}`,
+      width: item.width + 2 * pad,
+      height: item.height + 2 * pad,
+      background: page.background || "#ffffff",
+    };
+    const text: Component = {
+      ...defaultComponent("text", item.x, item.y),
+      name: item.text.length > 28 ? `${item.text.slice(0, 27)}…` : item.text,
+      width: Math.max(item.width + 6, 24),
+      height: Math.max(item.height, item.fontSize * 1.2),
+      text: item.text,
+      fontSize: item.fontSize,
+      fontWeight: item.bold ? 700 : 400,
+      lineHeight: Math.min(1.6, Math.max(1, item.height / item.fontSize)),
+    };
+    page.components.push(clampComponent(cover, page), clampComponent(text, page));
+    this.selectedId = text.id;
+    this.tool = "select";
+    this.commit("Editing original text");
+    this.startTextEdit();
+  }
+
+  private async assignImage(file: File) {
+    const id = this.pendingImageId ?? this.selectedId;
+    this.pendingImageId = null;
+    if (!id) return;
+    let src: string;
+    try {
+      src = await toPngDataUrl(file);
+    } catch {
+      this.status = "Could not read that image";
+      this.renderStatus();
+      return;
+    }
+    const page = this.current();
+    const index = page.components.findIndex((component) => component.id === id);
+    if (index < 0) return;
+    const existing = page.components[index]!;
+    // Size the placeholder to the image's aspect ratio.
+    const dims = await imageSize(src);
+    let { width, height } = existing;
+    if (dims) {
+      const scale = Math.min(width / dims.width, height / dims.height, 1) || 1;
+      width = Math.max(8, dims.width * scale);
+      height = Math.max(8, dims.height * scale);
+    }
+    page.components[index] = clampComponent({ ...existing, src, width, height, name: file.name || "Image" }, page);
+    this.selectedId = id;
+    this.commit("Image added");
+  }
+
+  private textNode(): HTMLElement | null {
+    return this.root.querySelector(`.el[data-id="${this.selectedId}"] .text`);
+  }
+
+  private startTextEdit() {
+    if (this.selected()?.type !== "text") return;
+    this.editing = true;
+    this.renderPage();
+    this.renderOverlay();
+    const node = this.textNode();
+    const wrap = this.root.querySelector(`.el[data-id="${this.selectedId}"]`);
+    if (!node || !wrap) {
+      this.editing = false;
+      return;
+    }
+    wrap.classList.add("editing");
+    node.contentEditable = "true";
+    node.spellcheck = false;
+    node.addEventListener("blur", () => window.setTimeout(() => this.finishTextEdit(), 0), { once: true });
+    node.focus();
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }
+
+  private finishTextEdit(commitChange = true) {
+    if (!this.editing) return;
+    const node = this.textNode();
+    const text = node?.innerText.replace(/\u00a0/g, " ") ?? this.selected()?.text ?? "";
+    this.editing = false;
+    node?.removeAttribute("contenteditable");
+    this.root.querySelector(".el.editing")?.classList.remove("editing");
+    const selected = this.selected();
+    if (!selected || selected.type !== "text") return;
+    if (selected.text === text) {
+      if (commitChange) this.renderOverlay();
+      return;
+    }
+    if (commitChange) this.mutateSelected({ text }, "Edited text");
+    else selected.text = text;
+  }
+
+  private removeSelected() {
+    if (!this.selectedId) return;
+    this.current().components = this.current().components.filter((component) => component.id !== this.selectedId);
+    this.selectedId = null;
+    this.commit("Deleted");
+  }
+
+  private nudgeLayer(direction: 1 | -1) {
+    const page = this.current();
+    const index = page.components.findIndex((component) => component.id === this.selectedId);
+    const next = index + direction;
+    if (index < 0 || next < 0 || next >= page.components.length) return;
+    const [item] = page.components.splice(index, 1);
+    page.components.splice(next, 0, item!);
+    this.commit(direction > 0 ? "Brought forward" : "Sent back");
+  }
+
+  // ---- pages ---------------------------------------------------------------
+
+  private addPage() {
+    const current = this.current();
+    const page = blankPage(current.width, current.height, `Page ${this.doc.pages.length + 1}`);
+    this.doc.pages.splice(this.pageIndex + 1, 0, page);
+    this.pageIndex += 1;
+    this.selectedId = null;
+    this.commit("Added blank page");
+    this.refit();
+  }
+
+  private duplicatePage() {
+    const copy = structuredClone(this.current());
+    copy.id = uid("page");
+    copy.name = `${copy.name} copy`;
+    copy.components = copy.components.map((c) => ({ ...c, id: uid(c.type) }));
+    this.doc.pages.splice(this.pageIndex + 1, 0, copy);
+    this.pageIndex += 1;
+    this.selectedId = null;
+    this.commit("Duplicated page");
+  }
+
+  private deletePage() {
+    if (this.doc.pages.length <= 1) {
+      this.status = "A document needs at least one page";
+      this.renderStatus();
+      return;
+    }
+    this.doc.pages.splice(this.pageIndex, 1);
+    this.pageIndex = Math.min(this.pageIndex, this.doc.pages.length - 1);
+    this.selectedId = null;
+    this.commit("Deleted page");
+    this.refit();
+  }
+
+  private movePage(direction: 1 | -1) {
+    const next = this.pageIndex + direction;
+    if (next < 0 || next >= this.doc.pages.length) return;
+    const [page] = this.doc.pages.splice(this.pageIndex, 1);
+    this.doc.pages.splice(next, 0, page!);
+    this.pageIndex = next;
+    this.commit(direction > 0 ? "Moved page down" : "Moved page up");
+  }
+
+  /** Rotate the page view; layers turn with it so they stay on their content. */
+  private rotatePage(by: 90 | -90) {
+    const page = this.current();
+    const { width, height, rotation } = rotatedSize(page, by);
+    const old = { width: page.width, height: page.height };
+    page.components = page.components.map((c) => {
+      const rotated =
+        by === 90
+          ? { x: old.height - (c.y + c.height), y: c.x, width: c.height, height: c.width }
+          : { x: c.y, y: old.width - (c.x + c.width), width: c.height, height: c.width };
+      return { ...c, ...rotated };
+    });
+    page.width = width;
+    page.height = height;
+    page.rotation = rotation;
+    this.commit(by > 0 ? "Rotated clockwise" : "Rotated counter-clockwise");
+    this.refit();
+  }
+
+  // ---- keyboard ------------------------------------------------------------
+
+  private onKey(event: KeyboardEvent) {
+    if (event.code === "Space") this.spaceDown = true;
+    const target = event.target as HTMLElement;
+    const inField = target.matches("input, textarea, select, [contenteditable='true']");
+    if (this.editing || inField) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.finishTextEdit();
+        target.blur();
+      }
+      return;
+    }
+    const meta = event.metaKey || event.ctrlKey;
+    if (meta && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      if (event.shiftKey) this.redo();
+      else this.undo();
+      return;
+    }
+    if (meta && event.key.toLowerCase() === "d") {
+      event.preventDefault();
+      this.duplicate();
+      return;
+    }
+    if (!meta && !event.altKey && TOOL_KEYS[event.key.toLowerCase()]) {
+      this.setTool(TOOL_KEYS[event.key.toLowerCase()]!);
+      return;
+    }
+    if (event.key === "Enter" && this.selected()?.type === "text") {
+      event.preventDefault();
+      this.startTextEdit();
+      return;
+    }
+    if (event.key === "Delete" || event.key === "Backspace") {
+      event.preventDefault();
+      this.removeSelected();
+      return;
+    }
+    if (event.key === "Escape") {
+      this.selectedId = null;
+      this.setTool("select");
+      this.render();
+      return;
+    }
+    if (event.key === "PageDown" || (event.key === "ArrowRight" && !this.selected())) {
+      this.goToPage(this.pageIndex + 1);
+      return;
+    }
+    if (event.key === "PageUp" || (event.key === "ArrowLeft" && !this.selected())) {
+      this.goToPage(this.pageIndex - 1);
+      return;
+    }
+    const selected = this.selected();
+    if (!selected) return;
+    const step = event.shiftKey ? 10 : 1;
+    const map: Record<string, Partial<Component>> = {
+      ArrowLeft: { x: selected.x - step },
+      ArrowRight: { x: selected.x + step },
+      ArrowUp: { y: selected.y - step },
+      ArrowDown: { y: selected.y + step },
+    };
+    if (map[event.key]) {
+      event.preventDefault();
+      this.mutateSelected(map[event.key]!, "Nudged");
+    }
+  }
+
+  private goToPage(index: number) {
+    if (index < 0 || index >= this.doc.pages.length) return;
+    this.finishTextEdit();
+    this.pageIndex = index;
+    this.selectedId = null;
+    this.render();
+    if (this.tool === "edittext") void this.ensureTextItems();
+    this.refit();
+  }
+
+  private duplicate() {
+    const selected = this.selected();
+    if (!selected) return;
+    const copy = clampComponent(
+      { ...structuredClone(selected), id: uid(selected.type), x: selected.x + 12, y: selected.y + 12, name: `${selected.name} copy` },
+      this.current(),
+    );
+    this.current().components.push(copy);
+    this.selectedId = copy.id;
+    this.commit("Duplicated");
+  }
+
+  private undo() {
+    this.finishTextEdit();
+    const previous = this.history.pop();
+    if (!previous) return;
+    this.future.push(this.committed);
+    this.doc = structuredClone(previous);
+    this.committed = previous;
+    this.clampSelection();
+    this.status = "Undo";
+    this.onChange?.(this.getDoc());
+    this.render();
+  }
+
+  private redo() {
+    const next = this.future.pop();
+    if (!next) return;
+    this.history.push(this.committed);
+    this.doc = structuredClone(next);
+    this.committed = next;
+    this.clampSelection();
+    this.status = "Redo";
+    this.onChange?.(this.getDoc());
+    this.render();
+  }
+
+  private clampSelection() {
+    this.pageIndex = Math.min(this.pageIndex, this.doc.pages.length - 1);
+    if (this.selectedId && !this.selected()) this.selectedId = null;
+  }
+
+  // ---- rendering -----------------------------------------------------------
+
+  render() {
+    this.el("deck-title").textContent = this.doc.title;
+    this.renderTools();
+    this.applyTransform();
+    this.renderPage();
+    this.renderOverlay();
+    this.renderLayers();
+    this.renderProps();
+    this.renderThumbs();
+    this.renderStatus();
+  }
+
+  private renderTools() {
+    this.root.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((button) => {
+      button.classList.toggle("active", button.dataset.tool === this.tool);
+    });
+    this.el("viewport").classList.toggle("edit-text", this.tool === "edittext");
+  }
+
+  private renderStatus() {
+    const page = this.current();
+    this.el("status").textContent =
+      `${this.status} · ${Math.round(this.zoom * 100)}% · ${pageSizeLabel(page)} · ${this.pageIndex + 1}/${this.doc.pages.length}`;
+  }
+
+  private pageKey(page = this.current()): string {
+    return `${page.sourceIndex}:${page.rotation}`;
+  }
+
+  /** Rendered bitmap for a page; kicks off the render and redraws when done. */
+  private bitmapFor(page: Page): PageBitmap | undefined {
+    if (page.sourceIndex < 0 || !this.source) return undefined;
+    const key = this.pageKey(page);
+    const cached = this.bitmaps.get(key);
+    if (cached) return cached;
+    void this.source
+      .render(page.sourceIndex, page.rotation)
+      .then((bitmap) => {
+        this.bitmaps.set(key, bitmap);
+        if (this.pageKey() === key) this.renderPage();
+        this.renderThumbs();
+      })
+      .catch(() => {
+        this.status = "Could not render page";
+        this.renderStatus();
+      });
+    return undefined;
+  }
+
+  private async ensureTextItems() {
+    const page = this.current();
+    if (page.sourceIndex < 0 || !this.source) return;
+    const key = this.pageKey(page);
+    if (this.textItems.has(key)) return;
+    try {
+      this.textItems.set(key, await this.source.textItems(page.sourceIndex, page.rotation));
+    } catch {
+      this.textItems.set(key, []);
+    }
+  }
+
+  private renderPage() {
+    const page = this.current();
+    const node = this.el("page");
+    node.style.width = `${page.width}px`;
+    node.style.height = `${page.height}px`;
+    node.style.background = page.background;
+    this.el("overlay").style.width = `${page.width}px`;
+    this.el("overlay").style.height = `${page.height}px`;
+    const children: HTMLElement[] = [];
+    const bitmap = this.bitmapFor(page);
+    if (bitmap) {
+      const img = document.createElement("img");
+      img.className = "page-bg";
+      img.src = bitmap.url;
+      img.alt = "";
+      img.draggable = false;
+      children.push(img);
+    } else if (page.sourceIndex >= 0) {
+      const loading = document.createElement("div");
+      loading.className = "page-loading";
+      loading.textContent = this.source ? "Rendering page…" : "Loading PDF…";
+      children.push(loading);
+    }
+    node.replaceChildren(...children, ...page.components.map((component) => this.componentNode(component)));
+  }
+
+  private componentNode(component: Component): HTMLElement {
+    const el = document.createElement("div");
+    el.className = "el";
+    el.dataset.id = component.id;
+    el.dataset.type = component.type;
+    el.style.left = `${component.x}px`;
+    el.style.top = `${component.y}px`;
+    el.style.width = `${component.width}px`;
+    el.style.height = `${component.height}px`;
+    el.style.opacity = String(component.opacity);
+    el.style.borderRadius = component.borderRadius != null ? `${component.borderRadius}px` : "";
+    el.style.background = component.background ?? "";
+    el.style.border = component.border ?? "";
+    el.style.padding = component.padding != null ? `${component.padding}px` : "";
+    el.style.mixBlendMode = component.blend ?? "";
+
+    if (component.type === "text") {
+      const text = document.createElement("div");
+      text.className = "text";
+      text.textContent = component.text ?? "";
+      text.style.fontSize = `${component.fontSize ?? 12}px`;
+      text.style.fontWeight = String(component.fontWeight ?? 400);
+      text.style.fontFamily = component.fontFamily ?? "Helvetica, Arial, sans-serif";
+      text.style.color = component.color ?? "#111111";
+      text.style.textAlign = component.textAlign ?? "left";
+      text.style.lineHeight = String(component.lineHeight ?? 1.25);
+      el.append(text);
+    } else if (component.type === "image") {
+      if (component.src) {
+        const img = document.createElement("img");
+        img.src = component.src;
+        img.alt = component.name;
+        img.draggable = false;
+        img.style.objectFit = component.objectFit ?? "contain";
+        el.append(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "image-ph";
+        ph.textContent = "Drop an image";
+        el.append(ph);
+      }
+    }
+    return el;
+  }
+
+  private renderOverlay() {
+    const overlay = this.el("overlay");
+    overlay.replaceChildren();
+    const selected = this.selected();
+    if (!selected || this.editing) return;
+    const box = document.createElement("div");
+    box.className = "sel";
+    box.style.left = `${selected.x}px`;
+    box.style.top = `${selected.y}px`;
+    box.style.width = `${selected.width}px`;
+    box.style.height = `${selected.height}px`;
+    for (const handle of HANDLES) {
+      const node = document.createElement("div");
+      node.className = `handle ${handle}`;
+      node.dataset.handle = handle;
+      box.append(node);
+    }
+    overlay.append(box);
+  }
+
+  private renderLayers() {
+    const layers = this.el("layers");
+    layers.replaceChildren();
+    for (const component of [...this.current().components].reverse()) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "layer";
+      button.dataset.active = String(component.id === this.selectedId);
+      button.innerHTML = `<small>${escape(component.role ?? component.type)}</small><span>${escape(component.name)}</span>`;
+      button.addEventListener("click", () => {
+        this.selectedId = component.id;
+        this.renderPage();
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+      });
+      layers.append(button);
+    }
+    if (!this.current().components.length) {
+      const empty = document.createElement("p");
+      empty.className = "layers-empty";
+      empty.textContent = "No edits on this page yet.";
+      layers.append(empty);
+    }
+  }
+
+  private renderThumbs() {
+    const thumbs = this.el("thumbs");
+    thumbs.replaceChildren();
+    this.doc.pages.forEach((page, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "thumb";
+      button.dataset.active = String(index === this.pageIndex);
+      button.style.background = page.background;
+      button.style.aspectRatio = `${page.width} / ${page.height}`;
+      const bitmap = page.sourceIndex >= 0 ? this.bitmaps.get(this.pageKey(page)) : undefined;
+      if (bitmap) {
+        const img = document.createElement("img");
+        img.src = bitmap.url;
+        img.alt = "";
+        img.draggable = false;
+        button.append(img);
+      }
+      const label = document.createElement("span");
+      label.textContent = `${index + 1}`;
+      button.append(label);
+      button.title = page.name;
+      button.addEventListener("click", () => this.goToPage(index));
+      thumbs.append(button);
+    });
+  }
+
+  private renderProps() {
+    const props = this.el("props");
+    const selected = this.selected();
+    if (props.contains(document.activeElement) && document.activeElement?.matches("input, textarea, select")) {
+      if (selected) this.syncPropValues(selected);
+      return;
+    }
+    if (!selected) {
+      const page = this.current();
+      props.innerHTML = `
+        <h2>Page ${this.pageIndex + 1}</h2>
+        <div class="field"><label>Name</label><input id="page-name" value="${escape(page.name)}" /></div>
+        <div class="field"><label>Size</label><div class="readout">${pageSizeLabel(page)}${page.sourceIndex >= 0 ? "" : " · blank"}</div></div>
+        ${page.sourceIndex < 0 ? `<div class="field"><label>Background</label><input id="page-bg" type="color" value="${cssColorToHex(page.background)}" /></div>` : ""}
+        <div class="prop-row">
+          <button class="btn" id="page-rot-l" type="button" title="Rotate counter-clockwise">⟲ Rotate</button>
+          <button class="btn" id="page-rot-r" type="button" title="Rotate clockwise">Rotate ⟳</button>
+        </div>
+        <div class="prop-row">
+          <button class="btn" id="page-up" type="button" ${this.pageIndex === 0 ? "disabled" : ""}>Move up</button>
+          <button class="btn" id="page-down" type="button" ${this.pageIndex === this.doc.pages.length - 1 ? "disabled" : ""}>Move down</button>
+        </div>
+        <div class="prop-row">
+          <button class="btn" id="page-dup" type="button">Duplicate</button>
+          <button class="btn danger" id="page-del" type="button" ${this.doc.pages.length <= 1 ? "disabled" : ""}>Delete page</button>
+        </div>
+        <div class="field"><label>Document title</label><input id="doc-name" value="${escape(this.doc.title)}" /></div>
+        <p class="empty-props">Add text, images, highlights or a whiteout from the toolbar. Use <b>Edit text</b> (E) to click a line of the original and rewrite it. Click a layer to change it; double-click text to edit.</p>
+      `;
+      this.bindField("page-name", (value) => {
+        this.current().name = value;
+        this.commit("Renamed page");
+      });
+      this.bindField(
+        "page-bg",
+        (value) => {
+          this.current().background = value;
+          this.commit("Page background");
+        },
+        "input",
+      );
+      this.bindField("doc-name", (value) => {
+        this.doc.title = value;
+        this.commit("Renamed document");
+      });
+      props.querySelector("#page-rot-l")?.addEventListener("click", () => this.rotatePage(-90));
+      props.querySelector("#page-rot-r")?.addEventListener("click", () => this.rotatePage(90));
+      props.querySelector("#page-up")?.addEventListener("click", () => this.movePage(-1));
+      props.querySelector("#page-down")?.addEventListener("click", () => this.movePage(1));
+      props.querySelector("#page-dup")?.addEventListener("click", () => this.duplicatePage());
+      props.querySelector("#page-del")?.addEventListener("click", () => this.deletePage());
+      return;
+    }
+
+    const kind = selected.role ?? selected.type;
+    props.innerHTML = `
+      <h2>${escape(kind)}</h2>
+      <div class="xywh">
+        ${numField("X", "prop-x", selected.x)}
+        ${numField("Y", "prop-y", selected.y)}
+        ${numField("W", "prop-w", selected.width)}
+        ${numField("H", "prop-h", selected.height)}
+      </div>
+      <div class="field"><label>Name</label><input id="prop-name" value="${escape(selected.name)}" /></div>
+      <div class="field"><label>Opacity</label><input id="prop-opacity" type="range" min="0" max="1" step="0.05" value="${selected.opacity}" /></div>
+      ${
+        selected.type === "text"
+          ? `
+        <div class="field"><label>Text</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>
+        <div class="xywh">
+          ${numField("Size", "prop-size", selected.fontSize ?? 12, 0.5)}
+          <div class="field"><label>Weight</label>
+            <select id="prop-weight">
+              <option value="400" ${(selected.fontWeight ?? 400) < 600 ? "selected" : ""}>Regular</option>
+              <option value="700" ${(selected.fontWeight ?? 400) >= 600 ? "selected" : ""}>Bold</option>
+            </select>
+          </div>
+        </div>
+        <div class="field"><label>Color</label><input id="prop-color" type="color" value="${cssColorToHex(selected.color ?? "#111111")}" /></div>
+        <div class="field"><label>Align</label>
+          <select id="prop-align">
+            <option value="left" ${selected.textAlign === "left" ? "selected" : ""}>Left</option>
+            <option value="center" ${selected.textAlign === "center" ? "selected" : ""}>Center</option>
+            <option value="right" ${selected.textAlign === "right" ? "selected" : ""}>Right</option>
+          </select>
+        </div>
+        <p class="hint">Exported in Helvetica (regular/bold), the closest font a PDF always has.</p>`
+          : ""
+      }
+      ${
+        selected.type === "image"
+          ? `
+        <div class="field"><label>Fit</label>
+          <select id="prop-fit">
+            <option value="contain" ${selected.objectFit === "contain" ? "selected" : ""}>Contain</option>
+            <option value="cover" ${selected.objectFit === "cover" ? "selected" : ""}>Cover</option>
+            <option value="fill" ${selected.objectFit === "fill" ? "selected" : ""}>Stretch</option>
+          </select>
+        </div>
+        <button class="btn" id="prop-file" type="button">Replace image</button>`
+          : ""
+      }
+      ${
+        selected.type === "rect"
+          ? `
+        <div class="field"><label>Fill</label><input id="prop-bg" type="color" value="${cssColorToHex(selected.background ?? "#ffffff")}" /></div>
+        ${selected.role ? "" : numField("Radius", "prop-radius", selected.borderRadius ?? 0)}`
+          : ""
+      }
+    `;
+
+    const bindNum = (id: string, key: keyof Component) => {
+      this.bindField(id, (value) => this.mutateSelected({ [key]: Number(value) } as Partial<Component>, undefined, true));
+    };
+    bindNum("prop-x", "x");
+    bindNum("prop-y", "y");
+    bindNum("prop-w", "width");
+    bindNum("prop-h", "height");
+    bindNum("prop-size", "fontSize");
+    bindNum("prop-radius", "borderRadius");
+    this.bindField("prop-name", (value) => this.mutateSelected({ name: value }));
+    this.bindField("prop-opacity", (value) => this.mutateSelected({ opacity: Number(value) }, "Opacity"), "input");
+    this.bindField(
+      "prop-text",
+      (value) => {
+        this.mutateSelected({ text: value }, "Edited text", false);
+        const node = this.textNode();
+        if (node) node.textContent = value;
+      },
+      "input",
+    );
+    this.bindField("prop-weight", (value) => this.mutateSelected({ fontWeight: Number(value) }));
+    this.bindField("prop-color", (value) => this.mutateSelected({ color: value }), "input");
+    this.bindField("prop-align", (value) => this.mutateSelected({ textAlign: value as Component["textAlign"] }));
+    this.bindField("prop-fit", (value) => this.mutateSelected({ objectFit: value as Component["objectFit"] }));
+    this.bindField("prop-bg", (value) => this.mutateSelected({ background: value }), "input");
+    props.querySelector("#prop-file")?.addEventListener("click", () => {
+      this.pendingImageId = selected.id;
+      this.el<HTMLInputElement>("file").click();
+    });
+  }
+
+  private syncPropValues(selected: Component) {
+    const values: Record<string, string | undefined> = {
+      "prop-x": String(Math.round(selected.x)),
+      "prop-y": String(Math.round(selected.y)),
+      "prop-w": String(Math.round(selected.width)),
+      "prop-h": String(Math.round(selected.height)),
+      "prop-name": selected.name,
+      "prop-text": selected.text,
+      "prop-size": selected.fontSize != null ? String(Math.round(selected.fontSize * 2) / 2) : undefined,
+    };
+    for (const [id, value] of Object.entries(values)) {
+      const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
+      if (!field || field === document.activeElement || value == null) continue;
+      if (field.value !== value) field.value = value;
+    }
+  }
+
+  private bindField(id: string, apply: (value: string) => void, eventName: "change" | "input" = "change") {
+    const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`);
+    field?.addEventListener(eventName, () => apply(field.value));
+  }
+}
+
+function pageSizeLabel(page: Page): string {
+  const mm = (pt: number) => Math.round(pt / 72 * 25.4);
+  const named =
+    Math.abs(page.width - 595.28) < 2 && Math.abs(page.height - 841.89) < 2
+      ? "A4"
+      : Math.abs(page.width - 841.89) < 2 && Math.abs(page.height - 595.28) < 2
+        ? "A4 landscape"
+        : Math.abs(page.width - 612) < 1 && Math.abs(page.height - 792) < 1
+          ? "Letter"
+          : null;
+  return named ?? `${mm(page.width)}×${mm(page.height)} mm`;
+}
+
+function numField(label: string, id: string, value: number, step = 1): string {
+  return `<div class="field"><label>${label}</label><input id="${id}" type="number" step="${step}" value="${Math.round(value * 2) / 2}" /></div>`;
+}
+
+function escape(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
+function imageSize(src: string): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+function resizeBox(origin: Component, handle: Handle, dx: number, dy: number, useGrid: boolean): Component {
+  let { x, y, width, height } = origin;
+  if (handle.includes("e")) width = origin.width + dx;
+  if (handle.includes("s")) height = origin.height + dy;
+  if (handle.includes("w")) {
+    width = origin.width - dx;
+    x = origin.x + dx;
+  }
+  if (handle.includes("n")) {
+    height = origin.height - dy;
+    y = origin.y + dy;
+  }
+  return { ...origin, x: snap(x, useGrid), y: snap(y, useGrid), width: Math.max(4, snap(width, useGrid)), height: Math.max(4, snap(height, useGrid)) };
+}

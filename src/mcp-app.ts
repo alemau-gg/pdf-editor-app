@@ -1,0 +1,387 @@
+import { App } from "@modelcontextprotocol/ext-apps";
+import { PdfEditor } from "./editor.ts";
+import type { PdfDoc } from "./types.ts";
+import { docSummary, emptyDoc } from "./types.ts";
+
+declare global {
+  interface Window {
+    __CANVAS_BASE__?: string;
+  }
+}
+
+// Served directly from our own server (top-level window) vs. mounted by an
+// MCP host inside its sandboxed iframe.
+const standalone = window.self === window.top || location.search.includes("standalone=1");
+// Absolute URL of our server. Injected by server.ts for the hosted case; in
+// standalone mode it is simply where we were loaded from.
+const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : "")).replace(/\/$/, "");
+const app = new App({ name: "PDF editor", version: "0.1.0" }, {}, { autoResize: false });
+const appRoot = document.getElementById("app")!;
+const editor = new PdfEditor(appRoot, emptyDoc());
+
+/**
+ * Three hosted surfaces (MCP Apps display modes) plus the standalone page:
+ * - inline: the chat card. Pages only: canvas + filmstrip, no panels.
+ * - pip: the chat side panel. Panels start minimised and can be expanded;
+ *   Full screen is one click away.
+ * - fullscreen / standalone: the full editor, panels adapt to width.
+ */
+type Mode = "inline" | "pip" | "fullscreen" | "standalone";
+const INLINE_HEIGHT = 600;
+let mode: Mode = standalone ? "standalone" : "inline";
+let panelsOpen = false;
+
+function applyLayout() {
+  const width = window.innerWidth;
+  let rail: "full" | "compact" | "hidden";
+  let props: "full" | "compact" | "hidden";
+  if (mode === "inline") {
+    rail = "hidden";
+    props = "hidden";
+  } else if (mode === "pip" && !panelsOpen) {
+    rail = "compact";
+    props = "hidden";
+  } else if (width < 560) {
+    rail = "hidden";
+    props = "compact";
+  } else if (width < 900) {
+    rail = "compact";
+    props = "compact";
+  } else {
+    rail = "full";
+    props = "full";
+  }
+  appRoot.dataset.mode = mode;
+  appRoot.dataset.rail = rail;
+  appRoot.dataset.props = props;
+  appRoot.dataset.narrow = width < 900 ? "1" : "0";
+  const panelsBtn = document.getElementById("panels-btn")!;
+  panelsBtn.setAttribute("aria-pressed", String(panelsOpen));
+  panelsBtn.title = panelsOpen ? "Hide panels" : "Show panels";
+  editor.wheelPans = mode !== "inline";
+  editor.refit();
+}
+
+function setMode(next: Mode) {
+  if (next === mode) return;
+  mode = next;
+  applyLayout();
+  if (mode === "inline") void app.sendSizeChanged({ width: window.innerWidth, height: INLINE_HEIGHT });
+}
+
+window.addEventListener("resize", applyLayout);
+applyLayout();
+
+/**
+ * Light/dark. Precedence: the user's toggle (remembered per browser), then
+ * the host's theme, then the OS. Only the chrome changes; pages stay white.
+ */
+type Theme = "light" | "dark";
+const THEME_KEY = "pdf-editor-theme";
+const osTheme = window.matchMedia("(prefers-color-scheme: light)");
+let hostTheme: Theme | undefined;
+
+function storedTheme(): Theme | undefined {
+  try {
+    const value = localStorage.getItem(THEME_KEY);
+    return value === "light" || value === "dark" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function applyTheme() {
+  const theme: Theme = storedTheme() ?? hostTheme ?? (osTheme.matches ? "light" : "dark");
+  document.documentElement.dataset.theme = theme;
+  const button = document.getElementById("theme-btn")!;
+  const label = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+}
+
+function toggleTheme() {
+  const next: Theme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {
+    hostTheme = next;
+  }
+  applyTheme();
+}
+
+osTheme.addEventListener("change", applyTheme);
+applyTheme();
+
+function setStatus(text: string) {
+  editor.status = text;
+  editor.render();
+}
+
+function docFromToolResult(result: { content?: Array<{ type: string; text?: string }>; structuredContent?: unknown }): PdfDoc | null {
+  const structured = result.structuredContent as { doc?: PdfDoc } | PdfDoc | undefined;
+  if (structured && "pages" in structured) return structured as PdfDoc;
+  if (structured && "doc" in structured && structured.doc) return structured.doc;
+  return null;
+}
+
+/** Load a doc into the editor and fetch its original PDF for rendering. */
+async function openDoc(doc: PdfDoc, status: string) {
+  editor.setDoc(doc, status);
+  if (!doc.hasSource || !doc.id) {
+    await editor.setSource(null);
+    return;
+  }
+  if (!serverBase) {
+    setStatus("Cannot reach the editor server to render pages");
+    return;
+  }
+  try {
+    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/file`);
+    if (!response.ok) throw new Error(`PDF fetch failed (${response.status})`);
+    await editor.setSource(new Uint8Array(await response.arrayBuffer()));
+    editor.status = status;
+    editor.render();
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "Could not load the PDF");
+  }
+}
+
+/** Standalone: the doc id lives in the URL so a reload keeps your work. */
+function urlDocId(): string | null {
+  return new URLSearchParams(location.search).get("doc");
+}
+
+function rememberDocId(id: string) {
+  const params = new URLSearchParams(location.search);
+  if (params.get("doc") === id) return;
+  params.set("doc", id);
+  history.replaceState(null, "", `${location.pathname}?${params}`);
+}
+
+async function createStandaloneDoc(body: Record<string, unknown>): Promise<PdfDoc> {
+  const response = await fetch("/api/docs", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`Could not create document (${response.status})`);
+  return (await response.json()) as PdfDoc;
+}
+
+async function loadStandalone() {
+  const id = urlDocId();
+  let doc: PdfDoc | null = null;
+  if (id) {
+    const response = await fetch(`/api/docs/${encodeURIComponent(id)}`);
+    if (response.ok) doc = (await response.json()) as PdfDoc;
+  }
+  if (!doc) doc = await createStandaloneDoc({});
+  rememberDocId(doc.id!);
+  await openDoc(doc, `${docSummary(doc)} · drop a PDF here to open it`);
+}
+
+/** Standalone only: drop a PDF anywhere to open it. */
+async function openDroppedPdf(file: File) {
+  setStatus(`Opening ${file.name}…`);
+  const base64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  const doc = await createStandaloneDoc({ pdfBase64: base64, fileName: file.name });
+  rememberDocId(doc.id!);
+  await openDoc(doc, docSummary(doc));
+}
+
+/** Write the doc straight to our server (no host in between). */
+async function putDoc(doc: PdfDoc): Promise<PdfDoc> {
+  const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id!)}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(doc),
+  });
+  if (!response.ok) throw new Error(`Save failed (${response.status})`);
+  return (await response.json()) as PdfDoc;
+}
+
+async function saveStandalone() {
+  const doc = editor.getDoc();
+  if (!doc.id) {
+    const created = await createStandaloneDoc({});
+    doc.id = created.id;
+    editor.adoptId(created.id!);
+  }
+  const saved = await putDoc(doc);
+  editor.adoptId(saved.id!);
+  rememberDocId(saved.id!);
+  editor.status = `Saved ${saved.updatedAt}`;
+}
+
+/**
+ * Hosted save. Direct PUT to our server: the MCP route goes through the
+ * host's API, which caps tool inputs at 1 MB (any doc with an inline image
+ * blows that). save_doc is only the fallback when we do not know our URL.
+ */
+async function saveHosted() {
+  const doc = editor.getDoc();
+  if (serverBase && doc.id) {
+    const saved = await putDoc(doc);
+    editor.adoptId(saved.id!);
+    return;
+  }
+  const result = await app.callServerTool({ name: "save_doc", arguments: { doc } });
+  if (result.isError) {
+    const text = result.content?.find((part) => part.type === "text");
+    throw new Error(text && "text" in text ? String(text.text) : "Save failed");
+  }
+  const saved = docFromToolResult(result);
+  if (saved?.id) editor.adoptId(saved.id);
+}
+
+async function save() {
+  editor.status = "Saving…";
+  editor.render();
+  if (standalone) await saveStandalone();
+  else {
+    await saveHosted();
+    editor.status = "Saved";
+  }
+  editor.render();
+}
+
+/** Revert is local: drop every edit, keep the pages as they came in. */
+async function revert() {
+  const doc = editor.getDoc();
+  doc.pages = doc.pages.map((page) => ({ ...page, components: [] }));
+  editor.setDoc(doc, "Edits removed");
+  await save();
+}
+
+/** Ask the server for a one-off download link for exactly this doc. */
+async function snapshotUrl(): Promise<string> {
+  const response = await fetch(`${serverBase}/api/snapshots`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(editor.getDoc()),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Snapshot failed (${response.status})`);
+  }
+  const { url } = (await response.json()) as { url: string };
+  return url;
+}
+
+async function downloadPdf() {
+  editor.status = "Preparing PDF…";
+  editor.render();
+  if (!serverBase) {
+    setStatus("Cannot reach the editor server · ask the chat for the file");
+    return;
+  }
+  // The PDF is assembled on the server (pdf-lib), so the download never
+  // depends on the save finishing; that runs alongside.
+  void (standalone ? saveStandalone() : saveHosted()).catch(() => {
+    /* surfaced on explicit Save */
+  });
+  let url: string;
+  try {
+    url = await snapshotUrl();
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "Snapshot failed");
+    return;
+  }
+  if (standalone) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.rel = "noopener";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setStatus("Downloaded PDF");
+    return;
+  }
+  // The sandbox iframe has no allow-downloads, so the host opens the link.
+  const { isError } = await app.openLink({ url });
+  setStatus(isError ? "Host blocked the download link · ask the chat for the file" : "Download opened in a new tab");
+}
+
+document.getElementById("save-btn")!.addEventListener("click", () => {
+  void save().catch((error) => setStatus(error instanceof Error ? error.message : "Save failed"));
+});
+document.getElementById("reset-btn")!.addEventListener("click", () => {
+  void revert().catch((error) => setStatus(error instanceof Error ? error.message : "Revert failed"));
+});
+document.getElementById("download-btn")!.addEventListener("click", () => {
+  void downloadPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Download failed"));
+});
+document.getElementById("panels-btn")!.addEventListener("click", () => {
+  panelsOpen = !panelsOpen;
+  applyLayout();
+});
+document.getElementById("maximize-btn")!.addEventListener("click", () => {
+  void app
+    .requestDisplayMode({ mode: "fullscreen" })
+    .then((result) => setMode(result.mode))
+    .catch(() => setStatus("Host did not allow full screen"));
+});
+document.getElementById("theme-btn")!.addEventListener("click", toggleTheme);
+
+if (standalone) {
+  window.addEventListener("dragover", (event) => event.preventDefault());
+  window.addEventListener("drop", (event) => {
+    const file = event.dataTransfer?.files?.[0];
+    if (file?.type === "application/pdf" || file?.name.toLowerCase().endsWith(".pdf")) {
+      event.preventDefault();
+      event.stopPropagation();
+      void openDroppedPdf(file).catch((error) => setStatus(error instanceof Error ? error.message : "Could not open PDF"));
+    }
+  }, true);
+}
+
+app.onhostcontextchanged = (context) => {
+  if (context.displayMode) setMode(context.displayMode);
+  if (context.theme) {
+    hostTheme = context.theme;
+    applyTheme();
+  }
+};
+
+app.ontoolresult = (result) => {
+  const doc = docFromToolResult(result);
+  if (doc) void openDoc(doc, docSummary(doc));
+};
+
+// Autosave, debounced, so a closed tab or a "give me the file" in chat never
+// sees stale edits.
+let autosave: number | undefined;
+editor.onChange = () => {
+  window.clearTimeout(autosave);
+  autosave = window.setTimeout(() => {
+    const run = standalone ? saveStandalone() : saveHosted();
+    void run.catch(() => {
+      /* surfaced on explicit Save */
+    });
+  }, 800);
+};
+
+async function start() {
+  if (standalone) {
+    await loadStandalone();
+    return;
+  }
+  editor.status = "Waiting for host…";
+  await app.connect();
+  const context = app.getHostContext();
+  setMode(context?.displayMode ?? "inline");
+  if (context?.theme) {
+    hostTheme = context.theme;
+    applyTheme();
+  }
+  void app.sendSizeChanged({ width: window.innerWidth, height: mode === "inline" ? INLINE_HEIGHT : window.innerHeight });
+}
+
+void start().catch((error) => {
+  setStatus(error instanceof Error ? error.message : "Failed to start editor");
+});

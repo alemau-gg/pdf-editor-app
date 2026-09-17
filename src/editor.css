@@ -1,0 +1,912 @@
+/*
+ * Theme: `data-theme="dark" | "light"` on <html>, set from the host context
+ * (Langdock's own theme), the user's toggle, or the OS preference. Dark is
+ * the default so the app never flashes light in a dark host.
+ */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #13141b;
+  --panel: #1f2026;
+  --panel-2: #25262c;
+  --panel-3: #2b2c32;
+  --line: #2b2c32;
+  --line-strong: #37383d;
+  --line-hover: #45464c;
+  --text: #f5f4f2;
+  --muted: #898a8c;
+  --faint: #727376;
+  --accent: #4469fc;
+  --accent-hover: #6987fd;
+  --accent-soft: rgba(68, 105, 252, 0.16);
+  --on-accent: #fff;
+  --danger: #ef4444;
+  --canvas: #13141b;
+  --canvas-glow: #1a1b23;
+  --handle: #4469fc;
+  --handle-fill: #fff;
+  --overlay: rgba(19, 20, 27, 0.8);
+  --shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --font: Inter, "Inter Fallback", Arial, sans-serif;
+  font-family: var(--font);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --panel: #f7f7f8;
+  --panel-2: #efeff1;
+  --panel-3: #e6e6e9;
+  --line: #e5e5e8;
+  --line-strong: #d6d6da;
+  --line-hover: #c4c4c9;
+  --text: #1a1c21;
+  --muted: #6b6c72;
+  --faint: #8a8b90;
+  --accent: #4469fc;
+  --accent-hover: #2f55ea;
+  --accent-soft: rgba(68, 105, 252, 0.12);
+  --on-accent: #fff;
+  --danger: #dc2626;
+  --canvas: #ececee;
+  --canvas-glow: #f4f4f5;
+  --handle: #4469fc;
+  --handle-fill: #fff;
+  --overlay: rgba(255, 255, 255, 0.85);
+  --shadow: 0 24px 80px rgba(20, 22, 30, 0.18);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button:focus,
+input:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+#app {
+  display: grid;
+  grid-template-rows: 48px minmax(0, 1fr) 84px;
+  grid-template-columns: minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+}
+
+.topbar {
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.brand strong {
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.brand span,
+.status {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbar-actions,
+.prop-row,
+.layer-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.topbar-actions {
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.topbar-actions .sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--line-strong);
+}
+
+/* Buttons: compact, 8px radius, Langdock secondary/primary/ghost */
+button.btn,
+.layer-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+button.btn:hover,
+.layer-actions button:hover {
+  background: var(--panel-2);
+  border-color: var(--line-hover);
+}
+
+button.btn:active,
+.layer-actions button:active {
+  background: var(--panel-3);
+}
+
+button.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+button.btn.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+button.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+button.btn.ghost:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.layer-actions button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--muted);
+}
+
+.layer-actions button:hover {
+  color: var(--text);
+}
+
+.layer-actions button svg {
+  width: 15px;
+  height: 15px;
+}
+
+#app {
+  --rail-w: 176px;
+  --props-w: 224px;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--props-w);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.rail,
+.props {
+  background: var(--bg);
+  border-right: 1px solid var(--line);
+  overflow: auto;
+  padding: 12px 10px;
+}
+
+.props {
+  border-right: 0;
+  border-left: 1px solid var(--line);
+}
+
+.rail h2,
+.props h2,
+.filmstrip h2 {
+  margin: 0 0 6px;
+  padding: 0 6px;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.rail-head h2 {
+  margin: 0;
+}
+
+.rail-head .layer-actions {
+  gap: 2px;
+}
+
+.rail-head .layer-actions button {
+  width: 24px;
+  height: 24px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.rail-head .layer-actions button:hover {
+  background: var(--panel-2);
+}
+
+/* Tools: vertical list rows, icon + label + shortcut */
+.tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 18px;
+}
+
+.tool {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tool span {
+  flex: 1;
+}
+
+.tool kbd {
+  font: inherit;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.tool:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.tool.active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.tool.active kbd {
+  color: var(--muted);
+}
+
+.tool svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.layers {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.layer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.layer:hover {
+  background: var(--panel);
+}
+
+.layer[data-active="true"] {
+  background: var(--accent-soft);
+}
+
+.layer small {
+  flex-shrink: 0;
+  color: var(--faint);
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.layer span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Preserved entrance animation marker */
+.anim-badge {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.props-sub {
+  margin-top: 16px !important;
+}
+
+.anim-summary {
+  margin: 0 0 4px;
+  padding: 0 6px;
+  font-size: 13px;
+  text-transform: capitalize;
+}
+
+.props .hint {
+  margin: 0 0 8px;
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/*
+ * Layout is driven by data attributes on #app, set in mcp-app.ts from the
+ * host display mode (inline card / side panel / full screen) and the width:
+ *   data-rail  = full | compact | hidden   (tools + layers)
+ *   data-props = full | compact | hidden   (properties)
+ *   data-mode  = inline | pip | fullscreen | standalone
+ *   data-narrow = 1 below 900px (trim the top bar)
+ */
+.rail {
+  grid-column: 1;
+}
+.viewport-wrap {
+  grid-column: 2;
+}
+.props {
+  grid-column: 3;
+}
+
+#app[data-rail="compact"] {
+  --rail-w: 44px;
+}
+#app[data-rail="compact"] .rail {
+  padding: 8px 6px;
+}
+#app[data-rail="compact"] .rail h2,
+#app[data-rail="compact"] .rail .layers,
+#app[data-rail="compact"] .rail-head .layer-actions,
+#app[data-rail="compact"] .tool span,
+#app[data-rail="compact"] .tool kbd {
+  display: none;
+}
+#app[data-rail="compact"] .tool {
+  justify-content: center;
+  padding: 0;
+}
+#app[data-rail="hidden"] {
+  --rail-w: 0px;
+}
+#app[data-rail="hidden"] .rail {
+  display: none;
+}
+
+#app[data-props="compact"] {
+  --props-w: 196px;
+}
+#app[data-props="hidden"] {
+  --props-w: 0px;
+}
+#app[data-props="hidden"] .props {
+  display: none;
+}
+
+#app[data-narrow="1"] .brand span,
+#app[data-narrow="1"] .topbar-actions .ghost,
+#app[data-narrow="1"] .topbar-actions .sep {
+  display: none;
+}
+
+/* Theme toggle: sun in dark mode, moon in light mode. */
+:root[data-theme="light"] #theme-btn .icon-sun,
+:root:not([data-theme="light"]) #theme-btn .icon-moon {
+  display: none;
+}
+
+/* Side panel: panel toggle + full screen live in the top bar. */
+#panels-btn,
+#maximize-btn {
+  display: none;
+}
+#app[data-mode="pip"] #panels-btn,
+#app[data-mode="pip"] #maximize-btn {
+  display: inline-flex;
+}
+button.btn.icon {
+  width: 30px;
+  padding: 0;
+  color: var(--muted);
+}
+button.btn.icon svg {
+  width: 16px;
+  height: 16px;
+}
+button.btn.icon:hover,
+button.btn.icon[aria-pressed="true"] {
+  color: var(--text);
+}
+button.btn.icon[aria-pressed="true"] {
+  background: var(--panel-2);
+  border-color: var(--line-hover);
+}
+
+/* Inline chat card: slides only. */
+#app[data-mode="inline"] {
+  grid-template-rows: 40px minmax(0, 1fr) 68px;
+}
+#app[data-mode="inline"] .topbar-actions .btn:not(#download-btn) {
+  display: none;
+}
+#app[data-mode="inline"] .brand span {
+  display: none;
+}
+#app[data-mode="inline"] .thumb {
+  width: 80px;
+  height: 45px;
+}
+#app[data-mode="inline"] .add-page {
+  height: 45px;
+}
+
+/* Small standalone windows */
+#app[data-rail="hidden"][data-mode="standalone"],
+#app[data-rail="hidden"][data-mode="fullscreen"] {
+  grid-template-rows: 44px minmax(0, 1fr) 72px;
+}
+
+.viewport-wrap {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  background:
+    radial-gradient(circle at 50% 45%, var(--canvas-glow) 0%, var(--canvas) 70%);
+  overflow: hidden;
+}
+
+#viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  cursor: default;
+  overflow: hidden;
+}
+
+#viewport.panning,
+#viewport.panning * {
+  cursor: grabbing;
+}
+
+#stage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+#page {
+  position: relative;
+  width: 595px;
+  height: 842px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+
+/* The original page, rendered by pdf.js; edits sit on top of it. */
+.page-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+}
+
+.page-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #8a8b90;
+  font-size: 14px;
+}
+
+/* Edit-text tool: outline the original line under the cursor. */
+#viewport.edit-text {
+  cursor: text;
+}
+
+.text-hover {
+  position: absolute;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.el {
+  position: absolute;
+  overflow: hidden;
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.el[data-type="text"] {
+  overflow: visible;
+}
+
+.el img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.el .text {
+  width: 100%;
+  height: 100%;
+  white-space: pre-wrap;
+  outline: none;
+}
+
+.el.editing {
+  z-index: 4;
+  outline: 2px solid var(--accent);
+  border-radius: 4px;
+}
+
+.el.editing .text {
+  user-select: text;
+  cursor: text;
+  caret-color: var(--accent);
+}
+
+.image-ph {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: #8a8b90;
+  background: #eef0f4;
+  font-size: 11px;
+}
+
+#overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 595px;
+  height: 842px;
+  pointer-events: none;
+}
+
+.sel {
+  position: absolute;
+  border: 1.5px solid var(--handle);
+  pointer-events: none;
+}
+
+.handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: var(--handle-fill);
+  border: 1.5px solid var(--handle);
+  pointer-events: auto;
+  cursor: nwse-resize;
+}
+
+.handle.n,
+.handle.s {
+  left: 50%;
+  margin-left: -5px;
+  cursor: ns-resize;
+}
+
+.handle.e,
+.handle.w {
+  top: 50%;
+  margin-top: -5px;
+  cursor: ew-resize;
+}
+
+.handle.n {
+  top: -5px;
+}
+.handle.s {
+  bottom: -5px;
+}
+.handle.e {
+  right: -5px;
+}
+.handle.w {
+  left: -5px;
+}
+.handle.nw {
+  top: -5px;
+  left: -5px;
+  cursor: nwse-resize;
+}
+.handle.ne {
+  top: -5px;
+  right: -5px;
+  cursor: nesw-resize;
+}
+.handle.sw {
+  bottom: -5px;
+  left: -5px;
+  cursor: nesw-resize;
+}
+.handle.se {
+  bottom: -5px;
+  right: -5px;
+  cursor: nwse-resize;
+}
+
+.props .field {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 10px;
+  padding: 0 6px;
+}
+
+.props label {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.props input,
+.props select,
+.props textarea {
+  width: 100%;
+  height: 30px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  padding: 0 8px;
+}
+
+.props input[type="color"] {
+  padding: 2px;
+}
+
+.props textarea {
+  height: auto;
+  min-height: 80px;
+  padding: 6px 8px;
+  resize: vertical;
+}
+
+.props input:hover,
+.props select:hover,
+.props textarea:hover {
+  border-color: var(--line-hover);
+}
+
+.xywh {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.filmstrip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  overflow-x: auto;
+}
+
+.filmstrip h2 {
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.thumbs {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.thumb {
+  flex: 0 0 auto;
+  height: 72px;
+  aspect-ratio: 595 / 842;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  overflow: hidden;
+  cursor: pointer;
+  position: relative;
+}
+
+.thumb:hover {
+  border-color: var(--line-hover);
+}
+
+.thumb[data-active="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.thumb img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.thumb span {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--overlay);
+  color: var(--text);
+  font-size: 10px;
+}
+
+.add-page {
+  width: 40px;
+  height: 72px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.add-page:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.empty-props {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.layers-empty {
+  margin: 4px 0;
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.readout {
+  padding: 6px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.prop-row {
+  margin-bottom: 8px;
+}
+
+.prop-row .btn {
+  flex: 1;
+  justify-content: center;
+}
+
+button.btn.danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.props input[type="range"] {
+  width: 100%;
+  padding: 0;
+  height: 28px;
+  accent-color: var(--accent);
+  border: 0;
+  background: transparent;
+}
