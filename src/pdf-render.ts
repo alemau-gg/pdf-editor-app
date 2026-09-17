@@ -7,6 +7,23 @@ import type { Rotation } from "./types.ts";
 // its worker code on the main thread when it finds the module here.
 (globalThis as unknown as { pdfjsWorker?: unknown }).pdfjsWorker = pdfjsWorker;
 
+// pdf.js 6 uses the ES2026 Map/WeakMap "upsert" methods; polyfill for
+// browsers (and host webviews) that do not ship them yet.
+for (const proto of [Map.prototype, WeakMap.prototype] as unknown as Array<Record<string, unknown>>) {
+  if (typeof proto.getOrInsert !== "function") {
+    proto.getOrInsert = function (this: Map<unknown, unknown>, key: unknown, value: unknown) {
+      if (!this.has(key)) this.set(key, value);
+      return this.get(key);
+    };
+  }
+  if (typeof proto.getOrInsertComputed !== "function") {
+    proto.getOrInsertComputed = function (this: Map<unknown, unknown>, key: unknown, compute: (key: unknown) => unknown) {
+      if (!this.has(key)) this.set(key, compute(key));
+      return this.get(key);
+    };
+  }
+}
+
 export type TextItem = {
   text: string;
   x: number;
@@ -100,7 +117,12 @@ export class PdfSource {
         [e + ux[0]! * w + uy[0]! * descent * h, f + ux[1]! * w + uy[1]! * descent * h],
         [e + uy[0]! * ascent * h, f + uy[1]! * ascent * h],
         [e + ux[0]! * w + uy[0]! * ascent * h, f + ux[1]! * w + uy[1]! * ascent * h],
-      ].map(([px, py]) => pdfjs.Util.applyTransform([px!, py!], viewport.transform) as unknown as [number, number]);
+      ].map(([px, py]) => {
+        // pdf.js 6 transforms in place.
+        const point: [number, number] = [px!, py!];
+        pdfjs.Util.applyTransform(point, viewport.transform);
+        return point;
+      });
       const xs = corners.map((p) => p[0]);
       const ys = corners.map((p) => p[1]);
       const x = Math.min(...xs);

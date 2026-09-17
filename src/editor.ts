@@ -424,7 +424,8 @@ export class PdfEditor {
       this.el<HTMLInputElement>("file").click();
     }
     this.commit(`Added ${created.name.toLowerCase()}`);
-    if (type === "text") this.startTextEdit();
+    // After the mousedown's own focus change, or the caret is lost again.
+    if (type === "text") window.setTimeout(() => this.startTextEdit(), 0);
     return created;
   }
 
@@ -458,7 +459,7 @@ export class PdfEditor {
     this.selectedId = text.id;
     this.tool = "select";
     this.commit("Editing original text");
-    this.startTextEdit();
+    window.setTimeout(() => this.startTextEdit(), 0);
   }
 
   private async assignImage(file: File) {
@@ -780,8 +781,9 @@ export class PdfEditor {
         if (this.pageKey() === key) this.renderPage();
         this.renderThumbs();
       })
-      .catch(() => {
-        this.status = "Could not render page";
+      .catch((error: unknown) => {
+        console.error("Page render failed", error);
+        this.status = `Could not render page: ${error instanceof Error ? error.message : String(error)}`;
         this.renderStatus();
       });
     return undefined;
@@ -794,7 +796,8 @@ export class PdfEditor {
     if (this.textItems.has(key)) return;
     try {
       this.textItems.set(key, await this.source.textItems(page.sourceIndex, page.rotation));
-    } catch {
+    } catch (error) {
+      console.error("Text extraction failed", error);
       this.textItems.set(key, []);
     }
   }
