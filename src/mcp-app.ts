@@ -1,5 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { PdfEditor } from "./editor.ts";
+import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
 import type { PdfDoc } from "./types.ts";
 import { docSummary, emptyDoc } from "./types.ts";
 
@@ -257,6 +258,7 @@ async function revert() {
   doc.pages = doc.pages.map((page) => ({ ...page, components: [] }));
   editor.setDoc(doc, "Edits removed");
   await save();
+  shareChanges();
 }
 
 /** Ask the server for a one-off download link for exactly this doc. */
@@ -349,9 +351,33 @@ app.onhostcontextchanged = (context) => {
   }
 };
 
+/**
+ * Tell the model what the user changed by hand, so a later "what did I
+ * change?" or "now also fix page 2" works without re-reading the file. The
+ * host keeps only the latest snapshot and shows it to the model on the next
+ * turn; nothing is sent when the host does not accept context updates.
+ */
+let baseline: Baseline | null = null;
+let lastContext = "";
+function shareChanges() {
+  if (standalone || !baseline || !app.getHostCapabilities()?.updateModelContext) return;
+  const doc = editor.getDoc();
+  const text = describeChanges(doc, baseline);
+  if (text === lastContext) return;
+  lastContext = text;
+  void app
+    .updateModelContext({ content: [{ type: "text", text }], structuredContent: { docId: doc.id } })
+    .catch(() => {
+      lastContext = "";
+    });
+}
+
 app.ontoolresult = (result) => {
   const doc = docFromToolResult(result);
-  if (doc) void openDoc(doc, docSummary(doc));
+  if (!doc) return;
+  baseline = captureBaseline(doc);
+  lastContext = "";
+  void openDoc(doc, docSummary(doc));
 };
 
 // Autosave, debounced, so a closed tab or a "give me the file" in chat never
@@ -364,6 +390,7 @@ editor.onChange = () => {
     void run.catch(() => {
       /* surfaced on explicit Save */
     });
+    shareChanges();
   }, 800);
 };
 

@@ -438,13 +438,6 @@ export class PdfEditor {
   private editExistingText(item: TextItem) {
     const page = this.current();
     const pad = 1.5;
-    const cover: Component = {
-      ...defaultComponent("whiteout", item.x - pad, item.y - pad),
-      name: `Cover: ${item.text.slice(0, 20)}`,
-      width: item.width + 2 * pad,
-      height: item.height + 2 * pad,
-      background: page.background || "#ffffff",
-    };
     const text: Component = {
       ...defaultComponent("text", item.x, item.y),
       name: item.text.length > 28 ? `${item.text.slice(0, 27)}…` : item.text,
@@ -454,6 +447,15 @@ export class PdfEditor {
       fontSize: item.fontSize,
       fontWeight: item.bold ? 700 : 400,
       lineHeight: Math.min(1.6, Math.max(1, item.height / item.fontSize)),
+      replaces: item.text,
+    };
+    const cover: Component = {
+      ...defaultComponent("whiteout", item.x - pad, item.y - pad),
+      name: `Cover: ${item.text.slice(0, 20)}`,
+      width: item.width + 2 * pad,
+      height: item.height + 2 * pad,
+      background: page.background || "#ffffff",
+      coverFor: text.id,
     };
     page.components.push(clampComponent(cover, page), clampComponent(text, page));
     this.selectedId = text.id;
@@ -568,7 +570,12 @@ export class PdfEditor {
     const copy = structuredClone(this.current());
     copy.id = uid("page");
     copy.name = `${copy.name} copy`;
-    copy.components = copy.components.map((c) => ({ ...c, id: uid(c.type) }));
+    const ids = new Map(copy.components.map((c) => [c.id, uid(c.type)]));
+    copy.components = copy.components.map((c) => ({
+      ...c,
+      id: ids.get(c.id)!,
+      ...(c.coverFor ? { coverFor: ids.get(c.coverFor) } : {}),
+    }));
     this.doc.pages.splice(this.pageIndex + 1, 0, copy);
     this.pageIndex += 1;
     this.selectedId = null;
@@ -698,8 +705,9 @@ export class PdfEditor {
   private duplicate() {
     const selected = this.selected();
     if (!selected) return;
+    const { replaces: _replaces, coverFor: _coverFor, ...rest } = structuredClone(selected);
     const copy = clampComponent(
-      { ...structuredClone(selected), id: uid(selected.type), x: selected.x + 12, y: selected.y + 12, name: `${selected.name} copy` },
+      { ...rest, id: uid(selected.type), x: selected.x + 12, y: selected.y + 12, name: `${selected.name} copy` },
       this.current(),
     );
     this.current().components.push(copy);
