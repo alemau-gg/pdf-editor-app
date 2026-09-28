@@ -580,7 +580,8 @@ button.btn.icon[aria-pressed="true"] {
   left: 0;
   top: 0;
   transform-origin: 0 0;
-  will-change: transform;
+  /* No will-change: a promoted layer would be rasterised once and GPU-scaled
+     when zooming, which blurs text and the page bitmap. */
 }
 
 #page {

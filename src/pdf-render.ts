@@ -37,7 +37,22 @@ export type TextItem = {
 
 export type PageBitmap = { url: string; width: number; height: number; scale: number };
 
-const MAX_SIDE = 2600;
+/** Longest canvas side we render; Safari caps canvases around 4096². */
+const MAX_SIDE = 4096;
+/** Device pixels per pt the renderer will go up to (zoom × DPR, bucketed). */
+export const BITMAP_SCALES = [1, 1.5, 2, 3, 4, 5] as const;
+/** High-resolution bitmaps are big; keep only the last few. */
+const HIGH_RES_KEEP = 4;
+/** Resolved bitmaps, so the editor can pick a cached one synchronously. */
+const settled = new WeakMap<Promise<PageBitmap>, PageBitmap>();
+
+/** Smallest render scale that keeps the page sharp at `zoom` on this screen. */
+export function bitmapScaleFor(zoom: number, pageSidePt: number): number {
+  const want = zoom * (window.devicePixelRatio || 1);
+  const cap = MAX_SIDE / Math.max(1, pageSidePt);
+  const bucket = BITMAP_SCALES.find((scale) => scale >= want) ?? BITMAP_SCALES[BITMAP_SCALES.length - 1];
+  return Math.min(bucket, Math.max(1, Math.floor(cap * 10) / 10));
+}
 
 /** A loaded original PDF: renders pages and reads their text, in display pt. */
 export class PdfSource {
@@ -55,21 +70,51 @@ export class PdfSource {
     return this.doc.numPages;
   }
 
-  /** Rendered page (cached per page + rotation) as a PNG data URL. */
-  render(sourceIndex: number, rotation: Rotation): Promise<PageBitmap> {
-    const key = `${sourceIndex}:${rotation}`;
+  /**
+   * Rendered page at `scale` device pixels per pt (cached per page, rotation
+   * and scale) as a blob URL. High-res entries are evicted oldest-first.
+   */
+  render(sourceIndex: number, rotation: Rotation, scale = 2): Promise<PageBitmap> {
+    const key = `${sourceIndex}:${rotation}@${scale}`;
     let pending = this.bitmaps.get(key);
     if (!pending) {
-      pending = this.renderPage(sourceIndex, rotation);
-      this.bitmaps.set(key, pending);
+      const started = this.renderPage(sourceIndex, rotation, scale);
+      pending = started;
+      this.bitmaps.set(key, started);
+      started.then((bitmap) => settled.set(started, bitmap)).catch(() => this.bitmaps.delete(key));
+      if (scale > 2) this.evictHighRes(key);
     }
     return pending;
   }
 
-  private async renderPage(sourceIndex: number, rotation: Rotation): Promise<PageBitmap> {
+  /** The sharpest bitmap already rendered for a page, if any (no render). */
+  cached(sourceIndex: number, rotation: Rotation): PageBitmap | undefined {
+    const prefix = `${sourceIndex}:${rotation}@`;
+    let best: PageBitmap | undefined;
+    for (const [key, entry] of this.bitmaps) {
+      if (!key.startsWith(prefix)) continue;
+      const bitmap = settled.get(entry);
+      if (bitmap && (!best || bitmap.scale > best.scale)) best = bitmap;
+    }
+    return best;
+  }
+
+  private evictHighRes(keep: string) {
+    const highRes = [...this.bitmaps.keys()].filter((key) => Number(key.split("@")[1]) > 2 && key !== keep);
+    while (highRes.length > HIGH_RES_KEEP - 1) {
+      const key = highRes.shift()!;
+      const entry = this.bitmaps.get(key);
+      this.bitmaps.delete(key);
+      void entry?.then((bitmap) => {
+        settled.delete(entry);
+        URL.revokeObjectURL(bitmap.url);
+      });
+    }
+  }
+
+  private async renderPage(sourceIndex: number, rotation: Rotation, scale: number): Promise<PageBitmap> {
     const page = await this.doc.getPage(sourceIndex + 1);
     const base = page.getViewport({ scale: 1, rotation: page.rotate + rotation });
-    const scale = Math.min(2, MAX_SIDE / Math.max(base.width, base.height));
     const viewport = page.getViewport({ scale, rotation: page.rotate + rotation });
     const canvas = document.createElement("canvas");
     canvas.width = Math.ceil(viewport.width);
@@ -78,7 +123,9 @@ export class PdfSource {
     context.fillStyle = "#fff";
     context.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: context, canvas, viewport }).promise;
-    return { url: canvas.toDataURL("image/png"), width: base.width, height: base.height, scale };
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("Could not encode the page bitmap");
+    return { url: URL.createObjectURL(blob), width: base.width, height: base.height, scale };
   }
 
   /** Text runs of a page, merged into lines, in display coordinates. */

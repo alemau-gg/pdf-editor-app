@@ -1,5 +1,5 @@
 import { cssColorToHex } from "./color.ts";
-import { PdfSource, toPngDataUrl } from "./pdf-render.ts";
+import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
 import { requestSignature } from "./signature.ts";
 import type { Component, Page, PdfDoc } from "./types.ts";
@@ -41,8 +41,8 @@ export class PdfEditor {
   wheelPans = true;
 
   private source: PdfSource | null = null;
-  private bitmaps = new Map<string, PageBitmap>();
   private textItems = new Map<string, TextItem[]>();
+  private sharpenTimer: number | undefined;
   private history: PdfDoc[] = [];
   private future: PdfDoc[] = [];
   private committed: PdfDoc;
@@ -81,7 +81,6 @@ export class PdfEditor {
 
   /** The original PDF bytes for `doc`; pages render from these. */
   async setSource(bytes: Uint8Array | null) {
-    this.bitmaps.clear();
     this.textItems.clear();
     this.source = bytes ? await PdfSource.load(bytes) : null;
     this.render();
@@ -235,6 +234,7 @@ export class PdfEditor {
     this.panY = (height - page.height * this.zoom) / 2;
     this.applyTransform();
     this.renderStatus();
+    this.scheduleSharpen();
   }
 
   private applyTransform() {
@@ -252,6 +252,7 @@ export class PdfEditor {
     this.zoom = zoom;
     this.applyTransform();
     this.renderStatus();
+    this.scheduleSharpen();
   }
 
   private startPan(event: PointerEvent) {
@@ -861,25 +862,40 @@ export class PdfEditor {
     return `${page.sourceIndex}:${page.rotation}`;
   }
 
-  /** Rendered bitmap for a page; kicks off the render and redraws when done. */
+  /**
+   * Bitmap for a page, sharp for the current zoom on this screen. Returns
+   * the best one already rendered right away and, if that is not sharp
+   * enough, renders a finer one and redraws when it lands.
+   */
   private bitmapFor(page: Page): PageBitmap | undefined {
     if (page.sourceIndex < 0 || !this.source) return undefined;
+    const cached = this.source.cached(page.sourceIndex, page.rotation);
+    const scale = bitmapScaleFor(this.zoom, Math.max(page.width, page.height));
+    if (cached && cached.scale >= scale) return cached;
     const key = this.pageKey(page);
-    const cached = this.bitmaps.get(key);
-    if (cached) return cached;
     void this.source
-      .render(page.sourceIndex, page.rotation)
-      .then((bitmap) => {
-        this.bitmaps.set(key, bitmap);
+      .render(page.sourceIndex, page.rotation, scale)
+      .then(() => {
         if (this.pageKey() === key) this.renderPage();
-        this.renderThumbs();
+        if (!cached) this.renderThumbs();
       })
       .catch((error: unknown) => {
         console.error("Page render failed", error);
         this.status = `Could not render page: ${error instanceof Error ? error.message : String(error)}`;
         this.renderStatus();
       });
-    return undefined;
+    return cached;
+  }
+
+  /** After a zoom settles, fetch a sharper bitmap if the current one is soft. */
+  private scheduleSharpen() {
+    window.clearTimeout(this.sharpenTimer);
+    this.sharpenTimer = window.setTimeout(() => {
+      const page = this.current();
+      const shown = this.root.querySelector<HTMLImageElement>("#page .page-bg");
+      const bitmap = this.bitmapFor(page);
+      if (bitmap && shown && shown.src !== bitmap.url) shown.src = bitmap.url;
+    }, 180);
   }
 
   private async ensureTextItems() {
@@ -1019,7 +1035,7 @@ export class PdfEditor {
       button.dataset.active = String(index === this.pageIndex);
       button.style.background = page.background;
       button.style.aspectRatio = `${page.width} / ${page.height}`;
-      const bitmap = page.sourceIndex >= 0 ? this.bitmaps.get(this.pageKey(page)) : undefined;
+      const bitmap = page.sourceIndex >= 0 ? this.source?.cached(page.sourceIndex, page.rotation) : undefined;
       if (bitmap) {
         const img = document.createElement("img");
         img.src = bitmap.url;
