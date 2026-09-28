@@ -489,6 +489,9 @@ function shareChanges() {
 app.ontoolresult = (result) => {
   const doc = docFromToolResult(result);
   if (!doc) return;
+  // Hosts re-deliver the tool result when the chat re-renders. Same doc as
+  // the one on screen: keep the user's selection, history and unsaved edits.
+  if (doc.id && doc.id === editor.doc.id && baseline) return;
   baseline = captureBaseline(doc);
   lastContext = "";
   splitResults = null;

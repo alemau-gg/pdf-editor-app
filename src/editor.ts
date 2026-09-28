@@ -65,6 +65,8 @@ export class PdfEditor {
 
   setDoc(doc: PdfDoc, status = "Loaded") {
     this.finishTextEdit();
+    this.drag = null;
+    this.el("viewport").classList.remove("panning");
     this.doc = structuredClone(doc);
     this.committed = structuredClone(doc);
     this.pageIndex = 0;
@@ -143,10 +145,22 @@ export class PdfEditor {
     this.el("back-btn").addEventListener("click", () => this.nudgeLayer(-1));
 
     const viewport = this.el("viewport");
-    viewport.addEventListener("pointerdown", (event) => this.onPointerDown(event));
+    viewport.addEventListener("pointerdown", (event) => {
+      this.onPointerDown(event);
+      // Keep receiving the drag even when the pointer leaves the (small,
+      // embedded) iframe or the node under it is re-rendered.
+      if (this.drag) {
+        try {
+          viewport.setPointerCapture(event.pointerId);
+        } catch {
+          /* not a pointer we can capture */
+        }
+      }
+    });
     viewport.addEventListener("pointermove", (event) => this.onHover(event));
     window.addEventListener("pointermove", (event) => this.onPointerMove(event));
     window.addEventListener("pointerup", () => this.onPointerUp());
+    window.addEventListener("pointercancel", () => this.onPointerUp());
     viewport.addEventListener(
       "wheel",
       (event) => {
@@ -262,10 +276,15 @@ export class PdfEditor {
     };
   }
 
+  /** Topmost layer under a page point. Thin layers (highlights on a zoomed-out
+   *  page) get a grab area of at least ~20 screen px so they stay draggable. */
   private hit(x: number, y: number): Component | undefined {
-    return [...this.current().components]
-      .reverse()
-      .find((c) => x >= c.x && y >= c.y && x <= c.x + c.width && y <= c.y + c.height);
+    const minSize = 20 / this.zoom;
+    return [...this.current().components].reverse().find((c) => {
+      const padX = Math.max(0, (minSize - c.width) / 2);
+      const padY = Math.max(0, (minSize - c.height) / 2);
+      return x >= c.x - padX && y >= c.y - padY && x <= c.x + c.width + padX && y <= c.y + c.height + padY;
+    });
   }
 
   private hitText(x: number, y: number): TextItem | undefined {
@@ -390,9 +409,21 @@ export class PdfEditor {
         : resizeBox(origin, this.drag.handle!, dx, dy, useGrid);
     const index = page.components.findIndex((component) => component.id === origin.id);
     if (index < 0) return;
-    page.components[index] = clampComponent(next, page);
-    this.renderPage();
+    const updated = clampComponent(next, page);
+    page.components[index] = updated;
+    // Move the existing node rather than rebuilding the page: keeps the
+    // pointer target alive and spares image layers a re-decode per frame.
+    const node = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
+    if (node) this.positionNode(node, updated);
+    else this.renderPage();
     this.renderOverlay();
+  }
+
+  private positionNode(node: HTMLElement, component: Component) {
+    node.style.left = `${component.x}px`;
+    node.style.top = `${component.y}px`;
+    node.style.width = `${component.width}px`;
+    node.style.height = `${component.height}px`;
   }
 
   private onPointerUp() {
@@ -895,10 +926,7 @@ export class PdfEditor {
     el.className = "el";
     el.dataset.id = component.id;
     el.dataset.type = component.type;
-    el.style.left = `${component.x}px`;
-    el.style.top = `${component.y}px`;
-    el.style.width = `${component.width}px`;
-    el.style.height = `${component.height}px`;
+    this.positionNode(el, component);
     el.style.opacity = String(component.opacity);
     el.style.borderRadius = component.borderRadius != null ? `${component.borderRadius}px` : "";
     el.style.background = component.background ?? "";
