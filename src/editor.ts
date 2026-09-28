@@ -1,17 +1,25 @@
 import { cssColorToHex } from "./color.ts";
 import { PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
+import { requestSignature } from "./signature.ts";
 import type { Component, Page, PdfDoc } from "./types.ts";
 import { blankPage, clampComponent, defaultComponent, rotatedSize, uid } from "./types.ts";
 import "./editor.css";
 
-export type Tool = "select" | "text" | "image" | "rect" | "highlight" | "whiteout" | "edittext";
+export type Tool = "select" | "text" | "image" | "rect" | "highlight" | "whiteout" | "edittext" | "sign";
 type Handle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+
+/** Document-level actions the editor delegates to whoever owns the server connection. */
+export type DocAction =
+  | { kind: "split"; afterPage: number }
+  | { kind: "merge" }
+  | { kind: "compress"; level: "light" | "medium" | "strong" };
 
 const HANDLES: Handle[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 const GRID = 4;
 const DRAG_THRESHOLD = 4;
-const TOOL_KEYS: Record<string, Tool> = { v: "select", t: "text", i: "image", r: "rect", h: "highlight", w: "whiteout", e: "edittext" };
+const SIGNATURE_WIDTH = 180;
+const TOOL_KEYS: Record<string, Tool> = { v: "select", t: "text", i: "image", r: "rect", h: "highlight", w: "whiteout", e: "edittext", s: "sign" };
 
 function snap(value: number, enabled: boolean): number {
   return enabled ? Math.round(value / GRID) * GRID : value;
@@ -27,6 +35,8 @@ export class PdfEditor {
   panY = 36;
   status = "Ready";
   onChange: ((doc: PdfDoc) => void) | null = null;
+  /** Split / merge / compress need the server; the host page handles them. */
+  onAction: ((action: DocAction) => void) | null = null;
   /** Whether plain wheel/trackpad scroll pans the canvas (off for inline cards). */
   wheelPans = true;
 
@@ -184,6 +194,7 @@ export class PdfEditor {
       highlight: "Click the page to add a highlight",
       whiteout: "Click the page to cover something",
       edittext: "Click a line of text to edit it",
+      sign: "Click where the signature should go",
     };
     this.status = hints[tool];
     if (tool === "edittext") void this.ensureTextItems();
@@ -296,6 +307,10 @@ export class PdfEditor {
         return;
       }
       this.startPan(event);
+      return;
+    }
+    if (this.tool === "sign") {
+      void this.placeSignature(point.x, point.y);
       return;
     }
     if (this.tool !== "select") {
@@ -411,7 +426,46 @@ export class PdfEditor {
     await this.assignImage(file);
   }
 
-  private placeComponent(type: Exclude<Tool, "select" | "edittext">, x: number, y: number, pickImage = true) {
+  /**
+   * Signature: ask for one (drawn or typed), then drop it as an image layer
+   * centred on the click. Replacing an existing signature keeps its box.
+   */
+  private async placeSignature(x: number, y: number, replaceId: string | null = null) {
+    this.tool = "select";
+    this.renderTools();
+    const signature = await requestSignature();
+    if (!signature) {
+      this.status = "Signature cancelled";
+      this.renderStatus();
+      return;
+    }
+    const page = this.current();
+    const ratio = signature.height / signature.width;
+    const width = Math.min(SIGNATURE_WIDTH, page.width * 0.6);
+    const existing = replaceId ? page.components.find((c) => c.id === replaceId) : undefined;
+    if (existing) {
+      const w = existing.width;
+      this.selectedId = existing.id;
+      this.mutateSelected({ src: signature.src, height: w * ratio }, "Signature replaced");
+      return;
+    }
+    const created: Component = {
+      ...defaultComponent("image", 0, 0),
+      name: "Signature",
+      role: "signature",
+      src: signature.src,
+      objectFit: "contain",
+      width,
+      height: width * ratio,
+    };
+    created.x = snap(x - created.width / 2, true);
+    created.y = snap(y - created.height / 2, true);
+    page.components.push(clampComponent(created, page));
+    this.selectedId = created.id;
+    this.commit("Signed");
+  }
+
+  private placeComponent(type: Exclude<Tool, "select" | "edittext" | "sign">, x: number, y: number, pickImage = true) {
     const created = defaultComponent(type, 0, 0);
     created.x = snap(x - created.width / 2, true);
     created.y = snap(y - created.height / 2, true);
@@ -981,7 +1035,22 @@ export class PdfEditor {
           <button class="btn danger" id="page-del" type="button" ${this.doc.pages.length <= 1 ? "disabled" : ""}>Delete page</button>
         </div>
         <div class="field"><label>Document title</label><input id="doc-name" value="${escape(this.doc.title)}" /></div>
-        <p class="empty-props">Add text, images, highlights or a whiteout from the toolbar. Use <b>Edit text</b> (E) to click a line of the original and rewrite it. Click a layer to change it; double-click text to edit.</p>
+        <h2 class="props-sub">Document</h2>
+        <div class="prop-row">
+          <button class="btn" id="doc-split" type="button" title="Two files: pages 1-${this.pageIndex + 1} and the rest" ${this.pageIndex >= this.doc.pages.length - 1 ? "disabled" : ""}>Split after this page</button>
+        </div>
+        <div class="prop-row">
+          <button class="btn" id="doc-merge" type="button" title="Append the pages of another PDF">Merge PDF…</button>
+        </div>
+        <div class="prop-row">
+          <select id="doc-compress-level" aria-label="Compression level">
+            <option value="light">Light</option>
+            <option value="medium" selected>Medium</option>
+            <option value="strong">Strong</option>
+          </select>
+          <button class="btn" id="doc-compress" type="button" title="Smaller file: images are downsampled and re-encoded">Compress</button>
+        </div>
+        <p class="empty-props">Add text, images, highlights, a whiteout or your <b>signature</b> (S) from the toolbar. Use <b>Edit text</b> (E) to click a line of the original and rewrite it. Click a layer to change it; double-click text to edit.</p>
       `;
       this.bindField("page-name", (value) => {
         this.current().name = value;
@@ -1005,6 +1074,12 @@ export class PdfEditor {
       props.querySelector("#page-down")?.addEventListener("click", () => this.movePage(1));
       props.querySelector("#page-dup")?.addEventListener("click", () => this.duplicatePage());
       props.querySelector("#page-del")?.addEventListener("click", () => this.deletePage());
+      props.querySelector("#doc-split")?.addEventListener("click", () => this.onAction?.({ kind: "split", afterPage: this.pageIndex + 1 }));
+      props.querySelector("#doc-merge")?.addEventListener("click", () => this.onAction?.({ kind: "merge" }));
+      props.querySelector("#doc-compress")?.addEventListener("click", () => {
+        const level = props.querySelector<HTMLSelectElement>("#doc-compress-level")?.value as "light" | "medium" | "strong" | undefined;
+        this.onAction?.({ kind: "compress", level: level ?? "medium" });
+      });
       return;
     }
 
@@ -1044,7 +1119,14 @@ export class PdfEditor {
           : ""
       }
       ${
-        selected.type === "image"
+        selected.type === "image" && selected.role === "signature"
+          ? `
+        <button class="btn" id="prop-resign" type="button">Replace signature</button>
+        <p class="hint">Drag the corners to resize. The signature is embedded as an image with a transparent background.</p>`
+          : ""
+      }
+      ${
+        selected.type === "image" && selected.role !== "signature"
           ? `
         <div class="field"><label>Fit</label>
           <select id="prop-fit">
@@ -1093,6 +1175,9 @@ export class PdfEditor {
     props.querySelector("#prop-file")?.addEventListener("click", () => {
       this.pendingImageId = selected.id;
       this.el<HTMLInputElement>("file").click();
+    });
+    props.querySelector("#prop-resign")?.addEventListener("click", () => {
+      void this.placeSignature(selected.x, selected.y, selected.id);
     });
   }
 

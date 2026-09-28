@@ -1,5 +1,5 @@
 import { App } from "@modelcontextprotocol/ext-apps";
-import { PdfEditor } from "./editor.ts";
+import { type DocAction, PdfEditor } from "./editor.ts";
 import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
 import type { PdfDoc } from "./types.ts";
 import { docSummary, emptyDoc } from "./types.ts";
@@ -138,7 +138,9 @@ async function openDoc(doc: PdfDoc, status: string) {
     return;
   }
   try {
-    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/file`);
+    // The file is cacheable, but a merge changes it under the same id.
+    const version = encodeURIComponent(doc.updatedAt ?? "");
+    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/file?v=${version}`);
     if (!response.ok) throw new Error(`PDF fetch failed (${response.status})`);
     await editor.setSource(new Uint8Array(await response.arrayBuffer()));
     editor.status = status;
@@ -310,6 +312,107 @@ async function downloadPdf() {
   setStatus(isError ? "Host blocked the download link · ask the chat for the file" : "Download opened in a new tab");
 }
 
+/** Open a URL the way the surface allows: a link click standalone, the host otherwise. */
+async function openUrl(url: string): Promise<boolean> {
+  if (standalone) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.rel = "noopener";
+    link.target = "_blank";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    return true;
+  }
+  const { isError } = await app.openLink({ url });
+  return !isError;
+}
+
+async function postDocAction<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  const doc = editor.getDoc();
+  if (!doc.id) throw new Error("Save the document first");
+  const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...body, doc }),
+  });
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(payload?.error ?? `${path} failed (${response.status})`);
+  }
+  return (await response.json()) as T;
+}
+
+function readFileBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+type SplitResponse = { parts: Array<{ id: string; title: string; pages: string; pageCount: number; downloadUrl: string }> };
+type CompressResponse = { doc: PdfDoc; before: number; after: number; images: number; imagesSkipped: boolean; summary: string; downloadUrl: string };
+
+async function splitDoc(afterPage: number) {
+  if (!serverBase) throw new Error("Cannot reach the editor server");
+  setStatus(`Splitting after page ${afterPage}…`);
+  const { parts } = await postDocAction<SplitResponse>("split", { afterPage });
+  let opened = 0;
+  for (const part of parts) if (await openUrl(part.downloadUrl)) opened += 1;
+  const label = parts.map((part) => `pages ${part.pages}`).join(" and ");
+  setStatus(
+    opened === parts.length
+      ? `Split into ${parts.length} files (${label}) · downloads opened`
+      : `Split into ${parts.length} files (${label}) · the host blocked a download, ask the chat for the files`,
+  );
+  splitResults = parts.map((part) => ({ docId: part.id, title: part.title, pages: part.pages }));
+  shareChanges();
+}
+
+function pickPdf(): Promise<File | null> {
+  return new Promise((resolve) => {
+    const input = document.getElementById("pdf-file") as HTMLInputElement;
+    input.value = "";
+    input.onchange = () => resolve(input.files?.[0] ?? null);
+    // No change event fires when the picker is dismissed; treat focus return as a cancel.
+    window.addEventListener("focus", () => window.setTimeout(() => resolve(input.files?.[0] ?? null), 400), { once: true });
+    input.click();
+  });
+}
+
+async function mergeDoc() {
+  if (!serverBase) throw new Error("Cannot reach the editor server");
+  const file = await pickPdf();
+  if (!file) return;
+  setStatus(`Merging ${file.name}…`);
+  const merged = await postDocAction<PdfDoc>("merge", { pdfBase64: await readFileBase64(file), fileName: file.name });
+  await openDoc(merged, `Merged ${file.name} · ${docSummary(merged)}`);
+  shareChanges();
+}
+
+async function compressDoc(level: "light" | "medium" | "strong") {
+  if (!serverBase) throw new Error("Cannot reach the editor server");
+  setStatus(`Compressing (${level})…`);
+  const result = await postDocAction<CompressResponse>("compress", { level });
+  if (result.after >= result.before * 0.99) {
+    setStatus(result.summary);
+    return;
+  }
+  // The compressed file is a new document (edits are now part of its pages).
+  if (standalone) rememberDocId(result.doc.id!);
+  await openDoc(result.doc, `Compressed ${result.summary}${result.imagesSkipped ? " · images not re-encoded on this server" : ""}`);
+  baseline = captureBaseline(result.doc);
+  compressedFrom = { before: result.before, after: result.after };
+  shareChanges();
+}
+
+editor.onAction = (action: DocAction) => {
+  const run = action.kind === "split" ? splitDoc(action.afterPage) : action.kind === "merge" ? mergeDoc() : compressDoc(action.level);
+  void run.catch((error) => setStatus(error instanceof Error ? error.message : `${action.kind} failed`));
+};
+
 document.getElementById("save-btn")!.addEventListener("click", () => {
   void save().catch((error) => setStatus(error instanceof Error ? error.message : "Save failed"));
 });
@@ -359,10 +462,21 @@ app.onhostcontextchanged = (context) => {
  */
 let baseline: Baseline | null = null;
 let lastContext = "";
+/** Results of document actions done from the UI, so the model can find the files. */
+let splitResults: Array<{ docId: string; title: string; pages: string }> | null = null;
+let compressedFrom: { before: number; after: number } | null = null;
 function shareChanges() {
   if (standalone || !baseline || !app.getHostCapabilities()?.updateModelContext) return;
   const doc = editor.getDoc();
-  const text = describeChanges(doc, baseline);
+  let text = describeChanges(doc, baseline);
+  if (splitResults) {
+    text += `\nThe user split the document from the editor into ${splitResults.length} files (use export_pdf with these docIds to hand them over): ${splitResults
+      .map((part) => `"${part.title}" pages ${part.pages} → docId ${part.docId}`)
+      .join("; ")}.`;
+  }
+  if (compressedFrom) {
+    text += `\nThe user compressed the document from the editor (${Math.round(compressedFrom.before / 1024)} KB → ${Math.round(compressedFrom.after / 1024)} KB). The editor now shows the compressed copy, docId ${doc.id}; use that id for export_pdf.`;
+  }
   if (text === lastContext) return;
   lastContext = text;
   void app
@@ -377,6 +491,8 @@ app.ontoolresult = (result) => {
   if (!doc) return;
   baseline = captureBaseline(doc);
   lastContext = "";
+  splitResults = null;
+  compressedFrom = null;
   void openDoc(doc, docSummary(doc));
 };
 

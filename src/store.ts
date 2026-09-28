@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { PDFDocument } from "pdf-lib";
+import { extractPages, mergePdfs, pdfPageCount } from "./pdf-pages.ts";
 import type { DocSource, Page, PdfDoc } from "./types.ts";
-import { blankPage, emptyDoc } from "./types.ts";
+import { blankPage, emptyDoc, uid } from "./types.ts";
 
 /**
  * Document storage keyed by doc id.
@@ -110,6 +111,54 @@ export const docStore = {
     prune(sources);
     sources.set(id, { value: bytes, expires: Date.now() + DOC_TTL_MS });
     return put(doc);
+  },
+
+  /**
+   * New doc from a subset of `doc`'s pages (0-based indices into doc.pages,
+   * in the given order). Edits stay editable: the original pages those
+   * pages refer to are pulled into a new source PDF and re-indexed.
+   */
+  async createFromPages(doc: PdfDoc, indices: number[], title: string, source: DocSource = "user"): Promise<PdfDoc> {
+    const picked = indices.map((index) => doc.pages[index]).filter((page): page is Page => !!page);
+    if (!picked.length) throw new Error("No pages selected");
+    const bytes = this.getSource(doc.id);
+    const used = [...new Set(picked.map((page) => page.sourceIndex).filter((index) => index >= 0))];
+    const remap = new Map(used.map((sourceIndex, position) => [sourceIndex, position]));
+    const pages = picked.map((page) => ({
+      ...structuredClone(page),
+      id: uid("page"),
+      sourceIndex: bytes && remap.has(page.sourceIndex) ? remap.get(page.sourceIndex)! : -1,
+    }));
+    const id = newId();
+    const hasSource = !!bytes && used.length > 0;
+    if (hasSource) {
+      prune(sources);
+      sources.set(id, { value: await extractPages(bytes!, used, title), expires: Date.now() + DOC_TTL_MS });
+    }
+    const fileName = doc.fileName ? doc.fileName.replace(/(\.pdf)?$/i, ` - ${title}.pdf`) : `${title}.pdf`;
+    return put(normalize({ ...emptyDoc(title), fileName, pages }, id, source, hasSource));
+  },
+
+  /**
+   * Append every page of another PDF to an existing doc. Its edits are kept
+   * (the original pages keep their indices; the new ones follow).
+   */
+  async appendPdf(id: string, bytes: Uint8Array): Promise<PdfDoc> {
+    const doc = this.get(id);
+    if (!doc) throw new Error(`Unknown document ${id}`);
+    if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
+    const existing = this.getSource(id);
+    const offset = existing ? await pdfPageCount(existing) : 0;
+    const merged = existing ? await mergePdfs([existing, bytes]) : bytes;
+    if (merged.length > MAX_PDF_BYTES) throw new Error("Merged PDF would exceed 40 MB");
+    const appended = (await pagesFromPdf(bytes)).map((page, index) => ({
+      ...page,
+      name: `Page ${doc.pages.length + index + 1}`,
+      sourceIndex: page.sourceIndex + offset,
+    }));
+    prune(sources);
+    sources.set(id, { value: merged, expires: Date.now() + DOC_TTL_MS });
+    return put(normalize({ ...doc, pages: [...doc.pages, ...appended] }, id, doc.source, true));
   },
 
   /**

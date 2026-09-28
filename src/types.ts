@@ -37,8 +37,9 @@ export type Component = {
   padding?: number;
   /** Highlighter: multiply with the page underneath so text stays legible. */
   blend?: "multiply";
-  /** Marks a rect that hides part of the original page (whiteout). */
-  role?: "whiteout" | "highlight";
+  /** Marks a rect that hides part of the original page (whiteout), a
+   *  highlighter rect, or an image that is a signature. */
+  role?: "whiteout" | "highlight" | "signature";
   /** Text layer from "Edit text": the original line it rewrites. */
   replaces?: string;
   /** Whiteout from "Edit text": id of the text layer it sits under. */

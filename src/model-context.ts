@@ -35,6 +35,7 @@ function describeComponent(c: Component, page: Page): string | null {
     }
     return `added text ${quote(text)} ${at(c)}`;
   }
+  if (c.type === "image" && c.role === "signature") return `signed (placed a signature) ${at(c)}, ${size(c)}`;
   if (c.type === "image") return `added an image ${at(c)}, ${size(c)}`;
   if (c.role === "highlight" || c.blend === "multiply") return `highlighted an area ${at(c)}, ${size(c)}`;
   if (c.role === "whiteout") return `covered (whited out) an area ${at(c)}, ${size(c)}`;

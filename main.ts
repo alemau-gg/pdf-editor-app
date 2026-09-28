@@ -5,8 +5,12 @@ import type { Request, Response } from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
+import type { CompressLevel } from "./src/pdf-compress.ts";
 import { docToPdf } from "./src/pdf-export.ts";
+import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, MAX_PDF_BYTES } from "./src/store.ts";
+import type { PdfDoc } from "./src/types.ts";
 import { fileSlug } from "./src/types.ts";
 import { createServer } from "./server.ts";
 
@@ -96,6 +100,81 @@ async function start() {
   app.put("/api/docs/:id", (req, res) => {
     try {
       res.json(docStore.save({ ...req.body, id: String(req.params.id) }));
+    } catch (error) {
+      fail(res, error);
+    }
+  });
+
+  // The editor's document-level actions. Each starts from the doc as the
+  // client has it on screen (`doc` in the body) so unsaved edits count.
+  const bodyDoc = (req: Request): PdfDoc | undefined => {
+    const doc = req.body?.doc as PdfDoc | undefined;
+    if (!doc?.pages?.length) return undefined;
+    return docStore.save({ ...doc, id: String(req.params.id) });
+  };
+  const downloadLink = (req: Request, doc: PdfDoc) => `${publicBaseUrl(req)}/download/${docStore.snapshot(doc)}`;
+
+  app.post("/api/docs/:id/split", async (req, res) => {
+    try {
+      const doc = bodyDoc(req) ?? docStore.get(String(req.params.id));
+      if (!doc) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+      const count = doc.pages.length;
+      const groups = Array.isArray(req.body?.ranges)
+        ? parseRanges(req.body.ranges.map(String), count)
+        : splitAfter(Number(req.body?.afterPage), count);
+      const parts = [];
+      for (const [index, group] of groups.entries()) {
+        const part = await docStore.createFromPages(doc, group, `${doc.title} - Part ${index + 1}`);
+        parts.push({ id: part.id, title: part.title, pages: describeIndices(group), pageCount: part.pages.length, downloadUrl: downloadLink(req, part) });
+      }
+      res.json({ parts });
+    } catch (error) {
+      fail(res, error);
+    }
+  });
+
+  app.post("/api/docs/:id/merge", async (req, res) => {
+    try {
+      const doc = bodyDoc(req) ?? docStore.get(String(req.params.id));
+      if (!doc) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+      const base64 = typeof req.body?.pdfBase64 === "string" ? req.body.pdfBase64 : "";
+      if (!base64) throw new Error("Missing pdfBase64");
+      const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+      if (!Buffer.from(bytes.subarray(0, 1024)).toString("latin1").includes("%PDF-")) throw new Error("That file is not a PDF");
+      res.json(await docStore.appendPdf(doc.id!, bytes));
+    } catch (error) {
+      fail(res, error);
+    }
+  });
+
+  app.post("/api/docs/:id/compress", async (req, res) => {
+    try {
+      const doc = bodyDoc(req) ?? docStore.get(String(req.params.id));
+      if (!doc) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+      const level = (["light", "medium", "strong"].includes(req.body?.level) ? req.body.level : "medium") as CompressLevel;
+      const result = await compressPdf(await docToPdf(doc, docStore.getSource(doc.id)), level);
+      const compressed = await docStore.createFromPdf(result.bytes, `${fileSlug(doc.title)}-compressed.pdf`, "user", `${doc.title} (compressed)`);
+      res.json({
+        doc: compressed,
+        before: result.before,
+        after: result.after,
+        images: result.images,
+        imagesSkipped: !!result.imagesSkipped,
+        summary:
+          result.after < result.before * 0.99
+            ? `${formatBytes(result.before)} → ${formatBytes(result.after)} (${Math.round(((result.before - result.after) / result.before) * 100)}% smaller)`
+            : `Already compact (${formatBytes(result.before)}), nothing to gain`,
+        downloadUrl: downloadLink(req, compressed),
+      });
     } catch (error) {
       fail(res, error);
     }
