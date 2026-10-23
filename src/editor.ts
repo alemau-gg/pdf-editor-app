@@ -19,6 +19,8 @@ const HANDLES: Handle[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 const GRID = 4;
 const DRAG_THRESHOLD = 4;
 const SIGNATURE_WIDTH = 180;
+/** Gap between pages in stage (unscaled) units — matches `#pages` CSS gap. */
+const PAGE_GAP = 24;
 const TOOL_KEYS: Record<string, Tool> = { v: "select", t: "text", i: "image", r: "rect", h: "highlight", w: "whiteout", e: "edittext", s: "sign" };
 
 function snap(value: number, enabled: boolean): number {
@@ -173,6 +175,7 @@ export class PdfEditor {
           this.panX -= event.deltaX;
           this.panY -= event.deltaY;
           this.applyTransform();
+          this.syncPageFromView();
         }
       },
       { passive: false },
@@ -222,6 +225,26 @@ export class PdfEditor {
     return node;
   }
 
+  private stageWidth(): number {
+    return Math.max(1, ...this.doc.pages.map((page) => page.width));
+  }
+
+  /** Y of a page's top edge in stage coordinates (stacked with PAGE_GAP). */
+  private pageTop(index: number): number {
+    let y = 0;
+    for (let i = 0; i < index; i++) y += (this.doc.pages[i]?.height ?? 0) + PAGE_GAP;
+    return y;
+  }
+
+  private pageNode(index = this.pageIndex): HTMLElement | null {
+    return this.root.querySelector(`.page-wrap[data-index="${index}"] .page`);
+  }
+
+  private overlayNode(index = this.pageIndex): HTMLElement | null {
+    return this.root.querySelector(`.page-wrap[data-index="${index}"] .page-overlay`);
+  }
+
+  /** Fit page width; keep the focused page near the top (scroll for the rest). */
   private fit() {
     const viewport = this.el("viewport");
     const pad = 40;
@@ -229,12 +252,61 @@ export class PdfEditor {
     const height = viewport.clientHeight;
     if (width < 40 || height < 40) return;
     const page = this.current();
-    this.zoom = Math.max(0.1, Math.min((width - pad) / page.width, (height - pad) / page.height));
-    this.panX = (width - page.width * this.zoom) / 2;
-    this.panY = (height - page.height * this.zoom) / 2;
+    const stackW = this.stageWidth();
+    this.zoom = Math.max(0.1, (width - pad) / stackW);
+    this.panX = (width - stackW * this.zoom) / 2;
+    if (this.doc.pages.length === 1) {
+      this.panY = (height - page.height * this.zoom) / 2;
+    } else {
+      this.panY = pad - this.pageTop(this.pageIndex) * this.zoom;
+    }
     this.applyTransform();
     this.renderStatus();
     this.scheduleSharpen();
+  }
+
+  /** Pan so `index` sits near the top of the viewport without changing zoom. */
+  private scrollToPage(index: number) {
+    const viewport = this.el("viewport");
+    const pad = 36;
+    const stackW = this.stageWidth();
+    this.panX = (viewport.clientWidth - stackW * this.zoom) / 2;
+    this.panY = pad - this.pageTop(index) * this.zoom;
+    this.applyTransform();
+    this.scheduleSharpen();
+  }
+
+  /**
+   * While scrolling with nothing selected, treat the page nearest the upper
+   * third of the viewport as current (thumbs, status, props).
+   */
+  private syncPageFromView() {
+    if (this.selectedId || this.drag?.kind === "move" || this.drag?.kind === "resize") return;
+    const viewport = this.el("viewport");
+    const vrect = viewport.getBoundingClientRect();
+    if (vrect.height < 1) return;
+    const focusY = vrect.top + Math.min(120, vrect.height * 0.35);
+    let best = this.pageIndex;
+    let bestDist = Infinity;
+    this.root.querySelectorAll<HTMLElement>(".page-wrap").forEach((wrap) => {
+      const rect = wrap.getBoundingClientRect();
+      if (rect.bottom < vrect.top || rect.top > vrect.bottom) return;
+      const index = Number(wrap.dataset.index);
+      if (!Number.isFinite(index)) return;
+      const dist = Math.abs(rect.top - focusY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = index;
+      }
+    });
+    if (best === this.pageIndex) return;
+    this.pageIndex = best;
+    this.renderThumbs();
+    this.renderStatus();
+    this.renderLayers();
+    this.renderProps();
+    this.scheduleSharpen();
+    if (this.tool === "edittext") void this.ensureTextItems();
   }
 
   private applyTransform() {
@@ -267,14 +339,50 @@ export class PdfEditor {
     this.el("viewport").classList.add("panning");
   }
 
-  private clientToPage(event: PointerEvent | MouseEvent | DragEvent): { x: number; y: number } {
-    const rect = this.el("page").getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) return { x: 0, y: 0 };
-    const page = this.current();
+  private clientToPage(event: PointerEvent | MouseEvent | DragEvent): { x: number; y: number; pageIndex: number } {
+    const wraps = [...this.root.querySelectorAll<HTMLElement>(".page-wrap")];
+    let nearest: { index: number; page: Page; rect: DOMRect; dist: number } | null = null;
+    for (const wrap of wraps) {
+      const node = wrap.querySelector<HTMLElement>(".page");
+      const index = Number(wrap.dataset.index);
+      const page = this.doc.pages[index];
+      if (!node || !page) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) continue;
+      const inside =
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+      if (inside) {
+        return {
+          x: ((event.clientX - rect.left) / rect.width) * page.width,
+          y: ((event.clientY - rect.top) / rect.height) * page.height,
+          pageIndex: index,
+        };
+      }
+      const cx = Math.min(Math.max(event.clientX, rect.left), rect.right);
+      const cy = Math.min(Math.max(event.clientY, rect.top), rect.bottom);
+      const dist = Math.hypot(event.clientX - cx, event.clientY - cy);
+      if (!nearest || dist < nearest.dist) nearest = { index, page, rect, dist };
+    }
+    if (!nearest) return { x: 0, y: 0, pageIndex: this.pageIndex };
     return {
-      x: ((event.clientX - rect.left) / rect.width) * page.width,
-      y: ((event.clientY - rect.top) / rect.height) * page.height,
+      x: ((event.clientX - nearest.rect.left) / nearest.rect.width) * nearest.page.width,
+      y: ((event.clientY - nearest.rect.top) / nearest.rect.height) * nearest.page.height,
+      pageIndex: nearest.index,
     };
+  }
+
+  /** Switch the focused page (layers / props / status) without a full re-render. */
+  private focusPage(index: number) {
+    if (index === this.pageIndex || index < 0 || index >= this.doc.pages.length) return;
+    this.pageIndex = index;
+    this.renderThumbs();
+    this.renderStatus();
+    this.renderLayers();
+    this.renderProps();
+    if (this.tool === "edittext") void this.ensureTextItems();
   }
 
   /** Topmost layer under a page point. Thin layers (highlights on a zoomed-out
@@ -320,6 +428,7 @@ export class PdfEditor {
     }
 
     const point = this.clientToPage(event);
+    this.focusPage(point.pageIndex);
     if (this.tool === "edittext") {
       const item = this.hitText(point.x, point.y);
       if (item) {
@@ -371,19 +480,25 @@ export class PdfEditor {
   private onHover(event: PointerEvent) {
     if (this.tool !== "edittext" || this.drag) return;
     const point = this.clientToPage(event);
-    const item = this.hitText(point.x, point.y);
-    const hover = this.root.querySelector<HTMLElement>(".text-hover");
-    if (!item) {
-      hover?.remove();
-      return;
-    }
-    const box = hover ?? document.createElement("div");
-    box.className = "text-hover";
-    box.style.left = `${item.x - 2}px`;
-    box.style.top = `${item.y - 2}px`;
-    box.style.width = `${item.width + 4}px`;
-    box.style.height = `${item.height + 4}px`;
-    if (!hover) this.el("overlay").append(box);
+    const page = this.doc.pages[point.pageIndex];
+    if (!page) return;
+    void this.ensureTextItems(page);
+    const item = (this.textItems.get(this.pageKey(page)) ?? []).find(
+      (t) => point.x >= t.x - 2 && point.y >= t.y - 2 && point.x <= t.x + t.width + 2 && point.y <= t.y + t.height + 2,
+    );
+    this.root.querySelectorAll(".text-hover").forEach((node) => {
+      if (!item || node.parentElement !== this.overlayNode(point.pageIndex)) node.remove();
+    });
+    if (!item) return;
+    const overlay = this.overlayNode(point.pageIndex);
+    if (!overlay) return;
+    const hover = overlay.querySelector<HTMLElement>(".text-hover") ?? document.createElement("div");
+    hover.className = "text-hover";
+    hover.style.left = `${item.x - 2}px`;
+    hover.style.top = `${item.y - 2}px`;
+    hover.style.width = `${item.width + 4}px`;
+    hover.style.height = `${item.height + 4}px`;
+    if (!hover.parentElement) overlay.append(hover);
   }
 
   private onPointerMove(event: PointerEvent) {
@@ -400,7 +515,10 @@ export class PdfEditor {
 
     const useGrid = !event.altKey;
     const page = this.current();
-    const rect = this.el("page").getBoundingClientRect();
+    const pageEl = this.pageNode();
+    if (!pageEl) return;
+    const rect = pageEl.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
     const dx = ((event.clientX - this.drag.startX) / rect.width) * page.width;
     const dy = ((event.clientY - this.drag.startY) / rect.height) * page.height;
     const origin = this.drag.origin;
@@ -416,7 +534,7 @@ export class PdfEditor {
     // pointer target alive and spares image layers a re-decode per frame.
     const node = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
     if (node) this.positionNode(node, updated);
-    else this.renderPage();
+    else this.renderPages();
     this.renderOverlay();
   }
 
@@ -433,6 +551,7 @@ export class PdfEditor {
     this.drag = null;
     if (drag.kind === "pan") {
       this.el("viewport").classList.remove("panning");
+      this.syncPageFromView();
       return;
     }
     if (drag.moved) this.commit("Moved");
@@ -441,6 +560,7 @@ export class PdfEditor {
   private onDoubleClick(event: MouseEvent) {
     if (this.editing) return;
     const point = this.clientToPage(event);
+    this.focusPage(point.pageIndex);
     const hit = this.hit(point.x, point.y);
     if (hit?.type === "text") {
       this.selectedId = hit.id;
@@ -453,6 +573,7 @@ export class PdfEditor {
     const file = event.dataTransfer?.files?.[0];
     if (!file?.type.startsWith("image/")) return;
     const point = this.clientToPage(event);
+    this.focusPage(point.pageIndex);
     const created = this.placeComponent("image", point.x, point.y, false);
     this.pendingImageId = created.id;
     await this.assignImage(file);
@@ -586,7 +707,7 @@ export class PdfEditor {
   private startTextEdit() {
     if (this.selected()?.type !== "text") return;
     this.editing = true;
-    this.renderPage();
+    this.renderPages();
     this.renderOverlay();
     const node = this.textNode();
     const wrap = this.root.querySelector(`.el[data-id="${this.selectedId}"]`);
@@ -649,7 +770,7 @@ export class PdfEditor {
     this.pageIndex += 1;
     this.selectedId = null;
     this.commit("Added blank page");
-    this.refit();
+    this.scrollToPage(this.pageIndex);
   }
 
   private duplicatePage() {
@@ -666,6 +787,7 @@ export class PdfEditor {
     this.pageIndex += 1;
     this.selectedId = null;
     this.commit("Duplicated page");
+    this.scrollToPage(this.pageIndex);
   }
 
   private deletePage() {
@@ -678,7 +800,7 @@ export class PdfEditor {
     this.pageIndex = Math.min(this.pageIndex, this.doc.pages.length - 1);
     this.selectedId = null;
     this.commit("Deleted page");
-    this.refit();
+    this.scrollToPage(this.pageIndex);
   }
 
   private movePage(direction: 1 | -1) {
@@ -688,6 +810,7 @@ export class PdfEditor {
     this.doc.pages.splice(next, 0, page!);
     this.pageIndex = next;
     this.commit(direction > 0 ? "Moved page down" : "Moved page up");
+    this.scrollToPage(this.pageIndex);
   }
 
   /** Rotate the page view; layers turn with it so they stay on their content. */
@@ -706,7 +829,7 @@ export class PdfEditor {
     page.height = height;
     page.rotation = rotation;
     this.commit(by > 0 ? "Rotated clockwise" : "Rotated counter-clockwise");
-    this.refit();
+    this.scrollToPage(this.pageIndex);
   }
 
   // ---- keyboard ------------------------------------------------------------
@@ -784,8 +907,8 @@ export class PdfEditor {
     this.pageIndex = index;
     this.selectedId = null;
     this.render();
+    this.scrollToPage(index);
     if (this.tool === "edittext") void this.ensureTextItems();
-    this.refit();
   }
 
   private duplicate() {
@@ -837,7 +960,7 @@ export class PdfEditor {
     this.el("deck-title").textContent = this.doc.title;
     this.renderTools();
     this.applyTransform();
-    this.renderPage();
+    this.renderPages();
     this.renderOverlay();
     this.renderLayers();
     this.renderProps();
@@ -867,7 +990,7 @@ export class PdfEditor {
    * the best one already rendered right away and, if that is not sharp
    * enough, renders a finer one and redraws when it lands.
    */
-  private bitmapFor(page: Page): PageBitmap | undefined {
+  private bitmapFor(page: Page, pageIndex = this.doc.pages.indexOf(page)): PageBitmap | undefined {
     if (page.sourceIndex < 0 || !this.source) return undefined;
     const cached = this.source.cached(page.sourceIndex, page.rotation);
     const scale = bitmapScaleFor(this.zoom, Math.max(page.width, page.height));
@@ -876,7 +999,8 @@ export class PdfEditor {
     void this.source
       .render(page.sourceIndex, page.rotation, scale)
       .then(() => {
-        if (this.pageKey() === key) this.renderPage();
+        const still = this.doc.pages[pageIndex];
+        if (still && this.pageKey(still) === key) this.paintPageBitmap(pageIndex, still);
         if (!cached) this.renderThumbs();
       })
       .catch((error: unknown) => {
@@ -887,19 +1011,43 @@ export class PdfEditor {
     return cached;
   }
 
-  /** After a zoom settles, fetch a sharper bitmap if the current one is soft. */
+  /** Swap in a sharper (or first) bitmap without rebuilding every layer. */
+  private paintPageBitmap(index: number, page: Page) {
+    const node = this.pageNode(index);
+    if (!node) return;
+    const bitmap = this.source?.cached(page.sourceIndex, page.rotation);
+    if (!bitmap) return;
+    const shown = node.querySelector<HTMLImageElement>(".page-bg");
+    if (shown) {
+      if (shown.src !== bitmap.url) shown.src = bitmap.url;
+      return;
+    }
+    node.querySelector(".page-loading")?.remove();
+    const img = document.createElement("img");
+    img.className = "page-bg";
+    img.src = bitmap.url;
+    img.alt = "";
+    img.draggable = false;
+    node.prepend(img);
+  }
+
+  /** After a zoom settles, fetch sharper bitmaps for pages near the viewport. */
   private scheduleSharpen() {
     window.clearTimeout(this.sharpenTimer);
     this.sharpenTimer = window.setTimeout(() => {
-      const page = this.current();
-      const shown = this.root.querySelector<HTMLImageElement>("#page .page-bg");
-      const bitmap = this.bitmapFor(page);
-      if (bitmap && shown && shown.src !== bitmap.url) shown.src = bitmap.url;
+      const from = Math.max(0, this.pageIndex - 1);
+      const to = Math.min(this.doc.pages.length - 1, this.pageIndex + 2);
+      for (let i = from; i <= to; i++) {
+        const page = this.doc.pages[i]!;
+        const bitmap = this.bitmapFor(page, i);
+        if (!bitmap) continue;
+        const shown = this.pageNode(i)?.querySelector<HTMLImageElement>(".page-bg");
+        if (shown && shown.src !== bitmap.url) shown.src = bitmap.url;
+      }
     }, 180);
   }
 
-  private async ensureTextItems() {
-    const page = this.current();
+  private async ensureTextItems(page = this.current()) {
     if (page.sourceIndex < 0 || !this.source) return;
     const key = this.pageKey(page);
     if (this.textItems.has(key)) return;
@@ -911,30 +1059,46 @@ export class PdfEditor {
     }
   }
 
-  private renderPage() {
-    const page = this.current();
-    const node = this.el("page");
-    node.style.width = `${page.width}px`;
-    node.style.height = `${page.height}px`;
-    node.style.background = page.background;
-    this.el("overlay").style.width = `${page.width}px`;
-    this.el("overlay").style.height = `${page.height}px`;
-    const children: HTMLElement[] = [];
-    const bitmap = this.bitmapFor(page);
-    if (bitmap) {
-      const img = document.createElement("img");
-      img.className = "page-bg";
-      img.src = bitmap.url;
-      img.alt = "";
-      img.draggable = false;
-      children.push(img);
-    } else if (page.sourceIndex >= 0) {
-      const loading = document.createElement("div");
-      loading.className = "page-loading";
-      loading.textContent = this.source ? "Rendering page…" : "Loading PDF…";
-      children.push(loading);
-    }
-    node.replaceChildren(...children, ...page.components.map((component) => this.componentNode(component)));
+  private renderPages() {
+    const pages = this.el("pages");
+    pages.style.width = `${this.stageWidth()}px`;
+    pages.replaceChildren(
+      ...this.doc.pages.map((page, index) => {
+        const wrap = document.createElement("div");
+        wrap.className = "page-wrap";
+        wrap.dataset.index = String(index);
+        wrap.style.width = `${page.width}px`;
+
+        const node = document.createElement("div");
+        node.className = "page";
+        node.style.width = `${page.width}px`;
+        node.style.height = `${page.height}px`;
+        node.style.background = page.background;
+
+        const children: HTMLElement[] = [];
+        const bitmap = this.bitmapFor(page, index);
+        if (bitmap) {
+          const img = document.createElement("img");
+          img.className = "page-bg";
+          img.src = bitmap.url;
+          img.alt = "";
+          img.draggable = false;
+          children.push(img);
+        } else if (page.sourceIndex >= 0) {
+          const loading = document.createElement("div");
+          loading.className = "page-loading";
+          loading.textContent = this.source ? "Rendering page…" : "Loading PDF…";
+          children.push(loading);
+        }
+        node.replaceChildren(...children, ...page.components.map((component) => this.componentNode(component)));
+
+        const overlay = document.createElement("div");
+        overlay.className = "page-overlay";
+
+        wrap.append(node, overlay);
+        return wrap;
+      }),
+    );
   }
 
   private componentNode(component: Component): HTMLElement {
@@ -980,10 +1144,11 @@ export class PdfEditor {
   }
 
   private renderOverlay() {
-    const overlay = this.el("overlay");
-    overlay.replaceChildren();
+    this.root.querySelectorAll(".page-overlay").forEach((node) => node.replaceChildren());
     const selected = this.selected();
     if (!selected || this.editing) return;
+    const overlay = this.overlayNode();
+    if (!overlay) return;
     const box = document.createElement("div");
     box.className = "sel";
     box.style.left = `${selected.x}px`;
@@ -1010,7 +1175,7 @@ export class PdfEditor {
       button.innerHTML = `<small>${escape(component.role ?? component.type)}</small><span>${escape(component.name)}</span>`;
       button.addEventListener("click", () => {
         this.selectedId = component.id;
-        this.renderPage();
+        this.renderPages();
         this.renderOverlay();
         this.renderLayers();
         this.renderProps();
@@ -1049,6 +1214,10 @@ export class PdfEditor {
       button.title = page.name;
       button.addEventListener("click", () => this.goToPage(index));
       thumbs.append(button);
+    });
+    thumbs.querySelector<HTMLElement>(".thumb[data-active='true']")?.scrollIntoView({
+      inline: "nearest",
+      block: "nearest",
     });
   }
 

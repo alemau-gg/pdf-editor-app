@@ -584,7 +584,21 @@ button.btn.icon[aria-pressed="true"] {
      when zooming, which blurs text and the page bitmap. */
 }
 
-#page {
+/* Continuous scroll: every page stacked, filmstrip still jumps to a page. */
+#pages {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+
+.page-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.page {
   position: relative;
   width: 595px;
   height: 842px;
@@ -673,12 +687,9 @@ button.btn.icon[aria-pressed="true"] {
   font-size: 11px;
 }
 
-#overlay {
+.page-overlay {
   position: absolute;
-  left: 0;
-  top: 0;
-  width: 595px;
-  height: 842px;
+  inset: 0;
   pointer-events: none;
 }
 
