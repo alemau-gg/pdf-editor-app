@@ -69,6 +69,21 @@ Standalone: drop a PDF onto the page to open it.
 
 Env: `PORT`, `MCP_AUTH_TOKEN` (optional bearer for `/mcp`), `PUBLIC_URL`.
 
+## Deploy (Azure dev)
+
+Container app `mcp-pdf-editor` in `rg-se-mcp-hosting` (Langdock Dev
+subscription), image in `crsemcphosting`. Docs live in memory, so it runs as
+exactly one replica; scaling out or to zero loses open documents.
+
+```sh
+TAG=$(date +%Y%m%d%H%M%S)
+az acr build -r crsemcphosting -t mcp-pdf-editor:$TAG --platform linux/amd64 .
+az containerapp update -n mcp-pdf-editor -g rg-se-mcp-hosting \
+  --image crsemcphosting.azurecr.io/mcp-pdf-editor:$TAG
+```
+
+The `/mcp` bearer token is the container app secret `mcp-auth-token`.
+
 ## Limits
 
 - Edited text is exported in Helvetica (regular/bold); non-Latin characters
