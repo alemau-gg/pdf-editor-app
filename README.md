@@ -71,18 +71,28 @@ Env: `PORT`, `MCP_AUTH_TOKEN` (optional bearer for `/mcp`), `PUBLIC_URL`.
 
 ## Deploy (Azure dev)
 
-Container app `mcp-pdf-editor` in `rg-se-mcp-hosting` (Langdock Dev
-subscription), image in `crsemcphosting`. Docs live in memory, so it runs as
-exactly one replica; scaling out or to zero loses open documents.
+Container app `mcp-pdf-editor` in `rg-se-mcp-hosting` (Langdock Dev), deployed
+with `infra/deploy-app.sh` from
+[se-integrations-toolkit](https://github.com/Langdock/se-integrations-toolkit).
+Docs live in memory, so keep it at exactly one replica: always pass
+`--max-replicas 1`, and keep it warm with `--min-replicas 1` plus an
+`--always-on-until` date (30 days max). Scaling out or to zero loses open
+documents. CPU and memory (1 vCPU, 2 GiB, for compression) were set at create
+time; the script leaves them alone on update.
 
 ```sh
-TAG=$(date +%Y%m%d%H%M%S)
-az acr build -r crsemcphosting -t mcp-pdf-editor:$TAG --platform linux/amd64 .
-az containerapp update -n mcp-pdf-editor -g rg-se-mcp-hosting \
-  --image crsemcphosting.azurecr.io/mcp-pdf-editor:$TAG
+MCP_AUTH_TOKEN="$(security find-generic-password -a "$USER" -s mcp-pdf-editor-MCP_AUTH_TOKEN -w)" \
+  ~/Projects/se-integrations-toolkit/infra/deploy-app.sh \
+  --name mcp-pdf-editor --source . --port 8080 \
+  --owner niklas.meixner@langdock.com --purpose demo --expires 2027-01-31 \
+  --secret MCP_AUTH_TOKEN \
+  --env PUBLIC_URL=https://mcp-pdf-editor.politecliff-3db30282.westeurope.azurecontainerapps.io \
+  --min-replicas 1 --max-replicas 1 --always-on-until YYYY-MM-DD
 ```
 
-The `/mcp` bearer token is the container app secret `mcp-auth-token`.
+The bearer token lives in the macOS Keychain (`mcp-pdf-editor-MCP_AUTH_TOKEN`)
+until it moves to Doppler; swap the first line for `doppler run -p … -c … --`
+then.
 
 ## Limits
 
