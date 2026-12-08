@@ -39,6 +39,8 @@ export class PdfEditor {
   onChange: ((doc: PdfDoc) => void) | null = null;
   /** Split / merge / compress need the server; the host page handles them. */
   onAction: ((action: DocAction) => void) | null = null;
+  /** Fires whenever the properties panel updates for the active selection/page. */
+  onSelectionChange: ((selected: Component | undefined, pageIndex: number) => void) | null = null;
   /** Whether plain wheel/trackpad scroll pans the canvas (off for inline cards). */
   wheelPans = true;
 
@@ -1224,6 +1226,7 @@ export class PdfEditor {
   private renderProps() {
     const props = this.el("props");
     const selected = this.selected();
+    this.onSelectionChange?.(selected, this.pageIndex);
     if (props.contains(document.activeElement) && document.activeElement?.matches("input, textarea, select")) {
       if (selected) this.syncPropValues(selected);
       return;

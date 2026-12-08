@@ -39,45 +39,49 @@
         </div>
       </header>
       <div class="workspace">
-        <aside class="rail">
+        <aside class="rail" id="rail">
+          <button class="rail-toggle" id="rail-toggle" type="button" title="Expand tools menu" aria-label="Expand tools menu" aria-expanded="false" data-tip="Expand tools">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6" /></svg>
+            <span class="rail-toggle-label">Tools</span>
+          </button>
           <h2>Tools</h2>
           <div class="tool-list">
-            <button class="tool active" data-tool="select" type="button">
+            <button class="tool active" data-tool="select" type="button" title="Select (V)" data-tip="Select · V">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><path d="M4 4l8 16 2-7 7-2z" /></svg>
               <span>Select</span>
               <kbd>V</kbd>
             </button>
-            <button class="tool" data-tool="edittext" type="button" title="Click a line of the original PDF to rewrite it">
+            <button class="tool" data-tool="edittext" type="button" title="Edit text — click a line of the original PDF to rewrite it (E)" data-tip="Edit text · E">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10-10-4-4L4 16v4z" /><path d="M13 7l4 4" /></svg>
               <span>Edit text</span>
               <kbd>E</kbd>
             </button>
-            <button class="tool" data-tool="text" type="button">
+            <button class="tool" data-tool="text" type="button" title="Text (T)" data-tip="Text · T">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M5 6h14M12 6v14" /></svg>
               <span>Text</span>
               <kbd>T</kbd>
             </button>
-            <button class="tool" data-tool="image" type="button">
+            <button class="tool" data-tool="image" type="button" title="Image (I)" data-tip="Image · I">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2" /><path d="M8 13l3-3 6 6" /><circle cx="9" cy="9" r="1.2" fill="currentColor" /></svg>
               <span>Image</span>
               <kbd>I</kbd>
             </button>
-            <button class="tool" data-tool="rect" type="button">
+            <button class="tool" data-tool="rect" type="button" title="Rectangle (R)" data-tip="Rectangle · R">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>
               <span>Rectangle</span>
               <kbd>R</kbd>
             </button>
-            <button class="tool" data-tool="highlight" type="button">
+            <button class="tool" data-tool="highlight" type="button" title="Highlight (H)" data-tip="Highlight · H">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 15l-4 4h6l1-1" /><path d="M14 4l6 6-8 8-6-6z" /></svg>
               <span>Highlight</span>
               <kbd>H</kbd>
             </button>
-            <button class="tool" data-tool="whiteout" type="button" title="Cover part of the page">
+            <button class="tool" data-tool="whiteout" type="button" title="Whiteout — cover part of the page (W)" data-tip="Whiteout · W">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16l9-9 4 4-9 9H4z" /><path d="M13 7l3-3 4 4-3 3" /><path d="M4 20h16" /></svg>
               <span>Whiteout</span>
               <kbd>W</kbd>
             </button>
-            <button class="tool" data-tool="sign" type="button" title="Draw or type your signature and place it on the page">
+            <button class="tool" data-tool="sign" type="button" title="Sign — draw or type your signature (S)" data-tip="Sign · S">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17c2.5 0 3.5-6 5.5-6s1.5 5 3.5 5 2.5-7 4-7 1 4 3 4" /><path d="M3 21h18" /></svg>
               <span>Sign</span>
               <kbd>S</kbd>
@@ -106,7 +110,20 @@
             </div>
           </div>
         </div>
-        <aside class="props" id="props"></aside>
+        <aside class="props-wrap" id="props-wrap">
+          <div class="props-drawer-head">
+            <span id="props-drawer-title">Page 1</span>
+            <button class="btn icon" id="props-collapse" type="button" title="Collapse menu" aria-label="Collapse menu">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6" /></svg>
+            </button>
+          </div>
+          <div class="props" id="props"></div>
+        </aside>
+        <button class="props-toggle" id="props-toggle" type="button" title="Open properties menu" aria-label="Open properties menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6" /></svg>
+          <span class="props-toggle-dot" aria-hidden="true"></span>
+          <span class="props-toggle-label" id="props-toggle-label">Page 1</span>
+        </button>
       </div>
       <div class="filmstrip">
         <div class="thumbs" id="thumbs"></div>
@@ -126,10 +143,12 @@
           <button class="btn ghost" id="design-add-text" type="button" title="Add a text block">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M5 6h14M12 6v14" /></svg>
             <span class="label">Add text</span>
+            <span class="label-short">Text</span>
           </button>
           <button class="btn ghost" id="design-add-image" type="button" title="Add an image">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2" /><path d="M8 13l3-3 6 6" /><circle cx="9" cy="9" r="1.2" fill="currentColor" /></svg>
             <span class="label">Add image</span>
+            <span class="label-short">Image</span>
           </button>
           <span class="sep"></span>
           <button class="btn icon" id="design-undo" type="button" title="Undo" aria-label="Undo" disabled>
@@ -139,7 +158,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5" /><path d="M20 9H10a6 6 0 0 0 0 12h3" /></svg>
           </button>
           <span class="sep"></span>
-          <button class="btn" id="design-download" type="button">Download PDF</button>
+          <button class="btn" id="design-download" type="button" title="Download PDF"><span class="label">Download PDF</span><span class="label-short">Download</span></button>
           <button class="btn icon" id="design-theme-btn" type="button" title="Switch to light mode" aria-label="Switch to light mode">
             <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" /></svg>
             <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" /></svg>

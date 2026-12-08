@@ -39,6 +39,12 @@ const POLL_MS = 1500;
 const HISTORY_LIMIT = 50;
 /** Right-hand property panel starts open from this width up; below it the page needs the room. */
 const SIDEBAR_MIN_WIDTH = 900;
+
+function rightSidebarWidthFor(width: number): number {
+  if (width >= SIDEBAR_MIN_WIDTH) return 360;
+  if (width >= 560) return 250;
+  return Math.max(196, Math.min(230, Math.round(width * 0.56)));
+}
 const NEW_TEXT = { fontSize: 11, fontColor: "#000000", lineHeight: 1.2, width: 80, height: 12 };
 const NEW_IMAGE_WIDTH_MM = 60;
 /** pdfme's wording is about form fields; ours is about blocks of a document. */
@@ -139,6 +145,8 @@ export class AssetEditor {
   private readonly statusEl: HTMLElement;
   private readonly sizeObserver: ResizeObserver;
   private sidebarOpen = false;
+  private rightSidebarWidth = 360;
+  private lastStageWidth = 0;
 
   constructor(
     private readonly root: HTMLElement,
@@ -244,12 +252,23 @@ export class AssetEditor {
       this.el("design-title").textContent = doc.title;
       this.adopt(doc);
       this.stage.replaceChildren();
-      this.sidebarOpen = this.stage.clientWidth >= SIDEBAR_MIN_WIDTH;
+      const stageWidth = this.stage.clientWidth;
+      this.lastStageWidth = stageWidth;
+      this.sidebarOpen = stageWidth >= SIDEBAR_MIN_WIDTH;
+      this.rightSidebarWidth = rightSidebarWidthFor(stageWidth);
       this.designer = new Designer({
         domContainer: this.stage,
         template: this.template(doc.pages),
         plugins: { Text: text, Image: image },
-        options: { font: fonts.fonts, lang: "en", labels: LABELS, theme: themeTokens(), sidebarOpen: this.sidebarOpen },
+        options: {
+          font: fonts.fonts,
+          lang: "en",
+          labels: LABELS,
+          theme: themeTokens(),
+          sidebarOpen: this.sidebarOpen,
+          leftSidebarWidth: 1,
+          rightSidebarWidth: this.rightSidebarWidth,
+        },
       });
       this.designer.onChangeTemplate((template) => this.onDesignerChange(template));
       this.poll = window.setInterval(() => void this.checkVersion(), POLL_MS);
@@ -573,13 +592,26 @@ export class AssetEditor {
 
   // ---- layout ----
 
-  /** Open the property panel when there is room for it (the user can still toggle it). */
+  /** Open the property panel when there is room for it (the user can still toggle it) and size it to the viewport. */
   private syncSidebar() {
     if (!this.designer) return;
-    const open = this.stage.clientWidth >= SIDEBAR_MIN_WIDTH;
-    if (open === this.sidebarOpen) return;
-    this.sidebarOpen = open;
-    this.designer.updateOptions({ sidebarOpen: open });
+    const width = this.stage.clientWidth;
+    if (width <= 0) return;
+    const crossed = (this.lastStageWidth >= SIDEBAR_MIN_WIDTH) !== (width >= SIDEBAR_MIN_WIDTH);
+    this.lastStageWidth = width;
+    const nextRightWidth = rightSidebarWidthFor(width);
+    const updates: { sidebarOpen?: boolean; rightSidebarWidth?: number } = {};
+    if (crossed) {
+      this.sidebarOpen = width >= SIDEBAR_MIN_WIDTH;
+      updates.sidebarOpen = this.sidebarOpen;
+    }
+    if (nextRightWidth !== this.rightSidebarWidth) {
+      this.rightSidebarWidth = nextRightWidth;
+      updates.rightSidebarWidth = nextRightWidth;
+    }
+    if (updates.sidebarOpen !== undefined || updates.rightSidebarWidth !== undefined) {
+      this.designer.updateOptions(updates);
+    }
   }
 }
 

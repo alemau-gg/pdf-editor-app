@@ -34,38 +34,89 @@ type Mode = "inline" | "pip" | "fullscreen" | "standalone";
 const INLINE_HEIGHT = 600;
 let mode: Mode = standalone ? "standalone" : "inline";
 let panelsOpen = false;
+let railExpanded = false;
+let propsOpen = false;
+let lastGridKey = "";
+
+const KIND_LABELS: Record<string, string> = {
+  text: "Text",
+  signature: "Signature",
+  image: "Image",
+  highlight: "Highlight",
+  whiteout: "Whiteout",
+  rect: "Rectangle",
+};
+
+function updateSelectionLabels(selected: { role?: string; type: string } | undefined, pageIndex: number) {
+  const kind = selected ? (selected.role ?? selected.type) : "";
+  const label = selected ? (KIND_LABELS[kind] ?? kind) : `Page ${pageIndex + 1}`;
+  const toggleBtn = document.getElementById("props-toggle");
+  const toggleLabel = document.getElementById("props-toggle-label");
+  const drawerTitle = document.getElementById("props-drawer-title");
+  if (toggleLabel) toggleLabel.textContent = label;
+  if (drawerTitle) drawerTitle.textContent = label;
+  if (toggleBtn) {
+    toggleBtn.dataset.selected = selected ? "1" : "0";
+    const tip = selected ? `Open ${label} properties` : `Open page ${pageIndex + 1} menu`;
+    toggleBtn.title = tip;
+    toggleBtn.setAttribute("aria-label", tip);
+  }
+}
+
+editor.onSelectionChange = updateSelectionLabels;
+
+function syncDrawerState() {
+  appRoot.dataset.railOpen = railExpanded ? "1" : "0";
+  appRoot.dataset.propsOpen = propsOpen ? "1" : "0";
+  const railToggle = document.getElementById("rail-toggle");
+  if (railToggle) {
+    railToggle.setAttribute("aria-expanded", String(railExpanded));
+    const tip = railExpanded ? "Collapse tools" : "Expand tools";
+    railToggle.title = tip;
+    railToggle.setAttribute("aria-label", tip);
+    railToggle.dataset.tip = tip;
+  }
+  const propsToggle = document.getElementById("props-toggle");
+  if (propsToggle) propsToggle.setAttribute("aria-expanded", String(propsOpen));
+  const panelsBtn = document.getElementById("panels-btn")!;
+  const pressed = mode === "pip" ? propsOpen : panelsOpen;
+  panelsBtn.setAttribute("aria-pressed", String(pressed));
+  const panelsLabel = mode === "inline" ? (panelsOpen ? "Done" : "Edit") : propsOpen ? "Hide menu" : "Show menu";
+  panelsBtn.title = panelsLabel;
+  panelsBtn.setAttribute("aria-label", panelsLabel);
+  const panelsText = panelsBtn.querySelector(".panels-label");
+  if (panelsText) panelsText.textContent = panelsOpen ? "Done" : "Edit";
+}
 
 function applyLayout() {
   const width = window.innerWidth;
+  const height = window.innerHeight;
   let rail: "full" | "compact" | "hidden";
-  let props: "full" | "compact" | "hidden";
-  if ((mode === "inline" || mode === "pip") && !panelsOpen) {
-    rail = mode === "pip" ? "compact" : "hidden";
+  let props: "full" | "drawer" | "hidden";
+  if (mode === "inline" && !panelsOpen) {
+    rail = "hidden";
     props = "hidden";
-  } else if (width < 560) {
-    rail = mode === "inline" ? "compact" : "hidden";
-    props = "compact";
-  } else if (width < 900) {
-    rail = "compact";
-    props = "compact";
-  } else {
+  } else if (width >= 900) {
     rail = "full";
     props = "full";
+  } else {
+    rail = "compact";
+    props = "drawer";
   }
+  if (rail !== "compact") railExpanded = false;
+  if (props !== "drawer") propsOpen = false;
   appRoot.dataset.mode = mode;
   appRoot.dataset.panels = panelsOpen ? "1" : "0";
   appRoot.dataset.rail = rail;
   appRoot.dataset.props = props;
   appRoot.dataset.narrow = width < 900 ? "1" : "0";
-  const panelsBtn = document.getElementById("panels-btn")!;
-  panelsBtn.setAttribute("aria-pressed", String(panelsOpen));
-  const panelsLabel = mode === "inline" ? (panelsOpen ? "Done" : "Edit") : panelsOpen ? "Hide panels" : "Show panels";
-  panelsBtn.title = panelsLabel;
-  panelsBtn.setAttribute("aria-label", panelsLabel);
-  const panelsText = panelsBtn.querySelector(".panels-label");
-  if (panelsText) panelsText.textContent = panelsOpen ? "Done" : "Edit";
+  syncDrawerState();
   editor.wheelPans = mode !== "inline" || panelsOpen;
-  editor.refit();
+  const gridKey = `${mode}:${rail}:${props}:${width}x${height}`;
+  if (gridKey !== lastGridKey) {
+    lastGridKey = gridKey;
+    editor.refit();
+  }
   designRoot.dataset.mode = mode;
   designRoot.dataset.narrow = width < 900 ? "1" : "0";
   const label = mode === "fullscreen" ? "Leave full screen" : "Full screen";
@@ -470,9 +521,38 @@ document.getElementById("download-btn")!.addEventListener("click", () => {
   void downloadPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Download failed"));
 });
 document.getElementById("panels-btn")!.addEventListener("click", () => {
+  if (mode === "pip") {
+    propsOpen = !propsOpen;
+    if (propsOpen && window.innerWidth < 520) railExpanded = false;
+    syncDrawerState();
+    return;
+  }
   panelsOpen = !panelsOpen;
+  if (!panelsOpen) {
+    railExpanded = false;
+    propsOpen = false;
+  }
   applyLayout();
 });
+document.getElementById("rail-toggle")!.addEventListener("click", () => {
+  railExpanded = !railExpanded;
+  if (railExpanded && window.innerWidth < 520) propsOpen = false;
+  syncDrawerState();
+});
+document.getElementById("props-toggle")!.addEventListener("click", () => {
+  propsOpen = true;
+  if (window.innerWidth < 520) railExpanded = false;
+  syncDrawerState();
+});
+document.getElementById("props-collapse")!.addEventListener("click", () => {
+  propsOpen = false;
+  syncDrawerState();
+});
+document.getElementById("viewport")!.addEventListener("pointerdown", () => {
+  if (!railExpanded) return;
+  railExpanded = false;
+  syncDrawerState();
+}, true);
 document.getElementById("maximize-btn")!.addEventListener("click", () => {
   void app
     .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
@@ -490,7 +570,18 @@ document.getElementById("design-maximize-btn")!.addEventListener("click", () => 
 // The overlay editor listens for keys on window (V, E, T, Ctrl+Z…). While the
 // Designer is up they must not reach it; pdfme itself listens on document.
 document.addEventListener("keydown", (event) => {
-  if (surface === "design") event.stopPropagation();
+  if (surface === "design") {
+    event.stopPropagation();
+    return;
+  }
+  if (event.key === "Escape" && (railExpanded || propsOpen)) {
+    const target = event.target as HTMLElement | null;
+    if (!target?.isContentEditable && !target?.matches("input, textarea, select")) {
+      railExpanded = false;
+      propsOpen = false;
+      syncDrawerState();
+    }
+  }
 });
 
 if (standalone) {
