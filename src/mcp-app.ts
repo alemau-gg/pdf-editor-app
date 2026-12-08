@@ -39,14 +39,11 @@ function applyLayout() {
   const width = window.innerWidth;
   let rail: "full" | "compact" | "hidden";
   let props: "full" | "compact" | "hidden";
-  if (mode === "inline") {
-    rail = "hidden";
-    props = "hidden";
-  } else if (mode === "pip" && !panelsOpen) {
-    rail = "compact";
+  if ((mode === "inline" || mode === "pip") && !panelsOpen) {
+    rail = mode === "pip" ? "compact" : "hidden";
     props = "hidden";
   } else if (width < 560) {
-    rail = "hidden";
+    rail = mode === "inline" ? "compact" : "hidden";
     props = "compact";
   } else if (width < 900) {
     rail = "compact";
@@ -56,20 +53,27 @@ function applyLayout() {
     props = "full";
   }
   appRoot.dataset.mode = mode;
+  appRoot.dataset.panels = panelsOpen ? "1" : "0";
   appRoot.dataset.rail = rail;
   appRoot.dataset.props = props;
   appRoot.dataset.narrow = width < 900 ? "1" : "0";
   const panelsBtn = document.getElementById("panels-btn")!;
   panelsBtn.setAttribute("aria-pressed", String(panelsOpen));
-  panelsBtn.title = panelsOpen ? "Hide panels" : "Show panels";
-  editor.wheelPans = mode !== "inline";
+  const panelsLabel = mode === "inline" ? (panelsOpen ? "Done" : "Edit") : panelsOpen ? "Hide panels" : "Show panels";
+  panelsBtn.title = panelsLabel;
+  panelsBtn.setAttribute("aria-label", panelsLabel);
+  const panelsText = panelsBtn.querySelector(".panels-label");
+  if (panelsText) panelsText.textContent = panelsOpen ? "Done" : "Edit";
+  editor.wheelPans = mode !== "inline" || panelsOpen;
   editor.refit();
   designRoot.dataset.mode = mode;
   designRoot.dataset.narrow = width < 900 ? "1" : "0";
-  const maximizeBtn = document.getElementById("design-maximize-btn")!;
   const label = mode === "fullscreen" ? "Leave full screen" : "Full screen";
-  maximizeBtn.title = label;
-  maximizeBtn.setAttribute("aria-label", label);
+  for (const id of ["maximize-btn", "design-maximize-btn"]) {
+    const btn = document.getElementById(id)!;
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
 }
 
 function setMode(next: Mode) {
@@ -471,7 +475,7 @@ document.getElementById("panels-btn")!.addEventListener("click", () => {
 });
 document.getElementById("maximize-btn")!.addEventListener("click", () => {
   void app
-    .requestDisplayMode({ mode: "fullscreen" })
+    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
     .then((result) => setMode(result.mode))
     .catch(() => setStatus("Host did not allow full screen"));
 });

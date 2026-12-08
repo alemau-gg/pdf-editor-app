@@ -117,18 +117,36 @@ difference does not.
 
 ## Fonts
 
-Fonts live in `fonts/`. `fonts/fonts.json` lists the font files (one is the
-fallback) and the rules that map font names found in a PDF to a font key.
-Shipped: `NotoSans-Regular` (fallback) and `NotoSans-Bold`, under the SIL OFL
-(`fonts/OFL.txt`). Helvetica, Arial and any name with bold, black, heavy or
-semibold map to Noto Sans; other names use the fallback. Mappings that are
+Fonts live in `fonts/`. `fonts/fonts.json` lists the static `.ttf` font files
+(one is the fallback) and the rules that map font names found in a PDF to a
+registry key.
+
+Shipped out of the box (47 faces across 19 families, all SIL OFL 1.1 in
+`fonts/OFL.txt`):
+
+- **Sans-serif:** `NotoSans` (`NotoSans-Regular` fallback, Bold, Italic,
+  BoldItalic), `Inter`, `Roboto`, `OpenSans`, `Lato`, `Montserrat`, `Poppins`,
+  `SourceSans3`, `IBMPlexSans`, `DMSans`, `FiraSans`, `WorkSans`, and `Carlito`
+  (metric-compatible with Calibri)
+- **Serif:** `NotoSerif`, `LiberationSerif` (metric-compatible with Times New
+  Roman), `Merriweather`, `PlayfairDisplay`
+- **Monospace:** `LiberationMono` (metric-compatible with Courier),
+  `JetBrainsMono`
+
+Standard PDF/Office names (`Helvetica`, `Arial`, `Calibri`, `Times-Roman`,
+`TimesNewRoman`, `Courier`) and family weight/style variants resolve to the
+closest shipped face; unmapped names fall back to `NotoSans-Regular` (or
+`NotoSans-Bold` / `NotoSans-Italic` / `NotoSans-BoldItalic`). Mappings that are
 not exact are listed as warnings in the import report. An unknown `fontName`
 in a block is exported with the fallback.
 
-To add brand fonts, copy the TTF files into `fonts/`, add entries to
-`fonts.json`, keep exactly one `"fallback": true`, and restart the server. No
-code change. Steps and a commented example: [fonts/README.md](fonts/README.md).
-Only registry fonts can be chosen in the Designer.
+**Customer custom/brand fonts:** Customers are expected to upload/bundle their
+own custom or corporate brand `.ttf` fonts into `fonts/` and register them in
+`fonts/fonts.json` in their own deployment wherever needed (proprietary or
+licensed fonts are not redistributed in this repository). Keep exactly one
+`"fallback": true` and restart the server — no code change is required. Steps
+and a commented example: [fonts/README.md](fonts/README.md). Only registry
+fonts can be chosen in the Designer.
 
 ## HTTP routes
 

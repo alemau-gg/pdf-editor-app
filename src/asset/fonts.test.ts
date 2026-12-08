@@ -5,42 +5,67 @@ import path from "node:path";
 import { test } from "node:test";
 import { getFontRegistry, loadFontRegistry } from "./fonts.ts";
 
-test("getFontRegistry resolves exact, subset-prefixed, standard, and unknown PDF font names", () => {
+test("getFontRegistry resolves exact, subset-prefixed, bundled family, standard, and unknown PDF font names", () => {
   const reg = getFontRegistry();
   assert.equal(reg.fallbackKey, "NotoSans-Regular");
   assert.equal(reg.has("NotoSans-Regular"), true);
   assert.equal(reg.has("NotoSans-Bold"), true);
+  assert.equal(reg.has("Inter-Regular"), true);
+  assert.equal(reg.has("Roboto-Bold"), true);
+  assert.equal(reg.has("Carlito-Regular"), true);
+  assert.equal(reg.has("LiberationSerif-Regular"), true);
+  assert.equal(reg.has("JetBrainsMono-Regular"), true);
   assert.equal(reg.has("DoesNotExist"), false);
 
   assert.deepEqual(reg.resolve("NotoSans-Regular"), { fontKey: "NotoSans-Regular", exact: true });
   assert.deepEqual(reg.resolve("NotoSans-Bold"), { fontKey: "NotoSans-Bold", exact: true });
   assert.deepEqual(reg.resolve("ABCDEF+NotoSans-Bold"), { fontKey: "NotoSans-Bold", exact: true });
   assert.deepEqual(reg.resolve("BAAAAA+NotoSans-Regular"), { fontKey: "NotoSans-Regular", exact: true });
+  assert.deepEqual(reg.resolve("ABCDEF+Inter-Regular"), { fontKey: "Inter-Regular", exact: true });
+  assert.deepEqual(reg.resolve("ABCDEF+Roboto-Italic"), { fontKey: "Roboto-Italic", exact: true });
+  assert.deepEqual(reg.resolve("ABCDEF+Merriweather-Bold"), { fontKey: "Merriweather-Bold", exact: true });
 
+  // Standard Helvetica / Arial aliases stay mapped to NotoSans
   for (const name of ["Helvetica", "Arial", "ArialMT", "XYZABC+ArialMT"]) {
     assert.deepEqual(reg.resolve(name), { fontKey: "NotoSans-Regular", exact: false }, name);
   }
-  for (const name of ["Helvetica-Bold", "Arial-BoldMT", "Arial,Bold", "ABCDEF+Helvetica-Bold", "Inter-SemiBold", "Roboto-Black", "MyFontHeavy"]) {
+  for (const name of ["Helvetica-Bold", "Arial-BoldMT", "Arial,Bold", "ABCDEF+Helvetica-Bold"]) {
     assert.deepEqual(reg.resolve(name), { fontKey: "NotoSans-Bold", exact: false }, name);
   }
-  assert.deepEqual(reg.resolve("Times-Roman"), { fontKey: "NotoSans-Regular", exact: false });
+
+  // Bundled open-source families & Office metric-compatible aliases
+  assert.deepEqual(reg.resolve("Inter-SemiBold"), { fontKey: "Inter-Bold", exact: false });
+  assert.deepEqual(reg.resolve("Roboto-Black"), { fontKey: "Roboto-Bold", exact: false });
+  assert.deepEqual(reg.resolve("Open Sans"), { fontKey: "OpenSans-Regular", exact: false });
+  assert.deepEqual(reg.resolve("SourceSansPro-Bold"), { fontKey: "SourceSans3-Bold", exact: false });
+  assert.deepEqual(reg.resolve("Calibri"), { fontKey: "Carlito-Regular", exact: false });
+  assert.deepEqual(reg.resolve("Calibri-Bold"), { fontKey: "Carlito-Bold", exact: false });
+  assert.deepEqual(reg.resolve("Times-Roman"), { fontKey: "LiberationSerif-Regular", exact: false });
+  assert.deepEqual(reg.resolve("TimesNewRomanPS-BoldMT"), { fontKey: "LiberationSerif-Bold", exact: false });
+  assert.deepEqual(reg.resolve("Courier"), { fontKey: "LiberationMono-Regular", exact: false });
+
+  // Unknown font families fall back to NotoSans (by weight/style or Regular)
+  assert.deepEqual(reg.resolve("MyFontHeavy"), { fontKey: "NotoSans-Bold", exact: false });
+  assert.deepEqual(reg.resolve("MyFont-Italic"), { fontKey: "NotoSans-Italic", exact: false });
   assert.deepEqual(reg.resolve("UnknownCustomFont"), { fontKey: "NotoSans-Regular", exact: false });
 });
 
-test("pdfmeFonts has exactly one fallback and bytes/metrics work for known keys", () => {
+test("pdfmeFonts has exactly one fallback and bytes/metrics work for all shipped keys", () => {
   const reg = getFontRegistry();
   const fonts = reg.pdfmeFonts();
   const fallbacks = Object.entries(fonts).filter(([, spec]) => spec.fallback === true);
   assert.equal(fallbacks.length, 1);
   assert.equal(fallbacks[0][0], "NotoSans-Regular");
+  assert.ok(reg.entries.length >= 40, `expected >= 40 shipped fonts, got ${reg.entries.length}`);
 
-  const regularBytes = reg.bytes("NotoSans-Regular");
-  assert.ok(regularBytes.length > 100_000);
+  for (const entry of reg.entries) {
+    const bytes = reg.bytes(entry.key);
+    assert.ok(bytes.length > 10_000, `${entry.key} too small`);
+    const m = reg.metrics(entry.key);
+    assert.ok(m.ascent > 0.6 && m.ascent < 1.5, `unexpected ascent for ${entry.key}: ${m.ascent}`);
+    assert.ok(m.descent > 0.05 && m.descent < 0.7, `unexpected descent for ${entry.key}: ${m.descent}`);
+  }
   assert.throws(() => reg.bytes("MissingFont"), /Unknown font key/);
-
-  const m = reg.metrics("NotoSans-Regular");
-  assert.ok(m.ascent > 0.8 && m.ascent < 1.3, `unexpected ascent: ${m.ascent}`);
-  assert.ok(m.descent > 0.1 && m.descent < 0.6, `unexpected descent: ${m.descent}`);
   assert.throws(() => reg.metrics("MissingFont"), /Unknown font key/);
 });
 

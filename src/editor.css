@@ -502,14 +502,24 @@ button.btn.ghost:hover {
   display: none;
 }
 
-/* Side panel: panel toggle + full screen live in the top bar. */
+/* Inline and side panel: panel/edit toggle + full screen live in the top bar. */
 #panels-btn,
 #maximize-btn {
   display: none;
 }
+#app[data-mode="inline"] #panels-btn,
 #app[data-mode="pip"] #panels-btn,
-#app[data-mode="pip"] #maximize-btn {
+#app[data-mode="inline"] #maximize-btn,
+#app[data-mode="pip"] #maximize-btn,
+#app[data-mode="fullscreen"] #maximize-btn {
   display: inline-flex;
+}
+#app[data-mode="inline"] #panels-btn {
+  width: auto;
+  padding: 0 10px;
+}
+#app:not([data-mode="inline"]) #panels-btn .panels-label {
+  display: none;
 }
 button.btn.icon {
   width: 30px;
@@ -529,15 +539,19 @@ button.btn.icon[aria-pressed="true"] {
   border-color: var(--line-hover);
 }
 
-/* Inline chat card: slides only. */
+/* Inline chat card: pages only until the user clicks Edit. */
 #app[data-mode="inline"] {
   grid-template-rows: 40px minmax(0, 1fr) 68px;
 }
-#app[data-mode="inline"] .topbar-actions .btn:not(#download-btn) {
+#app[data-mode="inline"][data-panels="0"] .topbar-actions .btn:not(#download-btn):not(#panels-btn):not(#maximize-btn),
+#app[data-mode="inline"][data-panels="0"] .topbar-actions .sep {
   display: none;
 }
-#app[data-mode="inline"] .brand span {
+#app[data-mode="inline"][data-panels="0"] .brand span {
   display: none;
+}
+#app[data-mode="inline"][data-narrow="1"] {
+  --props-w: 176px;
 }
 #app[data-mode="inline"] .thumb {
   width: 80px;
