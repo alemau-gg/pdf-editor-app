@@ -1100,3 +1100,75 @@ button.btn.danger:hover {
 .dialog-close {
   flex-shrink: 0;
 }
+
+/* ==== Design mode (src/asset-editor.ts): pdfme Designer on an asset's blocks ==== */
+#app[hidden],
+#design-app[hidden] {
+  display: none;
+}
+
+#design-app {
+  display: grid;
+  grid-template-rows: 48px minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+#design-app[data-mode="inline"] {
+  grid-template-rows: 40px minmax(0, 1fr);
+}
+
+#design-stage {
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+#design-app .topbar-actions .btn svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+#design-app button.btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+#design-app[data-narrow="1"] .topbar-actions .label,
+#design-app[data-narrow="1"] .topbar-actions .sep {
+  display: none;
+}
+
+:root[data-theme="light"] #design-theme-btn .icon-sun,
+:root:not([data-theme="light"]) #design-theme-btn .icon-moon {
+  display: none;
+}
+
+/* Full screen only makes sense inside a host. */
+#design-app[data-mode="standalone"] #design-maximize-btn {
+  display: none;
+}
+
+/*
+ * pdfme's own chrome that a business user does not need. These cannot be
+ * switched off through the Designer's options (they have none for it), so
+ * they are hidden by id/class: block type and name (renaming a block would
+ * break the assistant's references), editable/required (template-variable
+ * concepts), text overflow modes, border and padding, the left "add block"
+ * strip (the top bar has Add text / Add image) and the bulk rename.
+ */
+#design-stage .pdfme-designer-left-sidebar,
+#design-stage .pdfme-designer-bulk-update,
+#design-stage .ant-col:has(> .fr-field #type),
+#design-stage .ant-col:has(> .fr-field #name),
+#design-stage .ant-col:has(> .fr-field #editable),
+#design-stage .ant-col:has(> .fr-field #required),
+#design-stage .ant-col:has(> .fr-field #overflow),
+#design-stage .fr-obj-col:has(#borderWidth_top),
+#design-stage .fr-obj-col:has(#padding_top) {
+  display: none;
+}

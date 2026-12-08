@@ -1,0 +1,24 @@
+{
+  "fonts": [
+    {
+      "key": "NotoSans-Regular",
+      "file": "NotoSans-Regular.ttf",
+      "fallback": true
+    },
+    {
+      "key": "NotoSans-Bold",
+      "file": "NotoSans-Bold.ttf"
+    }
+  ],
+  "rules": [
+    { "match": "NotoSans-Regular", "fontKey": "NotoSans-Regular", "exact": true },
+    { "match": "NotoSans-Bold", "fontKey": "NotoSans-Bold", "exact": true },
+    { "match": "Helvetica", "fontKey": "NotoSans-Regular", "exact": false },
+    { "match": "Arial", "fontKey": "NotoSans-Regular", "exact": false },
+    { "match": "ArialMT", "fontKey": "NotoSans-Regular", "exact": false },
+    { "match": "Helvetica-Bold", "fontKey": "NotoSans-Bold", "exact": false },
+    { "match": "Arial-BoldMT", "fontKey": "NotoSans-Bold", "exact": false },
+    { "match": "Arial,Bold", "fontKey": "NotoSans-Bold", "exact": false },
+    { "pattern": "bold|black|heavy|semibold", "flags": "i", "fontKey": "NotoSans-Bold", "exact": false }
+  ]
+}

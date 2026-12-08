@@ -1,4 +1,5 @@
 import { App } from "@modelcontextprotocol/ext-apps";
+import type { AssetEditor } from "./asset-editor.ts";
 import { type DocAction, PdfEditor } from "./editor.ts";
 import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
 import type { PdfDoc } from "./types.ts";
@@ -18,6 +19,7 @@ const standalone = window.self === window.top || location.search.includes("stand
 const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : "")).replace(/\/$/, "");
 const app = new App({ name: "PDF editor", version: "0.1.0" }, {}, { autoResize: false });
 const appRoot = document.getElementById("app")!;
+const designRoot = document.getElementById("design-app")!;
 const editor = new PdfEditor(appRoot, emptyDoc());
 if (standalone) (window as unknown as { __editor?: PdfEditor }).__editor = editor;
 
@@ -62,6 +64,12 @@ function applyLayout() {
   panelsBtn.title = panelsOpen ? "Hide panels" : "Show panels";
   editor.wheelPans = mode !== "inline";
   editor.refit();
+  designRoot.dataset.mode = mode;
+  designRoot.dataset.narrow = width < 900 ? "1" : "0";
+  const maximizeBtn = document.getElementById("design-maximize-btn")!;
+  const label = mode === "fullscreen" ? "Leave full screen" : "Full screen";
+  maximizeBtn.title = label;
+  maximizeBtn.setAttribute("aria-label", label);
 }
 
 function setMode(next: Mode) {
@@ -95,10 +103,12 @@ function storedTheme(): Theme | undefined {
 function applyTheme() {
   const theme: Theme = storedTheme() ?? hostTheme ?? (osTheme.matches ? "light" : "dark");
   document.documentElement.dataset.theme = theme;
-  const button = document.getElementById("theme-btn")!;
   const label = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
-  button.title = label;
-  button.setAttribute("aria-label", label);
+  for (const id of ["theme-btn", "design-theme-btn"]) {
+    const button = document.getElementById(id)!;
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  }
 }
 
 function toggleTheme() {
@@ -119,6 +129,38 @@ function setStatus(text: string) {
   editor.render();
 }
 
+/**
+ * Two surfaces share the widget: the overlay editor ("touch-up", #app) and the
+ * pdfme Designer on an asset's blocks ("design", #design-app). A later tool
+ * result may switch between them. The Designer code is only fetched, and its
+ * module only evaluated, the first time a design-mode asset opens.
+ */
+type Surface = "touchup" | "design";
+let surface: Surface = "touchup";
+let assetEditor: Promise<AssetEditor> | undefined;
+
+function showSurface(next: Surface) {
+  if (next === surface) return;
+  surface = next;
+  appRoot.hidden = next === "design";
+  designRoot.hidden = next !== "design";
+  if (next === "touchup") void assetEditor?.then((designer) => designer.close());
+  applyLayout();
+}
+
+async function openAsset(docId: string) {
+  showSurface("design");
+  assetEditor ??= import("./asset-editor.ts").then(({ AssetEditor }) => new AssetEditor(designRoot, { serverBase, shareChanges: shareAssetChanges, openUrl }));
+  await (await assetEditor).open(docId);
+}
+
+function shareAssetChanges(text: string, docId: string) {
+  if (standalone || !app.getHostCapabilities()?.updateModelContext) return;
+  void app.updateModelContext({ content: [{ type: "text", text }], structuredContent: { docId } }).catch(() => {
+    /* the host does not take context updates right now */
+  });
+}
+
 function docFromToolResult(result: { content?: Array<{ type: string; text?: string }>; structuredContent?: unknown }): PdfDoc | null {
   const structured = result.structuredContent as { doc?: PdfDoc } | PdfDoc | undefined;
   if (structured && "pages" in structured) return structured as PdfDoc;
@@ -128,6 +170,7 @@ function docFromToolResult(result: { content?: Array<{ type: string; text?: stri
 
 /** Load a doc into the editor and fetch its original PDF for rendering. */
 async function openDoc(doc: PdfDoc, status: string) {
+  showSurface("touchup");
   editor.setDoc(doc, status);
   if (!doc.hasSource || !doc.id) {
     await editor.setSource(null);
@@ -433,6 +476,18 @@ document.getElementById("maximize-btn")!.addEventListener("click", () => {
     .catch(() => setStatus("Host did not allow full screen"));
 });
 document.getElementById("theme-btn")!.addEventListener("click", toggleTheme);
+document.getElementById("design-theme-btn")!.addEventListener("click", toggleTheme);
+document.getElementById("design-maximize-btn")!.addEventListener("click", () => {
+  void app
+    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
+    .then((result) => setMode(result.mode))
+    .catch(() => document.getElementById("design-status")!.replaceChildren("Host did not allow full screen"));
+});
+// The overlay editor listens for keys on window (V, E, T, Ctrl+Z…). While the
+// Designer is up they must not reach it; pdfme itself listens on document.
+document.addEventListener("keydown", (event) => {
+  if (surface === "design") event.stopPropagation();
+});
 
 if (standalone) {
   window.addEventListener("dragover", (event) => event.preventDefault());
@@ -487,11 +542,18 @@ function shareChanges() {
 }
 
 app.ontoolresult = (result) => {
+  const structured = result.structuredContent as { docId?: string; mode?: string } | undefined;
+  if (structured?.mode === "design" && structured.docId) {
+    void openAsset(structured.docId).catch(() => {
+      /* the designer shows why in its status */
+    });
+    return;
+  }
   const doc = docFromToolResult(result);
   if (!doc) return;
   // Hosts re-deliver the tool result when the chat re-renders. Same doc as
   // the one on screen: keep the user's selection, history and unsaved edits.
-  if (doc.id && doc.id === editor.doc.id && baseline) return;
+  if (surface === "touchup" && doc.id && doc.id === editor.doc.id && baseline) return;
   baseline = captureBaseline(doc);
   lastContext = "";
   splitResults = null;
@@ -515,7 +577,9 @@ editor.onChange = () => {
 
 async function start() {
   if (standalone) {
-    await loadStandalone();
+    const assetId = new URLSearchParams(location.search).get("asset");
+    if (assetId) await openAsset(assetId);
+    else await loadStandalone();
     return;
   }
   editor.status = "Waiting for host…";

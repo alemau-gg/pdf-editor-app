@@ -114,6 +114,43 @@
       <input id="file" type="file" accept="image/*" hidden />
       <input id="pdf-file" type="file" accept="application/pdf,.pdf" hidden />
     </div>
+    <!-- Design mode: pdfme Designer on the blocks of an asset (src/asset-editor.ts). Shown instead of #app. -->
+    <div id="design-app" hidden>
+      <header class="topbar">
+        <div class="brand">
+          <strong id="design-title">Asset</strong>
+          <span id="design-status">Loading…</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn ghost" id="design-add-text" type="button" title="Add a text block">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M5 6h14M12 6v14" /></svg>
+            <span class="label">Add text</span>
+          </button>
+          <button class="btn ghost" id="design-add-image" type="button" title="Add an image">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2" /><path d="M8 13l3-3 6 6" /><circle cx="9" cy="9" r="1.2" fill="currentColor" /></svg>
+            <span class="label">Add image</span>
+          </button>
+          <span class="sep"></span>
+          <button class="btn icon" id="design-undo" type="button" title="Undo" aria-label="Undo" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 0 12h-3" /></svg>
+          </button>
+          <button class="btn icon" id="design-redo" type="button" title="Redo" aria-label="Redo" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5" /><path d="M20 9H10a6 6 0 0 0 0 12h3" /></svg>
+          </button>
+          <span class="sep"></span>
+          <button class="btn" id="design-download" type="button">Download PDF</button>
+          <button class="btn icon" id="design-theme-btn" type="button" title="Switch to light mode" aria-label="Switch to light mode">
+            <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" /></svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" /></svg>
+          </button>
+          <button class="btn icon" id="design-maximize-btn" type="button" title="Full screen" aria-label="Full screen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></svg>
+          </button>
+        </div>
+      </header>
+      <div id="design-stage"></div>
+      <input id="design-image-file" type="file" accept="image/png,image/jpeg" hidden />
+    </div>
     <!-- Replaced by the MCP server with its public URL when served as an app resource. -->
     <script>window.__CANVAS_BASE__="";</script>
     <script type="module" src="/src/mcp-app.ts"></script>
