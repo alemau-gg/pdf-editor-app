@@ -517,8 +517,32 @@ test("HTTP asset and font routes handle happy paths, 404, 409 conflict, and font
 test("MCP UI resource and /editor serve compact HTML referencing server-hosted /assets", async () => {
   const { client, close } = await connectTestClient();
   try {
+    const listed = await client.listResources();
+    const editorResource = listed.resources.find((r) => r.uri === "ui://pdf-editor/editor.html") as
+      | { uri: string; _meta?: { ui?: { csp?: { resourceDomains?: string[]; connectDomains?: string[] } } } }
+      | undefined;
+    assert.ok(editorResource, "expected editor resource in resources/list");
+    assert.deepEqual(editorResource._meta?.ui?.csp?.resourceDomains, [
+      "http://test.local",
+      "https://fonts.googleapis.com",
+      "https://fonts.gstatic.com",
+    ]);
+    assert.deepEqual(editorResource._meta?.ui?.csp?.connectDomains, ["http://test.local"]);
+
     const readRes = await client.readResource({ uri: "ui://pdf-editor/editor.html" });
-    const html = (readRes.contents[0] as { text?: string; mimeType?: string }).text ?? "";
+    const content = readRes.contents[0] as {
+      text?: string;
+      mimeType?: string;
+      _meta?: { ui?: { csp?: { resourceDomains?: string[]; connectDomains?: string[] } } };
+    };
+    assert.deepEqual(content._meta?.ui?.csp?.resourceDomains, [
+      "http://test.local",
+      "https://fonts.googleapis.com",
+      "https://fonts.gstatic.com",
+    ]);
+    assert.deepEqual(content._meta?.ui?.csp?.connectDomains, ["http://test.local"]);
+
+    const html = content.text ?? "";
     assert.ok(html.length > 0 && html.length < 50_000, `expected compact HTML (<50KB), got ${html.length} bytes`);
     assert.ok(html.includes(`window.__CANVAS_BASE__="http://test.local"`), "expected injected __CANVAS_BASE__");
     assert.match(html, /src="http:\/\/test\.local\/assets\/mcp-app-[^"]+\.js"/);

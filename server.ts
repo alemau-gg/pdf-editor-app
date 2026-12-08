@@ -1,3 +1,4 @@
+import type { McpUiResourceCsp, McpUiResourceMeta } from "@modelcontextprotocol/ext-apps";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import fs from "node:fs/promises";
@@ -584,9 +585,28 @@ export function createServer(baseUrl = ""): McpServer {
     },
   );
 
-  registerAppResource(server, EDITOR_URI, EDITOR_URI, { mimeType: RESOURCE_MIME_TYPE }, async () => ({
-    contents: [{ uri: EDITOR_URI, mimeType: RESOURCE_MIME_TYPE, text: await readEditorHtml(baseUrl) }],
-  }));
+  let origin: string | undefined;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.origin && parsed.origin !== "null") origin = parsed.origin;
+  } catch {
+    // baseUrl may be empty or invalid in non-HTTP contexts; omit server origin from CSP.
+  }
+  const editorCsp: McpUiResourceCsp = {
+    resourceDomains: [...(origin ? [origin] : []), "https://fonts.googleapis.com", "https://fonts.gstatic.com"],
+    ...(origin ? { connectDomains: [origin] } : {}),
+  };
+  const editorUiMeta: { ui: McpUiResourceMeta } = { ui: { csp: editorCsp } };
+
+  registerAppResource(
+    server,
+    EDITOR_URI,
+    EDITOR_URI,
+    { mimeType: RESOURCE_MIME_TYPE, _meta: editorUiMeta },
+    async () => ({
+      contents: [{ uri: EDITOR_URI, mimeType: RESOURCE_MIME_TYPE, text: await readEditorHtml(baseUrl), _meta: editorUiMeta }],
+    }),
+  );
 
   server.registerTool(
     "export_pdf",
