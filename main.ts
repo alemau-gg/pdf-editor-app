@@ -15,13 +15,18 @@ import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, MAX_PDF_BYTES } from "./src/store.ts";
 import type { PdfDoc } from "./src/types.ts";
 import { fileSlug } from "./src/types.ts";
-import { createServer } from "./server.ts";
+import { createServer, readEditorHtml } from "./server.ts";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 8789);
 
-function sendEditor(_req: Request, res: Response) {
-  res.sendFile(path.join(rootDir, "dist", "mcp-app.html"));
+async function sendEditor(req: Request, res: Response) {
+  try {
+    const html = await readEditorHtml(publicBaseUrl(req), { injectBaseGlobal: false });
+    res.type("html").send(html);
+  } catch (error) {
+    fail(res, error, 500);
+  }
 }
 
 function publicBaseUrl(req: Request): string {
@@ -347,6 +352,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
 
   app.get("/", sendEditor);
   app.get("/editor", sendEditor);
+  app.use("/assets", express.static(path.join(rootDir, "dist", "assets"), { maxAge: "1y", immutable: true }));
   app.use(express.static(path.join(rootDir, "dist")));
 
   app.all("/mcp", requireMcpAuth, async (req, res) => {

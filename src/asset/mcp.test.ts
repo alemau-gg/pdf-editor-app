@@ -503,3 +503,40 @@ test("HTTP asset and font routes handle happy paths, 404, 409 conflict, and font
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
+
+test("MCP UI resource and /editor serve compact HTML referencing server-hosted /assets", async () => {
+  const { client, close } = await connectTestClient();
+  try {
+    const readRes = await client.readResource({ uri: "ui://pdf-editor/editor.html" });
+    const html = (readRes.contents[0] as { text?: string; mimeType?: string }).text ?? "";
+    assert.ok(html.length > 0 && html.length < 50_000, `expected compact HTML (<50KB), got ${html.length} bytes`);
+    assert.ok(html.includes(`window.__CANVAS_BASE__="http://test.local"`), "expected injected __CANVAS_BASE__");
+    assert.match(html, /src="http:\/\/test\.local\/assets\/mcp-app-[^"]+\.js"/);
+    assert.match(html, /href="http:\/\/test\.local\/assets\/style-[^"]+\.css"/);
+    assert.doesNotMatch(html, /(?:src|href)=["']\.?\/assets\//);
+  } finally {
+    await close();
+  }
+
+  const app = createApp({ requireEditorHtml: true });
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+  });
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const editorRes = await fetch(`${baseUrl}/editor`);
+    assert.equal(editorRes.status, 200);
+    const editorHtml = await editorRes.text();
+    assert.ok(editorHtml.includes(`window.__CANVAS_BASE__=""`), "expected untouched __CANVAS_BASE__ marker on /editor");
+    const scriptMatch = editorHtml.match(/src="([^"]+\/assets\/mcp-app-[^"]+\.js)"/);
+    assert.ok(scriptMatch, "expected rewritten script URL in /editor");
+    assert.ok(scriptMatch[1]!.startsWith(`${baseUrl}/assets/`));
+
+    const jsRes = await fetch(scriptMatch[1]!);
+    assert.equal(jsRes.status, 200);
+    assert.equal(jsRes.headers.get("access-control-allow-origin"), "*");
+    assert.match(jsRes.headers.get("cache-control") ?? "", /immutable/);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});

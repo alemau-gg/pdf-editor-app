@@ -312,11 +312,20 @@ function isError<T>(value: T | { error: ReturnType<typeof errorResult> }): value
   return typeof value === "object" && value !== null && "error" in value && !("pages" in value);
 }
 
-async function readEditorHtml(baseUrl: string): Promise<string> {
-  const html = await fs.readFile(path.join(rootDir, "dist", "mcp-app.html"), "utf8");
-  // The app runs inside the host's sandbox origin, so it needs to know where
-  // this server lives to fetch the PDF and open download links.
-  return html.replace(BASE_URL_MARKER, `window.__CANVAS_BASE__=${JSON.stringify(baseUrl)}`);
+export async function readEditorHtml(baseUrl: string, options?: { injectBaseGlobal?: boolean }): Promise<string> {
+  let html = await fs.readFile(path.join(rootDir, "dist", "mcp-app.html"), "utf8");
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+  if (cleanBase) {
+    // Rewrite bundled asset references (./assets/... or /assets/...) to the
+    // server's public URL so the HTML works inside opaque-origin host iframes.
+    html = html.replace(/(src|href)=(["'])(?:\.)?\/assets\//g, `$1=$2${cleanBase}/assets/`);
+  }
+  if (options?.injectBaseGlobal !== false) {
+    // The app runs inside the host's sandbox origin, so it needs to know where
+    // this server lives to fetch the PDF and open download links.
+    html = html.replace(BASE_URL_MARKER, `window.__CANVAS_BASE__=${JSON.stringify(baseUrl)}`);
+  }
+  return html;
 }
 
 export function createServer(baseUrl = ""): McpServer {
