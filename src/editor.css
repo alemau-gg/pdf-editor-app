@@ -245,6 +245,7 @@ button.btn.ghost:hover {
 }
 
 .workspace {
+  position: relative;
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--props-w);
   min-width: 0;
@@ -260,9 +261,116 @@ button.btn.ghost:hover {
   padding: 12px 10px;
 }
 
-.props {
-  border-right: 0;
+.props-wrap {
+  grid-column: 3;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
   border-left: 1px solid var(--line);
+}
+
+.props {
+  flex: 1 1 auto;
+  min-height: 0;
+  border-right: 0;
+  border-left: 0;
+}
+
+.props-drawer-head {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.props-drawer-head span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.props-toggle {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.props-toggle:hover {
+  background: var(--panel-2);
+  border-color: var(--line-hover);
+}
+
+.props-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.props-toggle-dot {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.props-toggle[data-selected="1"] .props-toggle-dot {
+  display: inline-block;
+}
+
+.rail-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  margin-bottom: 8px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  position: relative;
+}
+
+.rail-toggle:hover {
+  background: var(--panel-2);
+  border-color: var(--line-hover);
+  color: var(--text);
+}
+
+.rail-toggle svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  transition: transform 120ms ease;
 }
 
 .rail h2,
@@ -312,6 +420,7 @@ button.btn.ghost:hover {
 }
 
 .tool {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -452,26 +561,77 @@ button.btn.ghost:hover {
 .viewport-wrap {
   grid-column: 2;
 }
-.props {
-  grid-column: 3;
-}
 
 #app[data-rail="compact"] {
   --rail-w: 44px;
 }
-#app[data-rail="compact"] .rail {
-  padding: 8px 6px;
+#app[data-rail="compact"] .rail-toggle {
+  display: flex;
 }
-#app[data-rail="compact"] .rail h2,
-#app[data-rail="compact"] .rail .layers,
-#app[data-rail="compact"] .rail-head .layer-actions,
-#app[data-rail="compact"] .tool span,
-#app[data-rail="compact"] .tool kbd {
+#app[data-rail="compact"] .rail > h2 {
   display: none;
 }
-#app[data-rail="compact"] .tool {
+#app[data-rail="compact"][data-rail-open="0"] .rail {
+  position: relative;
+  z-index: 20;
+  overflow: visible;
+  padding: 8px 6px;
+}
+#app[data-rail="compact"][data-rail-open="0"] .rail .layers,
+#app[data-rail="compact"][data-rail-open="0"] .rail-head,
+#app[data-rail="compact"][data-rail-open="0"] .tool span,
+#app[data-rail="compact"][data-rail-open="0"] .tool kbd,
+#app[data-rail="compact"][data-rail-open="0"] .rail-toggle span {
+  display: none;
+}
+#app[data-rail="compact"][data-rail-open="0"] .rail-toggle {
+  padding: 0;
+}
+#app[data-rail="compact"][data-rail-open="0"] .tool {
   justify-content: center;
   padding: 0;
+}
+#app[data-rail="compact"][data-rail-open="0"] .tool[data-tip]:hover::after,
+#app[data-rail="compact"][data-rail-open="0"] .tool[data-tip]:focus-visible::after,
+#app[data-rail="compact"][data-rail-open="0"] .rail-toggle[data-tip]:hover::after,
+#app[data-rail="compact"][data-rail-open="0"] .rail-toggle[data-tip]:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: calc(100% + 8px);
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+  z-index: 40;
+}
+#app[data-rail="compact"][data-rail-open="1"] .rail {
+  grid-column: auto;
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 196px;
+  z-index: 25;
+  padding: 10px;
+  overflow: auto;
+  border-right: 1px solid var(--line-strong);
+  box-shadow: var(--shadow);
+}
+#app[data-rail="compact"][data-rail-open="1"] .rail-toggle {
+  justify-content: flex-start;
+  color: var(--text);
+}
+#app[data-rail="compact"][data-rail-open="1"] .rail-toggle svg {
+  transform: rotate(180deg);
 }
 #app[data-rail="hidden"] {
   --rail-w: 0px;
@@ -480,13 +640,40 @@ button.btn.ghost:hover {
   display: none;
 }
 
-#app[data-props="compact"] {
-  --props-w: 196px;
-}
 #app[data-props="hidden"] {
   --props-w: 0px;
 }
-#app[data-props="hidden"] .props {
+#app[data-props="hidden"] .props-wrap {
+  display: none;
+}
+#app[data-props="drawer"] {
+  --props-w: 0px;
+}
+#app[data-props="drawer"][data-props-open="0"] .props-wrap {
+  display: none;
+}
+#app[data-props="drawer"][data-props-open="0"] #props-toggle {
+  display: inline-flex;
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 20;
+}
+#app[data-props="drawer"][data-props-open="1"] .props-wrap {
+  grid-column: auto;
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: min(244px, calc(100% - 48px));
+  z-index: 25;
+  border-left: 1px solid var(--line-strong);
+  box-shadow: var(--shadow);
+}
+#app[data-props="drawer"][data-props-open="1"] .props-drawer-head {
+  display: flex;
+}
+#app[data-props="drawer"][data-props-open="1"] #props-toggle {
   display: none;
 }
 
@@ -502,14 +689,24 @@ button.btn.ghost:hover {
   display: none;
 }
 
-/* Side panel: panel toggle + full screen live in the top bar. */
+/* Inline and side panel: panel/edit toggle + full screen live in the top bar. */
 #panels-btn,
 #maximize-btn {
   display: none;
 }
+#app[data-mode="inline"] #panels-btn,
 #app[data-mode="pip"] #panels-btn,
-#app[data-mode="pip"] #maximize-btn {
+#app[data-mode="inline"] #maximize-btn,
+#app[data-mode="pip"] #maximize-btn,
+#app[data-mode="fullscreen"] #maximize-btn {
   display: inline-flex;
+}
+#app[data-mode="inline"] #panels-btn {
+  width: auto;
+  padding: 0 10px;
+}
+#app:not([data-mode="inline"]) #panels-btn .panels-label {
+  display: none;
 }
 button.btn.icon {
   width: 30px;
@@ -529,16 +726,18 @@ button.btn.icon[aria-pressed="true"] {
   border-color: var(--line-hover);
 }
 
-/* Inline chat card: slides only. */
+/* Inline chat card: pages only until the user clicks Edit. */
 #app[data-mode="inline"] {
   grid-template-rows: 40px minmax(0, 1fr) 68px;
 }
-#app[data-mode="inline"] .topbar-actions .btn:not(#download-btn) {
+#app[data-mode="inline"][data-panels="0"] .topbar-actions .btn:not(#download-btn):not(#panels-btn):not(#maximize-btn),
+#app[data-mode="inline"][data-panels="0"] .topbar-actions .sep {
   display: none;
 }
-#app[data-mode="inline"] .brand span {
+#app[data-mode="inline"][data-panels="0"] .brand span {
   display: none;
 }
+
 #app[data-mode="inline"] .thumb {
   width: 80px;
   height: 45px;
@@ -1099,4 +1298,132 @@ button.btn.danger:hover {
 
 .dialog-close {
   flex-shrink: 0;
+}
+
+/* ==== Design mode (src/asset-editor.ts): pdfme Designer on an asset's blocks ==== */
+#app[hidden],
+#design-app[hidden] {
+  display: none;
+}
+
+#design-app {
+  display: grid;
+  grid-template-rows: 48px minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+#design-app[data-mode="inline"] {
+  grid-template-rows: 40px minmax(0, 1fr);
+}
+
+#design-stage {
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+#design-app .topbar-actions .btn svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+#design-app button.btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+#design-app .label-short {
+  display: none;
+}
+
+#design-app[data-narrow="1"] .brand span,
+#design-app[data-narrow="1"] .topbar-actions .label,
+#design-app[data-narrow="1"] .topbar-actions .sep {
+  display: none;
+}
+
+#design-app[data-narrow="1"] .topbar-actions {
+  gap: 4px;
+}
+
+#design-app[data-narrow="1"] .topbar-actions .btn {
+  padding: 0 7px;
+  font-size: 12px;
+}
+
+#design-app[data-narrow="1"] .topbar-actions .btn.icon {
+  padding: 0;
+  width: 28px;
+}
+
+#design-app[data-narrow="1"] .topbar-actions .label-short {
+  display: inline;
+}
+
+:root[data-theme="light"] #design-theme-btn .icon-sun,
+:root:not([data-theme="light"]) #design-theme-btn .icon-moon {
+  display: none;
+}
+
+/* Full screen only makes sense inside a host. */
+#design-app[data-mode="standalone"] #design-maximize-btn {
+  display: none;
+}
+
+/*
+ * pdfme's own chrome that a business user does not need. These cannot be
+ * switched off through the Designer's options (they have none for it), so
+ * they are hidden by id/class: block type and name (renaming a block would
+ * break the assistant's references), editable/required (template-variable
+ * concepts), text overflow modes, border and padding, the left "add block"
+ * strip (the top bar has Add text / Add image) and the bulk rename.
+ */
+#design-stage .pdfme-designer-left-sidebar,
+#design-stage .pdfme-designer-bulk-update,
+#design-stage .ant-col:has(> .fr-field #type),
+#design-stage .ant-col:has(> .fr-field #name),
+#design-stage .ant-col:has(> .fr-field #editable),
+#design-stage .ant-col:has(> .fr-field #required),
+#design-stage .ant-col:has(> .fr-field #overflow),
+#design-stage .fr-obj-col:has(#borderWidth_top),
+#design-stage .fr-obj-col:has(#padding_top) {
+  display: none;
+}
+
+/* Always keep the right-side properties toggle visible and styled as a crisp menu button. */
+#design-stage .pdfme-designer-sidebar-toggle {
+  background: var(--panel) !important;
+  border: 1px solid var(--line-strong) !important;
+  color: var(--text) !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28) !important;
+  border-radius: 8px !important;
+  padding-top: 0 !important;
+}
+
+#design-stage .pdfme-designer-sidebar-toggle:hover {
+  background: var(--panel-2) !important;
+  border-color: var(--line-hover) !important;
+}
+
+#design-stage .pdfme-designer-right-sidebar:has(> div[style*="display: none"]) .pdfme-designer-sidebar-toggle {
+  width: auto !important;
+  height: 30px !important;
+  padding: 0 10px !important;
+  gap: 5px !important;
+  border-radius: 999px !important;
+  top: 10px !important;
+  right: 10px !important;
+}
+
+#design-stage .pdfme-designer-right-sidebar:has(> div[style*="display: none"]) .pdfme-designer-sidebar-toggle::after {
+  content: "Properties";
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
 }

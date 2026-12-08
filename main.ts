@@ -5,6 +5,9 @@ import type { Request, Response } from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getFontRegistry } from "./src/asset/fonts.ts";
+import { assetStore } from "./src/asset/store.ts";
+import type { AssetPage } from "./src/asset/types.ts";
 import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import type { CompressLevel } from "./src/pdf-compress.ts";
 import { docToPdf } from "./src/pdf-export.ts";
@@ -46,9 +49,11 @@ function fail(res: Response, error: unknown, status = 400) {
   res.status(status).json({ error: error instanceof Error ? error.message : "Invalid document" });
 }
 
-async function start() {
-  const editorHtml = path.join(rootDir, "dist", "mcp-app.html");
-  if (!fs.existsSync(editorHtml)) throw new Error("Missing dist/mcp-app.html. Run `pnpm build` first.");
+export function createApp(options?: { requireEditorHtml?: boolean }): express.Express {
+  if (options?.requireEditorHtml) {
+    const editorHtml = path.join(rootDir, "dist", "mcp-app.html");
+    if (!fs.existsSync(editorHtml)) throw new Error("Missing dist/mcp-app.html. Run `pnpm build` first.");
+  }
 
   const app = express();
   app.use(cors());
@@ -59,8 +64,138 @@ async function start() {
     res.type("text/plain").send("ok\n");
   });
 
-  // Standalone editor API (the MCP path goes through tools). Everything is
-  // keyed by doc id; there is no server-wide current doc.
+  // ---- Design-mode asset API ----
+
+  app.post("/api/assets", async (req, res) => {
+    try {
+      const base64 = typeof req.body?.base64 === "string" ? req.body.base64 : "";
+      if (!base64) throw new Error("Missing base64 PDF payload");
+      const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+      if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
+      if (!Buffer.from(bytes.subarray(0, 1024)).toString("latin1").includes("%PDF-")) {
+        throw new Error("That file is not a PDF");
+      }
+      const fileName = typeof req.body?.fileName === "string" && req.body.fileName ? req.body.fileName : "document.pdf";
+      const title = typeof req.body?.title === "string" ? req.body.title : undefined;
+      const imported = await assetStore.createFromPdf(bytes, fileName, title);
+      if (imported.doc) {
+        res.json({ mode: "design", doc: imported.doc, ...(imported.report ? { report: imported.report } : {}) });
+        return;
+      }
+      res.json({ mode: "touchup", report: imported.report });
+    } catch (error) {
+      fail(res, error);
+    }
+  });
+
+  app.get("/api/assets/:id", (req, res) => {
+    const doc = assetStore.get(String(req.params.id));
+    if (!doc) {
+      res.status(404).json({ error: "Unknown asset" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ doc });
+  });
+
+  app.get("/api/assets/:id/version", (req, res) => {
+    const doc = assetStore.get(String(req.params.id));
+    if (!doc) {
+      res.status(404).json({ error: "Unknown asset" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ version: doc.version, lastEditedBy: doc.lastEditedBy });
+  });
+
+  app.get("/api/assets/:id/background.pdf", (req, res) => {
+    const bytes = assetStore.getBackground(String(req.params.id));
+    if (!bytes) {
+      res.status(404).type("text/plain").send("No background PDF for this asset\n");
+      return;
+    }
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.type("application/pdf").send(Buffer.from(bytes));
+  });
+
+  app.put("/api/assets/:id", (req, res) => {
+    const baseVersion = req.body?.baseVersion;
+    const pages = req.body?.pages as AssetPage[] | undefined;
+    if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion) || !Array.isArray(pages)) {
+      res.status(400).json({ error: "Expected baseVersion (integer) and pages (array)" });
+      return;
+    }
+    const result = assetStore.saveFromUser(String(req.params.id), baseVersion, pages);
+    if (!result.ok) {
+      if (result.reason === "unknown") {
+        res.status(404).json({ error: "Unknown asset" });
+        return;
+      }
+      if (result.reason === "invalid") {
+        res.status(400).json({ error: result.error ?? "Invalid asset pages" });
+        return;
+      }
+      res.status(409).json({ error: "conflict", doc: result.doc });
+      return;
+    }
+    res.json({ doc: result.doc });
+  });
+
+  app.get("/api/assets/:id/export.pdf", async (req, res) => {
+    const id = String(req.params.id);
+    const doc = assetStore.get(id);
+    const background = assetStore.getBackground(id);
+    if (!doc || !background) {
+      res.status(404).type("text/plain").send("Unknown asset\n");
+      return;
+    }
+    try {
+      const bytes = await assetStore.exportPdf(id);
+      res.setHeader("Content-Disposition", `attachment; filename="${fileSlug(doc.title)}.pdf"`);
+      res.setHeader("Cache-Control", "no-store");
+      res.type("application/pdf").send(Buffer.from(bytes));
+    } catch (error) {
+      console.error("Asset export failed:", error);
+      res.status(500).type("text/plain").send("Could not export the asset PDF. Please try again.\n");
+    }
+  });
+
+  // ---- Font registry API ----
+
+  app.get("/api/fonts", (_req, res) => {
+    try {
+      const registry = getFontRegistry();
+      res.json({
+        fonts: registry.entries.map((entry) => ({
+          key: entry.key,
+          url: `/fonts/${encodeURIComponent(entry.file)}`,
+          fallback: !!entry.fallback,
+        })),
+      });
+    } catch (error) {
+      fail(res, error, 500);
+    }
+  });
+
+  app.get("/fonts/:file", (req, res) => {
+    try {
+      const registry = getFontRegistry();
+      const requested = String(req.params.file);
+      // Only serve font files explicitly listed in the registry (never resolve arbitrary paths).
+      const entry = registry.entries.find((item) => item.file === requested);
+      if (!entry) {
+        res.status(404).type("text/plain").send("Unknown font\n");
+        return;
+      }
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.type("font/ttf").send(Buffer.from(registry.bytes(entry.key)));
+    } catch (error) {
+      fail(res, error, 500);
+    }
+  });
+
+  // ---- Standalone touch-up editor API ----
+  // (the MCP path goes through tools). Everything is keyed by doc id; there is no server-wide current doc.
   app.post("/api/docs", async (req, res) => {
     try {
       const base64 = typeof req.body?.pdfBase64 === "string" ? req.body.pdfBase64 : "";
@@ -232,6 +367,11 @@ async function start() {
     }
   });
 
+  return app;
+}
+
+async function start() {
+  const app = createApp({ requireEditorHtml: true });
   app.listen(port, "0.0.0.0", () => {
     console.log(`PDF editor on http://0.0.0.0:${port}`);
     console.log(`Editor: http://localhost:${port}/editor`);
@@ -239,7 +379,18 @@ async function start() {
   });
 }
 
-start().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+function isEntrypoint(): boolean {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === selfPath;
+  }
+}
+if (isEntrypoint()) {
+  start().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

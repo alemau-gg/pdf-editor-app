@@ -1,4 +1,5 @@
 import { App } from "@modelcontextprotocol/ext-apps";
+import type { AssetEditor } from "./asset-editor.ts";
 import { type DocAction, PdfEditor } from "./editor.ts";
 import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
 import type { PdfDoc } from "./types.ts";
@@ -18,6 +19,7 @@ const standalone = window.self === window.top || location.search.includes("stand
 const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : "")).replace(/\/$/, "");
 const app = new App({ name: "PDF editor", version: "0.1.0" }, {}, { autoResize: false });
 const appRoot = document.getElementById("app")!;
+const designRoot = document.getElementById("design-app")!;
 const editor = new PdfEditor(appRoot, emptyDoc());
 if (standalone) (window as unknown as { __editor?: PdfEditor }).__editor = editor;
 
@@ -32,36 +34,97 @@ type Mode = "inline" | "pip" | "fullscreen" | "standalone";
 const INLINE_HEIGHT = 600;
 let mode: Mode = standalone ? "standalone" : "inline";
 let panelsOpen = false;
+let railExpanded = false;
+let propsOpen = false;
+let lastGridKey = "";
+
+const KIND_LABELS: Record<string, string> = {
+  text: "Text",
+  signature: "Signature",
+  image: "Image",
+  highlight: "Highlight",
+  whiteout: "Whiteout",
+  rect: "Rectangle",
+};
+
+function updateSelectionLabels(selected: { role?: string; type: string } | undefined, pageIndex: number) {
+  const kind = selected ? (selected.role ?? selected.type) : "";
+  const label = selected ? (KIND_LABELS[kind] ?? kind) : `Page ${pageIndex + 1}`;
+  const toggleBtn = document.getElementById("props-toggle");
+  const toggleLabel = document.getElementById("props-toggle-label");
+  const drawerTitle = document.getElementById("props-drawer-title");
+  if (toggleLabel) toggleLabel.textContent = label;
+  if (drawerTitle) drawerTitle.textContent = label;
+  if (toggleBtn) {
+    toggleBtn.dataset.selected = selected ? "1" : "0";
+    const tip = selected ? `Open ${label} properties` : `Open page ${pageIndex + 1} menu`;
+    toggleBtn.title = tip;
+    toggleBtn.setAttribute("aria-label", tip);
+  }
+}
+
+editor.onSelectionChange = updateSelectionLabels;
+
+function syncDrawerState() {
+  appRoot.dataset.railOpen = railExpanded ? "1" : "0";
+  appRoot.dataset.propsOpen = propsOpen ? "1" : "0";
+  const railToggle = document.getElementById("rail-toggle");
+  if (railToggle) {
+    railToggle.setAttribute("aria-expanded", String(railExpanded));
+    const tip = railExpanded ? "Collapse tools" : "Expand tools";
+    railToggle.title = tip;
+    railToggle.setAttribute("aria-label", tip);
+    railToggle.dataset.tip = tip;
+  }
+  const propsToggle = document.getElementById("props-toggle");
+  if (propsToggle) propsToggle.setAttribute("aria-expanded", String(propsOpen));
+  const panelsBtn = document.getElementById("panels-btn")!;
+  const pressed = mode === "pip" ? propsOpen : panelsOpen;
+  panelsBtn.setAttribute("aria-pressed", String(pressed));
+  const panelsLabel = mode === "inline" ? (panelsOpen ? "Done" : "Edit") : propsOpen ? "Hide menu" : "Show menu";
+  panelsBtn.title = panelsLabel;
+  panelsBtn.setAttribute("aria-label", panelsLabel);
+  const panelsText = panelsBtn.querySelector(".panels-label");
+  if (panelsText) panelsText.textContent = panelsOpen ? "Done" : "Edit";
+}
 
 function applyLayout() {
   const width = window.innerWidth;
+  const height = window.innerHeight;
   let rail: "full" | "compact" | "hidden";
-  let props: "full" | "compact" | "hidden";
-  if (mode === "inline") {
+  let props: "full" | "drawer" | "hidden";
+  if (mode === "inline" && !panelsOpen) {
     rail = "hidden";
     props = "hidden";
-  } else if (mode === "pip" && !panelsOpen) {
-    rail = "compact";
-    props = "hidden";
-  } else if (width < 560) {
-    rail = "hidden";
-    props = "compact";
-  } else if (width < 900) {
-    rail = "compact";
-    props = "compact";
-  } else {
+  } else if (width >= 900) {
     rail = "full";
     props = "full";
+  } else {
+    rail = "compact";
+    props = "drawer";
   }
+  if (rail !== "compact") railExpanded = false;
+  if (props !== "drawer") propsOpen = false;
   appRoot.dataset.mode = mode;
+  appRoot.dataset.panels = panelsOpen ? "1" : "0";
   appRoot.dataset.rail = rail;
   appRoot.dataset.props = props;
   appRoot.dataset.narrow = width < 900 ? "1" : "0";
-  const panelsBtn = document.getElementById("panels-btn")!;
-  panelsBtn.setAttribute("aria-pressed", String(panelsOpen));
-  panelsBtn.title = panelsOpen ? "Hide panels" : "Show panels";
-  editor.wheelPans = mode !== "inline";
-  editor.refit();
+  syncDrawerState();
+  editor.wheelPans = mode !== "inline" || panelsOpen;
+  const gridKey = `${mode}:${rail}:${props}:${width}x${height}`;
+  if (gridKey !== lastGridKey) {
+    lastGridKey = gridKey;
+    editor.refit();
+  }
+  designRoot.dataset.mode = mode;
+  designRoot.dataset.narrow = width < 900 ? "1" : "0";
+  const label = mode === "fullscreen" ? "Leave full screen" : "Full screen";
+  for (const id of ["maximize-btn", "design-maximize-btn"]) {
+    const btn = document.getElementById(id)!;
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
 }
 
 function setMode(next: Mode) {
@@ -95,10 +158,12 @@ function storedTheme(): Theme | undefined {
 function applyTheme() {
   const theme: Theme = storedTheme() ?? hostTheme ?? (osTheme.matches ? "light" : "dark");
   document.documentElement.dataset.theme = theme;
-  const button = document.getElementById("theme-btn")!;
   const label = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
-  button.title = label;
-  button.setAttribute("aria-label", label);
+  for (const id of ["theme-btn", "design-theme-btn"]) {
+    const button = document.getElementById(id)!;
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  }
 }
 
 function toggleTheme() {
@@ -119,6 +184,38 @@ function setStatus(text: string) {
   editor.render();
 }
 
+/**
+ * Two surfaces share the widget: the overlay editor ("touch-up", #app) and the
+ * pdfme Designer on an asset's blocks ("design", #design-app). A later tool
+ * result may switch between them. The Designer code is only fetched, and its
+ * module only evaluated, the first time a design-mode asset opens.
+ */
+type Surface = "touchup" | "design";
+let surface: Surface = "touchup";
+let assetEditor: Promise<AssetEditor> | undefined;
+
+function showSurface(next: Surface) {
+  if (next === surface) return;
+  surface = next;
+  appRoot.hidden = next === "design";
+  designRoot.hidden = next !== "design";
+  if (next === "touchup") void assetEditor?.then((designer) => designer.close());
+  applyLayout();
+}
+
+async function openAsset(docId: string) {
+  showSurface("design");
+  assetEditor ??= import("./asset-editor.ts").then(({ AssetEditor }) => new AssetEditor(designRoot, { serverBase, shareChanges: shareAssetChanges, openUrl }));
+  await (await assetEditor).open(docId);
+}
+
+function shareAssetChanges(text: string, docId: string) {
+  if (standalone || !app.getHostCapabilities()?.updateModelContext) return;
+  void app.updateModelContext({ content: [{ type: "text", text }], structuredContent: { docId } }).catch(() => {
+    /* the host does not take context updates right now */
+  });
+}
+
 function docFromToolResult(result: { content?: Array<{ type: string; text?: string }>; structuredContent?: unknown }): PdfDoc | null {
   const structured = result.structuredContent as { doc?: PdfDoc } | PdfDoc | undefined;
   if (structured && "pages" in structured) return structured as PdfDoc;
@@ -128,6 +225,7 @@ function docFromToolResult(result: { content?: Array<{ type: string; text?: stri
 
 /** Load a doc into the editor and fetch its original PDF for rendering. */
 async function openDoc(doc: PdfDoc, status: string) {
+  showSurface("touchup");
   editor.setDoc(doc, status);
   if (!doc.hasSource || !doc.id) {
     await editor.setSource(null);
@@ -423,16 +521,68 @@ document.getElementById("download-btn")!.addEventListener("click", () => {
   void downloadPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Download failed"));
 });
 document.getElementById("panels-btn")!.addEventListener("click", () => {
+  if (mode === "pip") {
+    propsOpen = !propsOpen;
+    if (propsOpen && window.innerWidth < 520) railExpanded = false;
+    syncDrawerState();
+    return;
+  }
   panelsOpen = !panelsOpen;
+  if (!panelsOpen) {
+    railExpanded = false;
+    propsOpen = false;
+  }
   applyLayout();
 });
+document.getElementById("rail-toggle")!.addEventListener("click", () => {
+  railExpanded = !railExpanded;
+  if (railExpanded && window.innerWidth < 520) propsOpen = false;
+  syncDrawerState();
+});
+document.getElementById("props-toggle")!.addEventListener("click", () => {
+  propsOpen = true;
+  if (window.innerWidth < 520) railExpanded = false;
+  syncDrawerState();
+});
+document.getElementById("props-collapse")!.addEventListener("click", () => {
+  propsOpen = false;
+  syncDrawerState();
+});
+document.getElementById("viewport")!.addEventListener("pointerdown", () => {
+  if (!railExpanded) return;
+  railExpanded = false;
+  syncDrawerState();
+}, true);
 document.getElementById("maximize-btn")!.addEventListener("click", () => {
   void app
-    .requestDisplayMode({ mode: "fullscreen" })
+    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
     .then((result) => setMode(result.mode))
     .catch(() => setStatus("Host did not allow full screen"));
 });
 document.getElementById("theme-btn")!.addEventListener("click", toggleTheme);
+document.getElementById("design-theme-btn")!.addEventListener("click", toggleTheme);
+document.getElementById("design-maximize-btn")!.addEventListener("click", () => {
+  void app
+    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
+    .then((result) => setMode(result.mode))
+    .catch(() => document.getElementById("design-status")!.replaceChildren("Host did not allow full screen"));
+});
+// The overlay editor listens for keys on window (V, E, T, Ctrl+Z…). While the
+// Designer is up they must not reach it; pdfme itself listens on document.
+document.addEventListener("keydown", (event) => {
+  if (surface === "design") {
+    event.stopPropagation();
+    return;
+  }
+  if (event.key === "Escape" && (railExpanded || propsOpen)) {
+    const target = event.target as HTMLElement | null;
+    if (!target?.isContentEditable && !target?.matches("input, textarea, select")) {
+      railExpanded = false;
+      propsOpen = false;
+      syncDrawerState();
+    }
+  }
+});
 
 if (standalone) {
   window.addEventListener("dragover", (event) => event.preventDefault());
@@ -487,11 +637,18 @@ function shareChanges() {
 }
 
 app.ontoolresult = (result) => {
+  const structured = result.structuredContent as { docId?: string; mode?: string } | undefined;
+  if (structured?.mode === "design" && structured.docId) {
+    void openAsset(structured.docId).catch(() => {
+      /* the designer shows why in its status */
+    });
+    return;
+  }
   const doc = docFromToolResult(result);
   if (!doc) return;
   // Hosts re-deliver the tool result when the chat re-renders. Same doc as
   // the one on screen: keep the user's selection, history and unsaved edits.
-  if (doc.id && doc.id === editor.doc.id && baseline) return;
+  if (surface === "touchup" && doc.id && doc.id === editor.doc.id && baseline) return;
   baseline = captureBaseline(doc);
   lastContext = "";
   splitResults = null;
@@ -515,7 +672,9 @@ editor.onChange = () => {
 
 async function start() {
   if (standalone) {
-    await loadStandalone();
+    const assetId = new URLSearchParams(location.search).get("asset");
+    if (assetId) await openAsset(assetId);
+    else await loadStandalone();
     return;
   }
   editor.status = "Waiting for host…";
