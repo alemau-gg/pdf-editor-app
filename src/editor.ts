@@ -3,7 +3,7 @@ import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type
 import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
 import { requestSignature } from "./signature.ts";
-import type { Component, Page, PdfDoc } from "./types.ts";
+import type { Component, Page, PdfDoc, WatermarkConfig } from "./types.ts";
 import { blankPage, clampComponent, defaultComponent, rotatedSize, uid } from "./types.ts";
 import "./editor.css";
 
@@ -23,6 +23,20 @@ const SIGNATURE_WIDTH = 180;
 /** Gap between pages in stage (unscaled) units — matches `#pages` CSS gap. */
 const PAGE_GAP = 24;
 const TOOL_KEYS: Record<string, Tool> = { v: "select", t: "text", i: "image", r: "rect", h: "highlight", w: "whiteout", e: "edittext", s: "sign" };
+const DEFAULT_WATERMARK = {
+  opacity: 0.18,
+  fontSize: 48,
+  color: "#64748b",
+  angle: -35,
+} as const;
+
+type FindMatch = {
+  pageIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
 
 function snap(value: number, enabled: boolean): number {
   return enabled ? Math.round(value / GRID) * GRID : value;
@@ -59,6 +73,14 @@ export class PdfEditor {
   private userZoomed = false;
   private pendingImageId: string | null = null;
   private lastClick: { id: string; at: number } | null = null;
+  private findOpen = false;
+  private findQuery = "";
+  private findMatches: FindMatch[] = [];
+  private findIndex = -1;
+  private findSeq = 0;
+  private textMeasureCtx: CanvasRenderingContext2D | null = null;
+  private watermarkOpen = false;
+  private watermarkDraft: WatermarkConfig | null | undefined = undefined;
   private drag:
     | { kind: "move" | "resize" | "pan"; handle?: Handle; startX: number; startY: number; origin: Component; moved: boolean }
     | null = null;
@@ -84,6 +106,11 @@ export class PdfEditor {
     this.future = [];
     this.status = status;
     this.userZoomed = false;
+    this.findQuery = "";
+    const findInput = this.optEl<HTMLInputElement>("find-input");
+    if (findInput) findInput.value = "";
+    this.closeFind(false);
+    this.closeWatermarkPanel(false);
     this.render();
     this.fit();
   }
@@ -94,6 +121,7 @@ export class PdfEditor {
     this.source = bytes ? await PdfSource.load(bytes) : null;
     this.render();
     if (this.source) void this.ensureTextItems();
+    if (this.findOpen) void this.runFind(false);
   }
 
   getDoc(): PdfDoc {
@@ -130,6 +158,7 @@ export class PdfEditor {
     if (label) this.status = label;
     this.onChange?.(this.getDoc());
     if (redraw) this.render();
+    if (this.findOpen) void this.runFind(false);
   }
 
   private mutateSelected(patch: Partial<Component>, label?: string, redraw = true) {
@@ -206,6 +235,8 @@ export class PdfEditor {
     new ResizeObserver(() => {
       if (!this.userZoomed) this.fit();
     }).observe(viewport);
+    this.bindFind();
+    this.bindWatermark();
   }
 
   private setTool(tool: Tool) {
@@ -232,6 +263,10 @@ export class PdfEditor {
     const node = this.root.querySelector<T>(`#${id}`);
     if (!node) throw new Error(`Missing #${id}`);
     return node;
+  }
+
+  private optEl<T extends HTMLElement = HTMLElement>(id: string): T | null {
+    return this.root.querySelector<T>(`#${id}`) ?? (document.getElementById(id) as T | null);
   }
 
   private stageWidth(): number {
@@ -786,11 +821,14 @@ export class PdfEditor {
     this.commit(where === "front" ? "Brought to front" : "Sent to back");
   }
 
-  private centerHorizontally() {
+  private alignSelected(align: "left" | "center-h" | "right" | "center-v") {
     const selected = this.selected();
     if (!selected) return;
     const page = this.current();
-    this.mutateSelected({ x: Math.round((page.width - selected.width) / 2) }, "Centered horizontally");
+    if (align === "left") this.mutateSelected({ x: 0 }, "Aligned left");
+    else if (align === "center-h") this.mutateSelected({ x: Math.round((page.width - selected.width) / 2) }, "Centered horizontally");
+    else if (align === "right") this.mutateSelected({ x: Math.round(page.width - selected.width) }, "Aligned right");
+    else this.mutateSelected({ y: Math.round((page.height - selected.height) / 2) }, "Centered vertically");
   }
 
   private copySelected() {
@@ -874,11 +912,15 @@ export class PdfEditor {
       }
       items.push(
         { kind: "separator" },
-        { kind: "item", id: "bring-front", label: "Bring to front", disabled: isTop, action: () => this.moveLayerTo("front") },
-        { kind: "item", id: "bring-forward", label: "Bring forward", disabled: isTop, action: () => this.nudgeLayer(1) },
-        { kind: "item", id: "send-backward", label: "Send backward", disabled: isBottom, action: () => this.nudgeLayer(-1) },
-        { kind: "item", id: "send-back", label: "Send to back", disabled: isBottom, action: () => this.moveLayerTo("back") },
-        { kind: "item", id: "center-h", label: "Center horizontally", action: () => this.centerHorizontally() },
+        { kind: "item", id: "bring-front", label: "Bring to front", shortcut: `${mod}⇧]`, disabled: isTop, action: () => this.moveLayerTo("front") },
+        { kind: "item", id: "bring-forward", label: "Bring forward", shortcut: `${mod}]`, disabled: isTop, action: () => this.nudgeLayer(1) },
+        { kind: "item", id: "send-backward", label: "Send backward", shortcut: `${mod}[`, disabled: isBottom, action: () => this.nudgeLayer(-1) },
+        { kind: "item", id: "send-back", label: "Send to back", shortcut: `${mod}⇧[`, disabled: isBottom, action: () => this.moveLayerTo("back") },
+        { kind: "separator" },
+        { kind: "item", id: "align-left", label: "Align left", action: () => this.alignSelected("left") },
+        { kind: "item", id: "center-h", label: "Center horizontally", action: () => this.alignSelected("center-h") },
+        { kind: "item", id: "align-right", label: "Align right", action: () => this.alignSelected("right") },
+        { kind: "item", id: "center-v", label: "Center vertically", action: () => this.alignSelected("center-v") },
         { kind: "separator" },
         { kind: "item", id: "props", label: "Properties", action: () => this.onOpenProps?.() },
         { kind: "item", id: "delete", label: "Delete", shortcut: "Del", danger: true, action: () => this.removeSelected() },
@@ -1064,18 +1106,33 @@ export class PdfEditor {
   // ---- keyboard ------------------------------------------------------------
 
   private onKey(event: KeyboardEvent) {
+    if (this.root.hidden) return;
     if (event.code === "Space") this.spaceDown = true;
+    const meta = event.metaKey || event.ctrlKey;
+    if (meta && !event.altKey && event.key.toLowerCase() === "f") {
+      if (this.optEl("find-bar") || this.optEl("find-input")) {
+        event.preventDefault();
+        this.finishTextEdit();
+        this.openFind();
+      }
+      return;
+    }
     const target = event.target as HTMLElement | null;
     const inField = isTextInputTarget(target);
     if (this.editing || inField) {
       if (event.key === "Escape") {
         event.preventDefault();
-        this.finishTextEdit();
-        target?.blur();
+        if (this.watermarkOpen && this.optEl("watermark-panel")?.contains(target)) {
+          this.closeWatermarkPanel(true);
+        } else if (this.findOpen && this.optEl("find-bar")?.contains(target)) {
+          this.closeFind();
+        } else {
+          this.finishTextEdit();
+          target?.blur();
+        }
       }
       return;
     }
-    const meta = event.metaKey || event.ctrlKey;
     if (meta && event.key.toLowerCase() === "z") {
       event.preventDefault();
       if (event.shiftKey) this.redo();
@@ -1101,6 +1158,14 @@ export class PdfEditor {
       }
       return;
     }
+    if (meta && (event.code === "BracketLeft" || event.code === "BracketRight")) {
+      if (this.selected()) {
+        event.preventDefault();
+        if (event.shiftKey) this.moveLayerTo(event.code === "BracketLeft" ? "back" : "front");
+        else this.nudgeLayer(event.code === "BracketLeft" ? -1 : 1);
+      }
+      return;
+    }
     if (!meta && !event.altKey && TOOL_KEYS[event.key.toLowerCase()]) {
       this.setTool(TOOL_KEYS[event.key.toLowerCase()]!);
       return;
@@ -1116,6 +1181,16 @@ export class PdfEditor {
       return;
     }
     if (event.key === "Escape") {
+      if (this.watermarkOpen) {
+        event.preventDefault();
+        this.closeWatermarkPanel(true);
+        return;
+      }
+      if (this.findOpen) {
+        event.preventDefault();
+        this.closeFind();
+        return;
+      }
       this.selectedId = null;
       this.setTool("select");
       this.render();
@@ -1178,6 +1253,7 @@ export class PdfEditor {
     this.status = "Undo";
     this.onChange?.(this.getDoc());
     this.render();
+    if (this.findOpen) void this.runFind(false);
   }
 
   private redo() {
@@ -1190,6 +1266,7 @@ export class PdfEditor {
     this.status = "Redo";
     this.onChange?.(this.getDoc());
     this.render();
+    if (this.findOpen) void this.runFind(false);
   }
 
   private clampSelection() {
@@ -1209,6 +1286,8 @@ export class PdfEditor {
     this.renderProps();
     this.renderThumbs();
     this.renderStatus();
+    this.syncWatermarkButton();
+    this.renderFindUI();
   }
 
   private renderTools() {
@@ -1342,6 +1421,7 @@ export class PdfEditor {
         return wrap;
       }),
     );
+    this.renderWatermarkOverlays();
   }
 
   private componentNode(component: Component): HTMLElement {
@@ -1388,6 +1468,19 @@ export class PdfEditor {
 
   private renderOverlay() {
     this.root.querySelectorAll(".page-overlay").forEach((node) => node.replaceChildren());
+    if (this.findOpen && this.findMatches.length) {
+      this.findMatches.forEach((match, index) => {
+        const overlay = this.overlayNode(match.pageIndex);
+        if (!overlay) return;
+        const box = document.createElement("div");
+        box.className = index === this.findIndex ? "find-match active" : "find-match";
+        box.style.left = `${match.x}px`;
+        box.style.top = `${match.y}px`;
+        box.style.width = `${match.width}px`;
+        box.style.height = `${match.height}px`;
+        overlay.append(box);
+      });
+    }
     const selected = this.selected();
     if (!selected || this.editing) return;
     const overlay = this.overlayNode();
@@ -1655,6 +1748,481 @@ export class PdfEditor {
     }
   }
 
+
+  // ---- find ----------------------------------------------------------------
+
+  private bindFind() {
+    this.optEl("find-btn")?.addEventListener("click", () => {
+      if (this.findOpen) this.closeFind();
+      else this.openFind();
+    });
+    const input = this.optEl<HTMLInputElement>("find-input");
+    input?.addEventListener("input", () => {
+      this.findQuery = input.value;
+      void this.runFind(true);
+    });
+    input?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        this.stepFind(event.shiftKey ? -1 : 1);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeFind();
+      } else if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        event.stopPropagation();
+        input.focus();
+        input.select();
+      }
+    });
+    this.optEl("find-prev")?.addEventListener("click", () => this.stepFind(-1));
+    this.optEl("find-next")?.addEventListener("click", () => this.stepFind(1));
+    this.optEl("find-close")?.addEventListener("click", () => this.closeFind());
+  }
+
+  private openFind() {
+    this.findOpen = true;
+    const input = this.optEl<HTMLInputElement>("find-input");
+    if (input) {
+      if (this.findQuery && input.value !== this.findQuery) input.value = this.findQuery;
+      else this.findQuery = input.value;
+    }
+    this.renderFindUI();
+    if (input) {
+      input.focus();
+      input.select();
+    }
+    if (this.findQuery.trim()) void this.runFind(true);
+    else void this.ensureAllTextItems();
+  }
+
+  private closeFind(redraw = true) {
+    this.findOpen = false;
+    this.findSeq++;
+    this.findMatches = [];
+    this.findIndex = -1;
+    this.renderFindUI();
+    if (redraw) this.renderOverlay();
+  }
+
+  private renderFindUI() {
+    const btn = this.optEl("find-btn");
+    if (btn) {
+      btn.classList.toggle("active", this.findOpen);
+      btn.setAttribute("aria-pressed", String(this.findOpen));
+      btn.setAttribute("aria-expanded", String(this.findOpen));
+    }
+    const bar = this.optEl("find-bar");
+    if (bar) {
+      bar.hidden = !this.findOpen;
+      bar.classList.toggle("open", this.findOpen);
+    }
+    const total = this.findMatches.length;
+    const active = total > 0 && this.findIndex >= 0 ? this.findIndex + 1 : 0;
+    const count = this.optEl("find-count");
+    if (count) {
+      count.textContent = `${active} / ${total}`;
+      count.dataset.empty = this.findQuery.trim().length > 0 && total === 0 ? "1" : "0";
+    }
+    const prev = this.optEl<HTMLButtonElement>("find-prev");
+    if (prev) prev.disabled = total === 0;
+    const next = this.optEl<HTMLButtonElement>("find-next");
+    if (next) next.disabled = total === 0;
+  }
+
+  private async ensureAllTextItems() {
+    if (!this.source) return;
+    await Promise.all(this.doc.pages.map((page) => this.ensureTextItems(page)));
+  }
+
+  private async runFind(resetIndex: boolean) {
+    const seq = ++this.findSeq;
+    const query = this.findQuery;
+    if (!query.trim()) {
+      this.findMatches = [];
+      this.findIndex = -1;
+      this.renderFindUI();
+      this.renderOverlay();
+      return;
+    }
+    await this.ensureAllTextItems();
+    if (seq !== this.findSeq || !this.findOpen) return;
+
+    const matches = this.collectFindMatches(query);
+    this.findMatches = matches;
+    if (!matches.length) {
+      this.findIndex = -1;
+      this.renderFindUI();
+      this.renderOverlay();
+      return;
+    }
+
+    if (resetIndex || this.findIndex < 0) {
+      const fromCurrent = matches.findIndex((m) => m.pageIndex >= this.pageIndex);
+      this.findIndex = fromCurrent >= 0 ? fromCurrent : 0;
+      this.focusFindMatch(this.findIndex);
+    } else {
+      this.findIndex = Math.min(this.findIndex, matches.length - 1);
+      this.renderFindUI();
+      this.renderOverlay();
+    }
+  }
+
+  private stepFind(delta: 1 | -1) {
+    if (!this.findMatches.length) return;
+    const total = this.findMatches.length;
+    this.findIndex = (this.findIndex + delta + total) % total;
+    this.focusFindMatch(this.findIndex);
+  }
+
+  private focusFindMatch(index: number) {
+    const match = this.findMatches[index];
+    if (!match) return;
+    const page = this.doc.pages[match.pageIndex];
+    if (!page) return;
+    this.focusPage(match.pageIndex);
+    const viewport = this.el("viewport");
+    const vw = viewport.clientWidth;
+    const vh = viewport.clientHeight;
+    if (vw > 0 && vh > 0) {
+      const stageX = (this.stageWidth() - page.width) / 2 + match.x;
+      const stageY = this.pageTop(match.pageIndex) + match.y;
+      const vx0 = this.panX + stageX * this.zoom;
+      const vx1 = this.panX + (stageX + match.width) * this.zoom;
+      const vy0 = this.panY + stageY * this.zoom;
+      const vy1 = this.panY + (stageY + match.height) * this.zoom;
+      const mx = Math.min(48, vw * 0.15);
+      const my = Math.min(64, vh * 0.2);
+      let moved = false;
+      if (vx0 < mx || vx1 > vw - mx) {
+        this.panX = vw / 2 - (stageX + match.width / 2) * this.zoom;
+        moved = true;
+      }
+      if (vy0 < my || vy1 > vh - my) {
+        this.panY = vh / 2 - (stageY + match.height / 2) * this.zoom;
+        moved = true;
+      }
+      if (moved) {
+        this.applyTransform();
+        this.scheduleSharpen();
+      }
+    }
+    this.renderFindUI();
+    this.renderOverlay();
+  }
+
+  private collectFindMatches(query: string): FindMatch[] {
+    const needle = query.toLowerCase();
+    const results: FindMatch[] = [];
+    for (let pageIndex = 0; pageIndex < this.doc.pages.length; pageIndex++) {
+      const page = this.doc.pages[pageIndex]!;
+      const pageMatches: FindMatch[] = [];
+
+      const items = this.textItems.get(this.pageKey(page)) ?? [];
+      const replacedIndices = new Set<number>();
+      for (const component of page.components) {
+        if (component.type !== "text" || !component.replaces) continue;
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < items.length; i++) {
+          if (replacedIndices.has(i)) continue;
+          const item = items[i]!;
+          if (item.text !== component.replaces) continue;
+          const dist = Math.hypot(item.x - component.x, item.y - component.y);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) replacedIndices.add(bestIdx);
+      }
+
+      for (let i = 0; i < items.length; i++) {
+        if (replacedIndices.has(i)) continue;
+        const item = items[i]!;
+        const lower = item.text.toLowerCase();
+        const weight = item.bold ? 700 : 400;
+        const totalW = this.measureTextWidth(item.text, item.fontSize, weight, "Helvetica, Arial, sans-serif");
+        let from = 0;
+        while (from <= lower.length - needle.length) {
+          const pos = lower.indexOf(needle, from);
+          if (pos < 0) break;
+          const startFrac =
+            totalW > 0
+              ? this.measureTextWidth(item.text.slice(0, pos), item.fontSize, weight, "Helvetica, Arial, sans-serif") / totalW
+              : pos / Math.max(1, item.text.length);
+          const endFrac =
+            totalW > 0
+              ? this.measureTextWidth(item.text.slice(0, pos + needle.length), item.fontSize, weight, "Helvetica, Arial, sans-serif") / totalW
+              : (pos + needle.length) / Math.max(1, item.text.length);
+          pageMatches.push({
+            pageIndex,
+            x: item.x + item.width * startFrac,
+            y: item.y,
+            width: Math.max(4, item.width * (endFrac - startFrac)),
+            height: Math.max(4, item.height),
+          });
+          from = pos + Math.max(1, needle.length);
+        }
+      }
+
+      for (const component of page.components) {
+        if (component.type !== "text") continue;
+        const text = component.text ?? "";
+        if (!text) continue;
+        const fontSize = component.fontSize ?? 12;
+        const fontWeight = component.fontWeight ?? 400;
+        const fontFamily = component.fontFamily ?? "Helvetica, Arial, sans-serif";
+        const lineHeight = (component.lineHeight ?? 1.25) * fontSize;
+        const pad = component.padding ?? 0;
+        const maxWidth = Math.max(1, component.width - 2 * pad);
+        const lines = this.wrapTextLines(text, maxWidth, fontSize, fontWeight, fontFamily);
+        lines.forEach((line, lineIdx) => {
+          if (!line) return;
+          const lower = line.toLowerCase();
+          const lineWidth = this.measureTextWidth(line, fontSize, fontWeight, fontFamily);
+          let lx = component.x + pad;
+          if (component.textAlign === "center") lx = component.x + (component.width - lineWidth) / 2;
+          else if (component.textAlign === "right") lx = component.x + component.width - pad - lineWidth;
+          const ly = component.y + pad + lineIdx * lineHeight;
+          let from = 0;
+          while (from <= lower.length - needle.length) {
+            const pos = lower.indexOf(needle, from);
+            if (pos < 0) break;
+            const prefixW = this.measureTextWidth(line.slice(0, pos), fontSize, fontWeight, fontFamily);
+            const matchW = this.measureTextWidth(line.slice(pos, pos + needle.length), fontSize, fontWeight, fontFamily);
+            pageMatches.push({
+              pageIndex,
+              x: lx + prefixW,
+              y: ly,
+              width: Math.max(4, matchW),
+              height: Math.max(fontSize, lineHeight),
+            });
+            from = pos + Math.max(1, needle.length);
+          }
+        });
+      }
+
+      pageMatches.sort((a, b) => a.y - b.y || a.x - b.x);
+      results.push(...pageMatches);
+    }
+    return results;
+  }
+
+  private measureCtx(): CanvasRenderingContext2D | null {
+    if (typeof document === "undefined") return null;
+    if (!this.textMeasureCtx) {
+      const canvas = document.createElement("canvas");
+      this.textMeasureCtx = canvas.getContext("2d");
+    }
+    return this.textMeasureCtx;
+  }
+
+  private measureTextWidth(text: string, fontSize: number, fontWeight = 400, fontFamily = "Helvetica, Arial, sans-serif"): number {
+    const ctx = this.measureCtx();
+    if (!ctx) return text.length * fontSize * 0.55;
+    ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+    return ctx.measureText(text).width;
+  }
+
+  private wrapTextLines(text: string, maxWidth: number, fontSize: number, fontWeight: number, fontFamily: string): string[] {
+    const out: string[] = [];
+    for (const paragraph of text.replace(/\r\n?/g, "\n").split("\n")) {
+      const words = paragraph.split(/(\s+)/).filter((w) => w.length);
+      let line = "";
+      for (const word of words) {
+        const candidate = line + word;
+        if (line && this.measureTextWidth(candidate.trimEnd(), fontSize, fontWeight, fontFamily) > maxWidth && word.trim()) {
+          out.push(line.trimEnd());
+          line = word.trimStart();
+        } else {
+          line = candidate;
+        }
+      }
+      out.push(line.trimEnd());
+    }
+    return out;
+  }
+
+  // ---- watermark -----------------------------------------------------------
+
+  private bindWatermark() {
+    this.optEl("watermark-btn")?.addEventListener("click", () => {
+      if (this.watermarkOpen) this.closeWatermarkPanel(true);
+      else this.openWatermarkPanel();
+    });
+    const panel = this.optEl("watermark-panel");
+    const fieldIds = ["watermark-text", "watermark-opacity", "watermark-size", "watermark-color", "watermark-angle"];
+    for (const id of fieldIds) {
+      const field = this.optEl(id);
+      if (!field) continue;
+      field.addEventListener("input", () => this.onWatermarkInput());
+      field.addEventListener("change", () => this.onWatermarkInput());
+    }
+    panel?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeWatermarkPanel(true);
+      } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
+        event.preventDefault();
+        this.applyWatermark();
+      }
+    });
+    this.optEl("watermark-apply")?.addEventListener("click", () => this.applyWatermark());
+    this.optEl("watermark-clear")?.addEventListener("click", () => this.clearWatermark());
+    window.addEventListener("pointerdown", (event) => {
+      if (!this.watermarkOpen) return;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      const panelEl = this.optEl("watermark-panel");
+      const btnEl = this.optEl("watermark-btn");
+      if (panelEl?.contains(target) || btnEl?.contains(target)) return;
+      this.closeWatermarkPanel(true);
+    });
+  }
+
+  private openWatermarkPanel() {
+    this.finishTextEdit();
+    this.watermarkOpen = true;
+    const wm = this.doc.watermark;
+    const textEl = this.optEl<HTMLInputElement | HTMLTextAreaElement>("watermark-text");
+    const opacityEl = this.optEl<HTMLInputElement>("watermark-opacity");
+    const sizeEl = this.optEl<HTMLInputElement>("watermark-size");
+    const colorEl = this.optEl<HTMLInputElement>("watermark-color");
+    const angleEl = this.optEl<HTMLInputElement>("watermark-angle");
+
+    if (textEl) textEl.value = wm?.text ?? "";
+    if (opacityEl) {
+      const op = clampNumber(wm?.opacity ?? DEFAULT_WATERMARK.opacity, 0, 1, DEFAULT_WATERMARK.opacity);
+      const max = Number(opacityEl.max);
+      opacityEl.value = String(Number.isFinite(max) && max > 1 ? Math.round(op * max) : op);
+    }
+    if (sizeEl) sizeEl.value = String(clampNumber(wm?.fontSize ?? DEFAULT_WATERMARK.fontSize, 6, 300, DEFAULT_WATERMARK.fontSize));
+    if (colorEl) colorEl.value = cssColorToHex(wm?.color ?? DEFAULT_WATERMARK.color);
+    if (angleEl) angleEl.value = String(clampNumber(wm?.angle ?? DEFAULT_WATERMARK.angle, -180, 180, DEFAULT_WATERMARK.angle));
+
+    this.watermarkDraft = wm ? { ...wm } : null;
+    const panel = this.optEl("watermark-panel");
+    if (panel) {
+      panel.hidden = false;
+      panel.classList.add("open");
+    }
+    this.syncWatermarkButton();
+    if (textEl) {
+      textEl.focus();
+      textEl.select();
+    }
+  }
+
+  private closeWatermarkPanel(restorePreview: boolean) {
+    this.watermarkOpen = false;
+    this.watermarkDraft = undefined;
+    const panel = this.optEl("watermark-panel");
+    if (panel) {
+      panel.hidden = true;
+      panel.classList.remove("open");
+    }
+    this.syncWatermarkButton();
+    if (restorePreview) this.renderWatermarkOverlays();
+  }
+
+  private onWatermarkInput() {
+    this.watermarkDraft = this.readWatermarkInputs();
+    this.renderWatermarkOverlays();
+  }
+
+  private readWatermarkInputs(): WatermarkConfig | null {
+    const textEl = this.optEl<HTMLInputElement | HTMLTextAreaElement>("watermark-text");
+    const text = textEl?.value.trim() ?? "";
+    if (!text) return null;
+
+    const opacityEl = this.optEl<HTMLInputElement>("watermark-opacity");
+    const sizeEl = this.optEl<HTMLInputElement>("watermark-size");
+    const colorEl = this.optEl<HTMLInputElement>("watermark-color");
+    const angleEl = this.optEl<HTMLInputElement>("watermark-angle");
+
+    let opacity: number = DEFAULT_WATERMARK.opacity;
+    if (opacityEl && opacityEl.value !== "") {
+      const raw = Number(opacityEl.value);
+      const max = Number(opacityEl.max);
+      const normalized = Number.isFinite(max) && max > 1 ? raw / max : raw;
+      opacity = clampNumber(normalized, 0, 1, DEFAULT_WATERMARK.opacity);
+    }
+    const rawSize = sizeEl && sizeEl.value !== "" ? Number(sizeEl.value) : NaN;
+    const fontSize = clampNumber(rawSize, 6, 300, DEFAULT_WATERMARK.fontSize);
+    const color = colorEl?.value?.trim() || DEFAULT_WATERMARK.color;
+    const rawAngle = angleEl && angleEl.value !== "" ? Number(angleEl.value) : NaN;
+    const angle = clampNumber(rawAngle, -180, 180, DEFAULT_WATERMARK.angle);
+    return { text, opacity, fontSize, color, angle };
+  }
+
+  private applyWatermark() {
+    const next = this.readWatermarkInputs();
+    this.doc.watermark = next;
+    this.closeWatermarkPanel(false);
+    this.commit(next ? "Updated watermark" : "Cleared watermark");
+  }
+
+  private clearWatermark() {
+    const textEl = this.optEl<HTMLInputElement | HTMLTextAreaElement>("watermark-text");
+    if (textEl) textEl.value = "";
+    this.doc.watermark = null;
+    this.closeWatermarkPanel(false);
+    this.commit("Cleared watermark");
+  }
+
+  private syncWatermarkButton() {
+    const btn = this.optEl("watermark-btn");
+    if (!btn) return;
+    const hasWatermark = Boolean(this.doc.watermark?.text?.trim());
+    btn.classList.toggle("active", this.watermarkOpen);
+    btn.classList.toggle("has-watermark", hasWatermark);
+    btn.dataset.active = String(this.watermarkOpen);
+    btn.setAttribute("aria-expanded", String(this.watermarkOpen));
+    btn.setAttribute("aria-pressed", String(this.watermarkOpen));
+  }
+
+  private activeWatermark(): WatermarkConfig | null {
+    const wm = this.watermarkOpen && this.watermarkDraft !== undefined ? this.watermarkDraft : this.doc.watermark;
+    if (!wm?.text?.trim()) return null;
+    return wm;
+  }
+
+  private renderWatermarkOverlays() {
+    const wm = this.activeWatermark();
+    this.root.querySelectorAll<HTMLElement>(".page").forEach((pageEl) => {
+      let overlay = pageEl.querySelector<HTMLElement>(".page-watermark");
+      if (!wm) {
+        overlay?.remove();
+        return;
+      }
+      if (!overlay) {
+        overlay = document.createElement("div");
+        overlay.className = "page-watermark";
+        overlay.setAttribute("aria-hidden", "true");
+        const textEl = document.createElement("div");
+        textEl.className = "page-watermark-text";
+        overlay.append(textEl);
+        pageEl.append(overlay);
+      }
+      const textEl = overlay.querySelector<HTMLElement>(".page-watermark-text")!;
+      const fontSize = clampNumber(wm.fontSize ?? DEFAULT_WATERMARK.fontSize, 6, 300, DEFAULT_WATERMARK.fontSize);
+      const opacity = clampNumber(wm.opacity ?? DEFAULT_WATERMARK.opacity, 0, 1, DEFAULT_WATERMARK.opacity);
+      const color = wm.color?.trim() || DEFAULT_WATERMARK.color;
+      const angle = clampNumber(wm.angle ?? DEFAULT_WATERMARK.angle, -180, 180, DEFAULT_WATERMARK.angle);
+      textEl.textContent = wm.text.trim();
+      textEl.style.fontSize = `${fontSize}px`;
+      textEl.style.opacity = String(opacity);
+      textEl.style.color = color;
+      textEl.style.transform = `rotate(${angle}deg)`;
+      textEl.style.fontWeight = "700";
+      textEl.style.fontFamily = "Helvetica, Arial, sans-serif";
+      textEl.style.lineHeight = "1.2";
+    });
+  }
+
   private bindField(id: string, apply: (value: string) => void, eventName: "change" | "input" = "change") {
     const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`);
     field?.addEventListener(eventName, () => apply(field.value));
@@ -1704,4 +2272,9 @@ function resizeBox(origin: Component, handle: Handle, dx: number, dy: number, us
     y = origin.y + dy;
   }
   return { ...origin, x: snap(x, useGrid), y: snap(y, useGrid), width: Math.max(4, snap(width, useGrid)), height: Math.max(4, snap(height, useGrid)) };
+}
+
+function clampNumber(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
 }

@@ -48,20 +48,29 @@ const KIND_LABELS: Record<string, string> = {
   rect: "Rectangle",
 };
 
-function updateSelectionLabels(selected: { role?: string; type: string } | undefined, pageIndex: number) {
-  const kind = selected ? (selected.role ?? selected.type) : "";
-  const label = selected ? (KIND_LABELS[kind] ?? kind) : `Page ${pageIndex + 1}`;
+let propsLabel = "Page 1";
+let propsSelected = false;
+
+function syncPropsToggleMeta() {
   const toggleBtn = document.getElementById("props-toggle");
   const toggleLabel = document.getElementById("props-toggle-label");
   const drawerTitle = document.getElementById("props-drawer-title");
-  if (toggleLabel) toggleLabel.textContent = label;
-  if (drawerTitle) drawerTitle.textContent = label;
+  if (toggleLabel) toggleLabel.textContent = propsLabel;
+  if (drawerTitle) drawerTitle.textContent = propsLabel;
   if (toggleBtn) {
-    toggleBtn.dataset.selected = selected ? "1" : "0";
-    const tip = selected ? `Open ${label} properties` : `Open page ${pageIndex + 1} menu`;
+    toggleBtn.dataset.selected = propsSelected ? "1" : "0";
+    const verb = propsOpen ? "Close" : "Open";
+    const tip = propsSelected ? `${verb} ${propsLabel} properties` : `${verb} ${propsLabel} inspector`;
     toggleBtn.title = tip;
     toggleBtn.setAttribute("aria-label", tip);
   }
+}
+
+function updateSelectionLabels(selected: { role?: string; type: string } | undefined, pageIndex: number) {
+  const kind = selected ? (selected.role ?? selected.type) : "";
+  propsSelected = Boolean(selected);
+  propsLabel = selected ? (KIND_LABELS[kind] ?? kind) : `Page ${pageIndex + 1}`;
+  syncPropsToggleMeta();
 }
 
 editor.onSelectionChange = updateSelectionLabels;
@@ -90,14 +99,14 @@ function syncDrawerState() {
   }
   const propsToggle = document.getElementById("props-toggle");
   if (propsToggle) propsToggle.setAttribute("aria-expanded", String(propsOpen));
+  syncPropsToggleMeta();
   const panelsBtn = document.getElementById("panels-btn")!;
-  const pressed = mode === "pip" ? propsOpen : panelsOpen;
-  panelsBtn.setAttribute("aria-pressed", String(pressed));
-  const panelsLabel = mode === "inline" ? (panelsOpen ? "Done" : "Edit") : propsOpen ? "Hide menu" : "Show menu";
+  panelsBtn.setAttribute("aria-pressed", String(panelsOpen));
+  const panelsLabel = panelsOpen ? "Done" : "Edit";
   panelsBtn.title = panelsLabel;
   panelsBtn.setAttribute("aria-label", panelsLabel);
   const panelsText = panelsBtn.querySelector(".panels-label");
-  if (panelsText) panelsText.textContent = panelsOpen ? "Done" : "Edit";
+  if (panelsText) panelsText.textContent = panelsLabel;
 }
 
 function applyLayout() {
@@ -536,12 +545,6 @@ document.getElementById("download-btn")!.addEventListener("click", () => {
   void downloadPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Download failed"));
 });
 document.getElementById("panels-btn")!.addEventListener("click", () => {
-  if (mode === "pip") {
-    propsOpen = !propsOpen;
-    if (propsOpen && window.innerWidth < 520) railExpanded = false;
-    syncDrawerState();
-    return;
-  }
   panelsOpen = !panelsOpen;
   if (!panelsOpen) {
     railExpanded = false;
@@ -555,17 +558,24 @@ document.getElementById("rail-toggle")!.addEventListener("click", () => {
   syncDrawerState();
 });
 document.getElementById("props-toggle")!.addEventListener("click", () => {
-  propsOpen = true;
-  if (window.innerWidth < 520) railExpanded = false;
+  propsOpen = !propsOpen;
+  if (propsOpen && window.innerWidth < 520) railExpanded = false;
   syncDrawerState();
 });
 document.getElementById("props-collapse")!.addEventListener("click", () => {
   propsOpen = false;
   syncDrawerState();
 });
+document.getElementById("props-backdrop")!.addEventListener("pointerdown", (event) => {
+  if (!propsOpen) return;
+  event.preventDefault();
+  propsOpen = false;
+  syncDrawerState();
+});
 document.getElementById("viewport")!.addEventListener("pointerdown", () => {
-  if (!railExpanded) return;
+  if (!railExpanded && !propsOpen) return;
   railExpanded = false;
+  propsOpen = false;
   syncDrawerState();
 }, true);
 document.getElementById("maximize-btn")!.addEventListener("click", () => {
@@ -589,9 +599,11 @@ document.addEventListener("keydown", (event) => {
     event.stopPropagation();
     return;
   }
-  if (event.key === "Escape" && (railExpanded || propsOpen)) {
+  if (event.key === "Escape" && (railExpanded || propsOpen) && !document.querySelector(".ctx-menu")) {
     const target = event.target as HTMLElement | null;
     if (!target?.isContentEditable && !target?.matches("input, textarea, select")) {
+      event.preventDefault();
+      event.stopPropagation();
       railExpanded = false;
       propsOpen = false;
       syncDrawerState();

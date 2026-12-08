@@ -1,5 +1,5 @@
-import type { Font, Template } from "@pdfme/common";
-import { image, text } from "@pdfme/schemas";
+import type { Font, Schema, Template } from "@pdfme/common";
+import { barcodes, ellipse, image, line, rectangle, text } from "@pdfme/schemas";
 import { Designer } from "@pdfme/ui";
 import { canonical, describeAssetChanges } from "./asset-context.ts";
 import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
@@ -151,6 +151,9 @@ export class AssetEditor {
   private clipboard: Block | null = null;
   private pendingImagePosition: { x: number; y: number; pageIndex: number } | undefined;
   private selectToken = 0;
+  private currentPage = 0;
+  private pageMutating = false;
+  private snapToGrid = false;
 
   constructor(
     private readonly root: HTMLElement,
@@ -163,6 +166,20 @@ export class AssetEditor {
       this.pendingImagePosition = undefined;
       this.el<HTMLInputElement>("design-image-file").click();
     });
+    this.optEl("design-add-rect")?.addEventListener("click", () => this.addRectangle());
+    this.optEl("design-add-ellipse")?.addEventListener("click", () => this.addEllipse());
+    this.optEl("design-add-line")?.addEventListener("click", () => this.addLine());
+    this.optEl("design-add-qrcode")?.addEventListener("click", () => this.addQrcode());
+    this.optEl("design-page-prev")?.addEventListener("click", () => this.goToPage(-1));
+    this.optEl("design-page-next")?.addEventListener("click", () => this.goToPage(1));
+    this.optEl("design-page-add")?.addEventListener("click", () => void this.mutatePage("add"));
+    this.optEl("design-page-dup")?.addEventListener("click", () => void this.mutatePage("duplicate"));
+    this.optEl("design-page-del")?.addEventListener("click", () => void this.mutatePage("delete"));
+    this.optEl("design-page-up")?.addEventListener("click", () => void this.movePage(-1));
+    this.optEl("design-page-down")?.addEventListener("click", () => void this.movePage(1));
+    this.optEl("design-snap-grid")?.addEventListener("click", () => this.toggleSnapToGrid());
+    this.syncPageControls();
+    this.syncSnapButton();
     this.stage.addEventListener("contextmenu", (event) => this.onContextMenu(event));
     this.el<HTMLInputElement>("design-image-file").addEventListener("change", (event) => {
       const input = event.target as HTMLInputElement;
@@ -172,7 +189,8 @@ export class AssetEditor {
     });
     this.el("design-undo").addEventListener("click", () => this.step(-1));
     this.el("design-redo").addEventListener("click", () => this.step(1));
-    this.el("design-download").addEventListener("click", () => void this.download());
+    this.el("design-download").addEventListener("click", () => void this.download(false));
+    this.el("design-download-clean").addEventListener("click", () => void this.download(true));
     // Capture phase on window: pdfme binds its own Ctrl+Z on `document`, and
     // its history knows nothing about the assistant's edits (one undo would
     // throw them away with the user's). Ours covers both.
@@ -219,18 +237,25 @@ export class AssetEditor {
     closeContextMenu();
     this.pendingImagePosition = undefined;
     this.selectToken++;
+    this.currentPage = 0;
+    this.pageMutating = false;
     window.clearInterval(this.poll);
     window.clearTimeout(this.timer);
     this.poll = this.timer = undefined;
     this.designer?.destroy();
     this.designer = undefined;
     this.docId = undefined;
+    this.syncPageControls();
   }
 
   private el<T extends HTMLElement = HTMLElement>(id: string): T {
     const node = this.root.querySelector<T>(`#${id}`);
     if (!node) throw new Error(`Missing #${id}`);
     return node;
+  }
+
+  private optEl<T extends HTMLElement = HTMLElement>(id: string): T | null {
+    return this.root.querySelector<T>(`#${id}`) ?? (document.getElementById(id) as T | null);
   }
 
   private setStatus(textValue: string) {
@@ -252,7 +277,7 @@ export class AssetEditor {
     try {
       const [docResponse, backgroundResponse, fonts] = await Promise.all([
         fetch(this.url("")),
-        fetch(this.url("/background.pdf")),
+        fetch(this.url("/background.pdf"), { cache: "no-store" }),
         loadFonts(this.host.serverBase),
       ]);
       if (!docResponse.ok) throw new Error(docResponse.status === 404 ? "This asset is no longer on the server" : `Asset failed to load (${docResponse.status})`);
@@ -261,6 +286,10 @@ export class AssetEditor {
       this.background = new Uint8Array(await backgroundResponse.arrayBuffer());
       this.fallbackKey = fonts.fallbackKey;
       this.el("design-title").textContent = doc.title;
+      this.history = [];
+      this.cursor = -1;
+      this.currentPage = 0;
+      this.pageMutating = false;
       this.adopt(doc);
       this.stage.replaceChildren();
       const stageWidth = this.stage.clientWidth;
@@ -270,7 +299,7 @@ export class AssetEditor {
       this.designer = new Designer({
         domContainer: this.stage,
         template: this.template(doc.pages),
-        plugins: { Text: text, Image: image },
+        plugins: { Text: text, Image: image, Rectangle: rectangle, Ellipse: ellipse, Line: line, QRCode: barcodes.qrcode },
         options: {
           font: fonts.fonts,
           lang: "en",
@@ -282,6 +311,11 @@ export class AssetEditor {
         },
       });
       this.designer.onChangeTemplate((template) => this.onDesignerChange(template));
+      this.designer.onPageChange(({ currentPage }) => {
+        this.currentPage = currentPage;
+        this.syncPageControls();
+      });
+      this.syncPageControls();
       this.poll = window.setInterval(() => void this.checkVersion(), POLL_MS);
       this.setStatus("Saved");
     } catch (error) {
@@ -292,12 +326,16 @@ export class AssetEditor {
   }
 
   private template(pages: AssetPage[]): Template {
-    return { basePdf: this.background, schemas: pages.map((page) => page.blocks) } as Template;
+    return { basePdf: this.background, schemas: pages.map((page) => page.blocks.map(blockToSchema)) } as Template;
   }
 
   private pagesOf(template: Template): AssetPage[] {
     // Page sizes come from the background PDF, which the Designer cannot change.
-    return this.local.map((page, index) => ({ width: page.width, height: page.height, blocks: (template.schemas[index] ?? []) as Block[] }));
+    return this.local.map((page, index) => ({
+      width: page.width,
+      height: page.height,
+      blocks: (template.schemas[index] ?? []).map(schemaToBlock),
+    }));
   }
 
   /** Take a server document as the new truth: version, baseline, history. Does not touch the Designer. */
@@ -313,11 +351,11 @@ export class AssetEditor {
   }
 
   /** Push pages into the Designer without it counting as a user edit. */
-  private show(pages: AssetPage[], page = this.designer?.getPageCursor() ?? 0) {
+  private show(pages: AssetPage[], page?: number) {
     if (!this.designer) return;
     this.applying = true;
     try {
-      this.designer.updateTemplate(this.template(pages), { page });
+      this.designer.updateTemplate(this.template(pages), page !== undefined ? { page } : undefined);
     } finally {
       this.applying = false;
     }
@@ -327,14 +365,29 @@ export class AssetEditor {
    * updateTemplate() runs an async React update inside pdfme before mounting the new
    * block elements. Poll across animation frames until the block is selected.
    */
-  private selectAfterUpdate(name: string, pageIndex: number) {
+  private selectAfterUpdate(targets: string | Array<{ name: string; pageIndex: number }>, pageIndex?: number) {
+    const list = typeof targets === "string" ? [{ name: targets, pageIndex: pageIndex! }] : targets;
+    if (list.length === 0) return;
+    const targetPage = pageIndex ?? list[0]!.pageIndex;
     const token = ++this.selectToken;
     let remaining = 30;
     const step = () => {
       if (!this.designer || this.selectToken !== token || remaining-- <= 0) return;
       const selected = this.designer.getSelectedSchemas();
-      if (selected.length === 1 && selected[0]!.name === name && selected[0]!.pageIndex === pageIndex) return;
-      this.designer.selectSchemas(name, { pageIndex, scroll: false });
+      if (
+        selected.length === list.length &&
+        list.every((item) => selected.some((s) => s.name === item.name && s.pageIndex === item.pageIndex))
+      ) {
+        return;
+      }
+      if (list.length === 1) {
+        this.designer.selectSchemas(list[0]!.name, { pageIndex: list[0]!.pageIndex, scroll: false });
+      } else {
+        this.designer.selectSchemas(
+          list.map((item) => ({ name: item.name, pageIndex: item.pageIndex })),
+          { pageIndex: targetPage, scroll: false },
+        );
+      }
       window.requestAnimationFrame(step);
     };
     window.requestAnimationFrame(step);
@@ -370,7 +423,26 @@ export class AssetEditor {
   private onKey(event: KeyboardEvent) {
     if (!this.designer || this.root.hidden) return;
     if (isTextInputTarget(event.target) || isTextInputTarget(document.activeElement)) return;
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "Delete" || event.key === "Backspace")) {
+      const sel = this.selectedBlock();
+      if (!sel) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.deleteBlock(sel.pageIndex, sel.block.name);
+      return;
+    }
     if (!(event.ctrlKey || event.metaKey)) return;
+    if (event.code === "BracketLeft" || event.code === "BracketRight") {
+      const sel = this.selectedBlock();
+      if (!sel) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const dir = event.shiftKey
+        ? (event.code === "BracketLeft" ? "back" : "front")
+        : (event.code === "BracketLeft" ? "backward" : "forward");
+      this.moveBlockLayer(sel.pageIndex, sel.block.name, dir);
+      return;
+    }
     const key = event.key.toLowerCase();
     if (key === "z" || key === "y") {
       event.preventDefault();
@@ -411,7 +483,20 @@ export class AssetEditor {
       this.show(this.local);
       return;
     }
-    this.local = this.pagesOf(template);
+    let nextPages = this.pagesOf(template);
+    if (this.snapToGrid && !this.isEditing()) {
+      const { pages: snappedPages, snapped } = this.snapChangedPages(nextPages);
+      if (snapped) {
+        const prevSelected = this.designer?.getSelectedSchemas() ?? [];
+        nextPages = snappedPages;
+        this.local = nextPages;
+        this.show(nextPages);
+        if (prevSelected.length > 0) {
+          this.selectAfterUpdate(prevSelected.map((s) => ({ name: s.name, pageIndex: s.pageIndex })));
+        }
+      }
+    }
+    this.local = nextPages;
     if (canonical(this.local) === this.serverJson) return;
     this.record();
     this.changed();
@@ -471,6 +556,13 @@ export class AssetEditor {
     }
     if (response.status === 409) {
       const { doc } = (await response.json()) as { doc: AssetDoc };
+      if (doc.pages.length !== this.local.length) {
+        try {
+          this.background = await this.fetchBackground(doc.version);
+        } catch {
+          // Best effort: take() still adopts the server pages.
+        }
+      }
       this.take(doc);
       return;
     }
@@ -509,9 +601,24 @@ export class AssetEditor {
   private take(doc: AssetDoc) {
     window.clearTimeout(this.timer);
     this.timer = undefined;
+    const pagesChanged = doc.pages.length !== this.local.length;
+    const targetPage = Math.max(0, Math.min(this.currentPage, doc.pages.length - 1));
+    if (pagesChanged) {
+      this.history = [];
+      this.cursor = -1;
+    }
     this.adopt(doc);
-    this.show(doc.pages);
+    this.currentPage = targetPage;
+    this.show(doc.pages, pagesChanged ? targetPage : undefined);
+    this.syncPageControls();
     this.setStatus("Updated by the assistant");
+  }
+
+  private async fetchBackground(version?: number): Promise<Uint8Array<ArrayBuffer>> {
+    const suffix = version !== undefined ? `/background.pdf?v=${version}` : "/background.pdf";
+    const response = await fetch(this.url(suffix), { cache: "no-store" });
+    if (!response.ok) throw new Error(`Background failed to load (${response.status})`);
+    return new Uint8Array(await response.arrayBuffer());
   }
 
   private shareChanges() {
@@ -561,8 +668,17 @@ export class AssetEditor {
     const response = await fetch(this.url(""));
     if (!response.ok) return;
     const { doc } = (await response.json()) as { doc: AssetDoc };
+    let nextBackground: Uint8Array<ArrayBuffer> | undefined;
+    if (doc.pages.length !== this.local.length) {
+      try {
+        nextBackground = await this.fetchBackground(doc.version);
+      } catch {
+        // Best effort
+      }
+    }
     // The user started typing while we fetched: their save will meet the 409 instead.
     if (docId !== this.docId || !this.designer || this.hasUnsaved() || this.isEditing() || doc.version <= this.version) return;
+    if (nextBackground) this.background = nextBackground;
     this.take(doc);
   }
 
@@ -591,9 +707,12 @@ export class AssetEditor {
     const page = pages[pageIndex];
     if (!page) return;
     const raw = build(this.nextName(pageIndex + 1), target ? { x: target.x, y: target.y } : this.nextPosition(pageIndex));
-    const position = target
-      ? clampPosition(target.x - raw.width / 2, target.y - raw.height / 2, raw.width, raw.height, page)
-      : clampPosition(raw.position.x, raw.position.y, raw.width, raw.height, page);
+    const rawPos = target
+      ? { x: target.x - raw.width / 2, y: target.y - raw.height / 2 }
+      : { x: raw.position.x, y: raw.position.y };
+    const position = this.snapToGrid
+      ? snapPosition(rawPos.x, rawPos.y, raw.width, raw.height, page)
+      : clampPosition(rawPos.x, rawPos.y, raw.width, raw.height, page);
     const block = { ...raw, position } as Block;
     pages[pageIndex] = { ...page, blocks: [...page.blocks, block] };
     this.local = pages;
@@ -634,6 +753,300 @@ export class AssetEditor {
     this.addBlock((name, position) => ({ ...structuredClone(image.propPanel.defaultSchema), name, position, width, height, content }) as Block, at);
   }
 
+  private addRectangle(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(rectangle.propPanel.defaultSchema),
+          name,
+          type: "rectangle",
+          position,
+          width: 50,
+          height: 30,
+          rotate: 0,
+          opacity: 1,
+          borderWidth: 1,
+          borderColor: "#0f172a",
+          color: "#e2e8f0",
+          radius: 2,
+          readOnly: true,
+        }) as Block,
+      at,
+    );
+  }
+
+  private addEllipse(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(ellipse.propPanel.defaultSchema),
+          name,
+          type: "ellipse",
+          position,
+          width: 40,
+          height: 40,
+          rotate: 0,
+          opacity: 1,
+          borderWidth: 1,
+          borderColor: "#0f172a",
+          color: "#e2e8f0",
+          radius: 0,
+          readOnly: true,
+        }) as Block,
+      at,
+    );
+  }
+
+  private addLine(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(line.propPanel.defaultSchema),
+          name,
+          type: "line",
+          position,
+          width: 60,
+          height: 1,
+          rotate: 0,
+          opacity: 1,
+          color: "#0f172a",
+          readOnly: true,
+        }) as Block,
+      at,
+    );
+  }
+
+  private addQrcode(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(barcodes.qrcode.propPanel.defaultSchema),
+          name,
+          type: "qrcode",
+          content: "https://langdock.com",
+          position,
+          width: 30,
+          height: 30,
+          backgroundColor: "#ffffff",
+          barColor: "#000000",
+          rotate: 0,
+          opacity: 1,
+        }) as Block,
+      at,
+    );
+  }
+
+  // ---- page controls ----
+
+  private syncPageControls() {
+    const total = this.local.length;
+    const hasDesigner = Boolean(this.designer) && total > 0;
+    const page = hasDesigner ? Math.max(0, Math.min(this.currentPage, total - 1)) : 0;
+    this.currentPage = page;
+
+    const indicator = this.optEl("design-page-indicator");
+    if (indicator) {
+      indicator.textContent = hasDesigner ? `Page ${page + 1} / ${total}` : "Page 0 / 0";
+    }
+    const busy = !hasDesigner || this.pageMutating;
+    const setDisabled = (id: string, disabled: boolean) => {
+      const btn = this.optEl<HTMLButtonElement>(id);
+      if (btn) btn.disabled = disabled;
+    };
+    setDisabled("design-page-prev", busy || page <= 0);
+    setDisabled("design-page-next", busy || page >= total - 1);
+    setDisabled("design-page-add", busy);
+    setDisabled("design-page-dup", busy);
+    setDisabled("design-page-del", busy || total <= 1);
+    setDisabled("design-page-up", busy || page <= 0);
+    setDisabled("design-page-down", busy || page >= total - 1);
+  }
+
+  private goToPage(delta: -1 | 1) {
+    if (!this.designer || this.pageMutating) return;
+    const total = this.local.length;
+    if (total === 0) return;
+    const target = Math.max(0, Math.min(this.currentPage + delta, total - 1));
+    if (target === this.currentPage) return;
+    this.currentPage = target;
+    this.show(this.local, target);
+    this.syncPageControls();
+  }
+
+  private movePage(delta: -1 | 1) {
+    return this.mutatePage("move", delta);
+  }
+
+  private async mutatePage(action: "add" | "duplicate" | "delete" | "move", moveDelta?: -1 | 1): Promise<void> {
+    if (!this.designer || !this.docId || this.pageMutating) return;
+    if (this.blocked) {
+      this.setStatus(this.blocked.message);
+      return;
+    }
+    if (action === "delete" && this.local.length <= 1) return;
+
+    this.pageMutating = true;
+    this.syncPageControls();
+    try {
+      await this.flush();
+      if (!this.designer || !this.docId) return;
+      const blockedAfterFlush = this.blocked as { message: string; json: string | null } | undefined;
+      if (blockedAfterFlush) {
+        this.setStatus(blockedAfterFlush.message);
+        return;
+      }
+      if (this.hasUnsaved()) {
+        this.setStatus("Not saved yet · try again in a moment");
+        return;
+      }
+      const total = this.local.length;
+      const pageIndex = Math.max(0, Math.min(this.currentPage, total - 1));
+      if (action === "delete" && total <= 1) return;
+      const toIndex = action === "move" ? pageIndex + (moveDelta ?? 0) : undefined;
+      if (action === "move" && (toIndex === undefined || toIndex < 0 || toIndex >= total || toIndex === pageIndex)) {
+        return;
+      }
+
+      const statusLabel =
+        action === "add"
+          ? "Adding page…"
+          : action === "duplicate"
+            ? "Duplicating page…"
+            : action === "delete"
+              ? "Deleting page…"
+              : "Moving page…";
+      this.setStatus(statusLabel);
+
+      const payload: Record<string, unknown> = {
+        baseVersion: this.version,
+        action,
+        pageIndex,
+      };
+      if (action === "move") payload.toIndex = toIndex;
+
+      let response: Response;
+      try {
+        response = await fetch(this.url("/pages"), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        this.setStatus("Could not update pages · connection failed");
+        return;
+      }
+
+      if (response.status === 404) {
+        this.blocked = { message: GONE_MESSAGE, json: null };
+        this.setStatus(GONE_MESSAGE);
+        return;
+      }
+      if (response.status === 409) {
+        const { doc } = (await response.json()) as { doc: AssetDoc };
+        if (doc.pages.length !== this.local.length) {
+          try {
+            this.background = await this.fetchBackground(doc.version);
+          } catch {
+            // Best effort
+          }
+        }
+        this.take(doc);
+        return;
+      }
+      if (!response.ok) {
+        const reason = await errorText(response);
+        this.setStatus(`Could not update pages: ${reason}`);
+        return;
+      }
+
+      const { doc } = (await response.json()) as { ok: true; doc: AssetDoc };
+      const nextBackground = await this.fetchBackground(doc.version);
+      if (!this.designer || !this.docId) return;
+      this.background = nextBackground;
+      const nextPage =
+        action === "add" || action === "duplicate"
+          ? Math.min(pageIndex + 1, doc.pages.length - 1)
+          : action === "delete"
+            ? Math.min(pageIndex, doc.pages.length - 1)
+            : Math.max(0, Math.min(toIndex!, doc.pages.length - 1));
+      this.history = [];
+      this.cursor = -1;
+      this.adopt(doc);
+      this.currentPage = nextPage;
+      this.show(doc.pages, nextPage);
+      this.setStatus("Saved");
+      this.shareChanges();
+    } catch (error) {
+      this.setStatus(error instanceof Error ? error.message : "Could not update pages");
+    } finally {
+      this.pageMutating = false;
+      this.syncPageControls();
+    }
+  }
+
+  // ---- snap-to-grid ----
+
+  private toggleSnapToGrid() {
+    this.snapToGrid = !this.snapToGrid;
+    this.syncSnapButton();
+  }
+
+  private syncSnapButton() {
+    const btn = this.optEl("design-snap-grid");
+    if (!btn) return;
+    btn.setAttribute("aria-pressed", String(this.snapToGrid));
+    btn.classList.toggle("active", this.snapToGrid);
+  }
+
+  private snapChangedPages(pages: AssetPage[]): { pages: AssetPage[]; snapped: boolean } {
+    const prevByName = new Map<string, Block>();
+    for (const prevPage of this.local) {
+      for (const prevBlock of prevPage.blocks) {
+        prevByName.set(prevBlock.name, prevBlock);
+      }
+    }
+    let snapped = false;
+    const out = pages.map((page) => {
+      let pageChanged = false;
+      const blocks = page.blocks.map((block) => {
+        const prev = prevByName.get(block.name);
+        const xMoved = !prev || Math.abs(block.position.x - prev.position.x) > 1e-6;
+        const yMoved = !prev || Math.abs(block.position.y - prev.position.y) > 1e-6;
+        const wResized = !prev || Math.abs(block.width - prev.width) > 1e-6;
+        const hResized = !prev || Math.abs(block.height - prev.height) > 1e-6;
+        if (!xMoved && !yMoved && !wResized && !hResized) return block;
+
+        const nextWidth = wResized ? Math.max(1, snapMm(block.width)) : block.width;
+        const nextHeight = hResized ? Math.max(1, snapMm(block.height)) : block.height;
+        const maxX = Math.max(0, page.width - nextWidth);
+        const maxY = Math.max(0, page.height - nextHeight);
+        const rawSnappedX = snapMm(block.position.x);
+        const rawSnappedY = snapMm(block.position.y);
+        const nextX = xMoved ? (rawSnappedX <= maxX ? Math.max(0, rawSnappedX) : Math.floor(maxX)) : block.position.x;
+        const nextY = yMoved ? (rawSnappedY <= maxY ? Math.max(0, rawSnappedY) : Math.floor(maxY)) : block.position.y;
+
+        if (
+          Math.abs(nextX - block.position.x) < 1e-6 &&
+          Math.abs(nextY - block.position.y) < 1e-6 &&
+          Math.abs(nextWidth - block.width) < 1e-6 &&
+          Math.abs(nextHeight - block.height) < 1e-6
+        ) {
+          return block;
+        }
+        pageChanged = true;
+        snapped = true;
+        return {
+          ...block,
+          position: { x: nextX, y: nextY },
+          width: nextWidth,
+          height: nextHeight,
+        } as Block;
+      });
+      return pageChanged ? { ...page, blocks } : page;
+    });
+    return { pages: snapped ? out : pages, snapped };
+  }
+
   // ---- context menu & block actions ----
 
   private selectedBlock(): { pageIndex: number; block: Block } | undefined {
@@ -670,7 +1083,9 @@ export class AssetEditor {
     const page = pages[pageIndex];
     const block = page?.blocks.find((item) => item.name === name);
     if (!page || !block) return;
-    const position = clampPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page);
+    const position = this.snapToGrid
+      ? snapPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page)
+      : clampPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page);
     const copy = { ...structuredClone(block), name: this.nextName(pageIndex + 1), position } as Block;
     pages[pageIndex] = { ...page, blocks: [...page.blocks, copy] };
     this.local = pages;
@@ -689,7 +1104,9 @@ export class AssetEditor {
     const base = structuredClone(this.clipboard);
     const rawX = target?.x !== undefined ? target.x - base.width / 2 : base.position.x + 8;
     const rawY = target?.y !== undefined ? target.y - base.height / 2 : base.position.y + 8;
-    const position = clampPosition(rawX, rawY, base.width, base.height, page);
+    const position = this.snapToGrid
+      ? snapPosition(rawX, rawY, base.width, base.height, page)
+      : clampPosition(rawX, rawY, base.width, base.height, page);
     const pasted = { ...base, name: this.nextName(pageIndex + 1), position } as Block;
     pages[pageIndex] = { ...page, blocks: [...page.blocks, pasted] };
     this.local = pages;
@@ -726,7 +1143,7 @@ export class AssetEditor {
     this.changed();
   }
 
-  private centerBlockHorizontally(pageIndex: number, name: string) {
+  private alignBlock(pageIndex: number, name: string, align: "left" | "center-h" | "right" | "center-v") {
     if (!this.designer) return;
     const pages = this.pagesOf(this.designer.getTemplate());
     const page = pages[pageIndex];
@@ -734,9 +1151,13 @@ export class AssetEditor {
     const index = page.blocks.findIndex((item) => item.name === name);
     if (index < 0) return;
     const block = page.blocks[index]!;
-    const nextX = roundMm(Math.max(0, (page.width - block.width) / 2));
+    const nextPos = { ...block.position };
+    if (align === "left") nextPos.x = 0;
+    else if (align === "center-h") nextPos.x = roundMm(Math.max(0, (page.width - block.width) / 2));
+    else if (align === "right") nextPos.x = roundMm(Math.max(0, page.width - block.width));
+    else nextPos.y = roundMm(Math.max(0, (page.height - block.height) / 2));
     const blocks = [...page.blocks];
-    blocks[index] = { ...block, position: { ...block.position, x: nextX } } as Block;
+    blocks[index] = { ...block, position: nextPos } as Block;
     pages[pageIndex] = { ...page, blocks };
     this.local = pages;
     this.record();
@@ -837,7 +1258,20 @@ export class AssetEditor {
       }
       const isTop = hit.blockIndex >= page.blocks.length - 1;
       const isBottom = hit.blockIndex <= 0;
-      const kind = block.type === "image" ? "Image" : block.type === "text" ? "Text" : "Block";
+      const kind =
+        block.type === "text"
+          ? "Text"
+          : block.type === "image"
+            ? "Image"
+            : block.type === "rectangle"
+              ? "Rectangle"
+              : block.type === "ellipse"
+                ? "Ellipse"
+                : block.type === "line"
+                  ? "Line"
+                  : block.type === "qrcode"
+                    ? "QR code"
+                    : "Block";
       const items: ContextMenuItem[] = [
         { kind: "label", text: `${kind} · ${block.name}` },
         { kind: "item", id: "copy", label: "Copy", shortcut: `${mod}C`, action: () => this.copyBlock(hit.pageIndex, block.name) },
@@ -854,11 +1288,15 @@ export class AssetEditor {
       }
       items.push(
         { kind: "separator" },
-        { kind: "item", id: "bring-front", label: "Bring to front", disabled: isTop, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "front") },
-        { kind: "item", id: "bring-forward", label: "Bring forward", disabled: isTop, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "forward") },
-        { kind: "item", id: "send-backward", label: "Send backward", disabled: isBottom, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "backward") },
-        { kind: "item", id: "send-back", label: "Send to back", disabled: isBottom, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "back") },
-        { kind: "item", id: "center-h", label: "Center horizontally", action: () => this.centerBlockHorizontally(hit.pageIndex, block.name) },
+        { kind: "item", id: "bring-front", label: "Bring to front", shortcut: `${mod}⇧]`, disabled: isTop, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "front") },
+        { kind: "item", id: "bring-forward", label: "Bring forward", shortcut: `${mod}]`, disabled: isTop, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "forward") },
+        { kind: "item", id: "send-backward", label: "Send backward", shortcut: `${mod}[`, disabled: isBottom, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "backward") },
+        { kind: "item", id: "send-back", label: "Send to back", shortcut: `${mod}⇧[`, disabled: isBottom, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "back") },
+        { kind: "separator" },
+        { kind: "item", id: "align-left", label: "Align left", action: () => this.alignBlock(hit.pageIndex, block.name, "left") },
+        { kind: "item", id: "center-h", label: "Center horizontally", action: () => this.alignBlock(hit.pageIndex, block.name, "center-h") },
+        { kind: "item", id: "align-right", label: "Align right", action: () => this.alignBlock(hit.pageIndex, block.name, "right") },
+        { kind: "item", id: "center-v", label: "Center vertically", action: () => this.alignBlock(hit.pageIndex, block.name, "center-v") },
         { kind: "separator" },
         { kind: "item", id: "props", label: "Block settings", primary: true, action: () => this.openSidebar(hit.pageIndex, block.name) },
         { kind: "item", id: "delete", label: "Delete", shortcut: "Del", danger: true, action: () => this.deleteBlock(hit.pageIndex, block.name) },
@@ -883,6 +1321,10 @@ export class AssetEditor {
           this.el<HTMLInputElement>("design-image-file").click();
         },
       },
+      { kind: "item", id: "add-rect", label: at ? "Add rectangle here" : "Add rectangle", action: () => this.addRectangle(at) },
+      { kind: "item", id: "add-ellipse", label: at ? "Add ellipse here" : "Add ellipse", action: () => this.addEllipse(at) },
+      { kind: "item", id: "add-line", label: at ? "Add line here" : "Add line", action: () => this.addLine(at) },
+      { kind: "item", id: "add-qrcode", label: at ? "Add QR code here" : "Add QR code", action: () => this.addQrcode(at) },
     ];
     if (this.clipboard) {
       items.push(
@@ -902,20 +1344,20 @@ export class AssetEditor {
 
   // ---- download ----
 
-  private async download() {
+  private async download(clean = false) {
     if (!this.designer) return;
     if (this.blocked) {
       this.setStatus(this.blocked.message);
       return;
     }
-    this.setStatus("Preparing PDF…");
+    this.setStatus(clean ? "Preparing clean PDF…" : "Preparing PDF…");
     // The export is built from the server's copy, so it has to have our edits.
     await this.flush();
     if (this.hasUnsaved()) {
       this.setStatus("Not saved yet · try again in a moment");
       return;
     }
-    const opened = await this.host.openUrl(this.url("/export.pdf"));
+    const opened = await this.host.openUrl(this.url(clean ? "/export.pdf?clean=1" : "/export.pdf"));
     this.setStatus(opened ? "Saved" : "Host blocked the download link · ask the chat for the file");
   }
 
@@ -981,8 +1423,32 @@ export function withUniqueNames(pages: AssetPage[], known: Set<string>): { pages
   return { pages: renamed ? out : pages, renamed };
 }
 
+function blockToSchema(block: Block): Schema {
+  const schema: Record<string, unknown> = {
+    ...block,
+    position: { x: block.position.x, y: block.position.y },
+  };
+  return schema as unknown as Schema;
+}
+
+function schemaToBlock(raw: Schema): Block {
+  const block: Record<string, unknown> = {
+    ...raw,
+    position: { x: raw.position.x, y: raw.position.y },
+  };
+  delete block.id;
+  if (block.type === "rectangle" || block.type === "ellipse" || block.type === "line") {
+    delete block.content;
+  }
+  return block as Block;
+}
+
 function roundMm(value: number): number {
   return Math.round(value * 10) / 10;
+}
+
+function snapMm(value: number): number {
+  return Math.round(value);
 }
 
 function clampPosition(x: number, y: number, width: number, height: number, page: AssetPage): { x: number; y: number } {
@@ -991,6 +1457,17 @@ function clampPosition(x: number, y: number, width: number, height: number, page
   return {
     x: roundMm(Math.max(0, Math.min(x, maxX))),
     y: roundMm(Math.max(0, Math.min(y, maxY))),
+  };
+}
+
+function snapPosition(x: number, y: number, width: number, height: number, page: AssetPage): { x: number; y: number } {
+  const maxX = Math.max(0, page.width - width);
+  const maxY = Math.max(0, page.height - height);
+  const sx = snapMm(x);
+  const sy = snapMm(y);
+  return {
+    x: sx <= maxX ? Math.max(0, sx) : Math.floor(maxX),
+    y: sy <= maxY ? Math.max(0, sy) : Math.floor(maxY),
   };
 }
 

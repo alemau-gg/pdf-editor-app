@@ -3,9 +3,13 @@ import type {
   AssetOp,
   AssetPage,
   Block,
+  EllipseBlock,
   ImageBlock,
+  LineBlock,
   OpImage,
   OpResult,
+  QrcodeBlock,
+  RectangleBlock,
   TextBlock,
   TextStyle,
   VerticalAlignment,
@@ -134,11 +138,38 @@ function defaultFontKey(fonts: OpsFontLookup): string {
   return DEFAULT_FONT_KEY;
 }
 
+const ALLOWED_STYLE_KEYS: Record<Block["type"], ReadonlySet<keyof TextStyle>> = {
+  text: new Set([
+    "fontName",
+    "fontSize",
+    "fontColor",
+    "lineHeight",
+    "alignment",
+    "verticalAlignment",
+    "characterSpacing",
+    "opacity",
+    "backgroundColor",
+  ]),
+  image: new Set(),
+  rectangle: new Set(["borderWidth", "borderColor", "color", "radius", "opacity"]),
+  ellipse: new Set(["borderWidth", "borderColor", "color", "radius", "opacity"]),
+  line: new Set(["color", "opacity"]),
+  qrcode: new Set(["backgroundColor", "barColor", "opacity"]),
+};
+
 function validateStyle(
   style: TextStyle,
   fonts: OpsFontLookup,
+  blockType: Block["type"],
   requireNonEmpty: boolean,
 ): { ok: true; patch: TextStyle } | { ok: false; message: string } {
+  const allowed = ALLOWED_STYLE_KEYS[blockType];
+  for (const [key, value] of Object.entries(style)) {
+    if (value !== undefined && !allowed.has(key as keyof TextStyle)) {
+      return { ok: false, message: `Style property "${key}" does not apply to ${blockType} blocks.` };
+    }
+  }
+
   const patch: TextStyle = {};
   let count = 0;
 
@@ -202,6 +233,76 @@ function validateStyle(
     patch.opacity = style.opacity;
     count++;
   }
+  if (style.borderWidth !== undefined) {
+    if (!isFiniteNum(style.borderWidth) || style.borderWidth < 0) {
+      return { ok: false, message: `borderWidth must be >= 0 mm (got ${String(style.borderWidth)}).` };
+    }
+    patch.borderWidth = style.borderWidth;
+    count++;
+  }
+  if (style.borderColor !== undefined) {
+    if (style.borderColor === "") {
+      patch.borderColor = "";
+    } else {
+      const normalized = typeof style.borderColor === "string" ? normalizeHexColor(style.borderColor) : null;
+      if (!normalized) {
+        return { ok: false, message: `borderColor must be #rrggbb, #rgb, or "" (got "${String(style.borderColor)}").` };
+      }
+      patch.borderColor = normalized;
+    }
+    count++;
+  }
+  if (style.color !== undefined) {
+    if (style.color === "" && (blockType === "rectangle" || blockType === "ellipse")) {
+      patch.color = "";
+    } else {
+      const normalized = typeof style.color === "string" ? normalizeHexColor(style.color) : null;
+      if (!normalized) {
+        return {
+          ok: false,
+          message:
+            blockType === "line"
+              ? `color must be #rrggbb or #rgb (got "${String(style.color)}").`
+              : `color must be #rrggbb, #rgb, or "" (got "${String(style.color)}").`,
+        };
+      }
+      patch.color = normalized;
+    }
+    count++;
+  }
+  if (style.radius !== undefined) {
+    if (!isFiniteNum(style.radius) || style.radius < 0) {
+      return { ok: false, message: `radius must be >= 0 mm (got ${String(style.radius)}).` };
+    }
+    patch.radius = style.radius;
+    count++;
+  }
+  if (style.backgroundColor !== undefined) {
+    if (style.backgroundColor === "" && blockType === "text") {
+      patch.backgroundColor = "";
+    } else {
+      const normalized = typeof style.backgroundColor === "string" ? normalizeHexColor(style.backgroundColor) : null;
+      if (!normalized) {
+        return {
+          ok: false,
+          message:
+            blockType === "text"
+              ? `backgroundColor must be #rrggbb, #rgb, or "" (got "${String(style.backgroundColor)}").`
+              : `backgroundColor must be #rrggbb or #rgb (got "${String(style.backgroundColor)}").`,
+        };
+      }
+      patch.backgroundColor = normalized;
+    }
+    count++;
+  }
+  if (style.barColor !== undefined) {
+    const normalized = typeof style.barColor === "string" ? normalizeHexColor(style.barColor) : null;
+    if (!normalized) {
+      return { ok: false, message: `barColor must be #rrggbb or #rgb (got "${String(style.barColor)}").` };
+    }
+    patch.barColor = normalized;
+    count++;
+  }
 
   if (requireNonEmpty && count === 0) {
     return { ok: false, message: "style must set at least one property." };
@@ -209,9 +310,18 @@ function validateStyle(
   return { ok: true, patch };
 }
 
-function nextBlockName(pages: AssetPage[], pageNumber: number, type: "text" | "image"): string {
+const BLOCK_PREFIX: Record<Block["type"], string> = {
+  text: "t",
+  image: "img",
+  rectangle: "rect",
+  ellipse: "ell",
+  line: "line",
+  qrcode: "qr",
+};
+
+function nextBlockName(pages: AssetPage[], pageNumber: number, type: Block["type"]): string {
   const used = new Set(allBlockNames(pages));
-  const prefix = type === "text" ? `p${pageNumber}-t` : `p${pageNumber}-img`;
+  const prefix = `p${pageNumber}-${BLOCK_PREFIX[type]}`;
   let n = 1;
   while (used.has(`${prefix}${n}`)) n++;
   return `${prefix}${n}`;
@@ -228,8 +338,15 @@ function applySingleOp(
     case "set_text": {
       const found = findBlock(pages, op.block);
       if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
-      if (found.block.type !== "text") {
-        return { index, op: op.op, block: op.block, ok: false, message: `Block "${op.block}" is an image block; set_text only applies to text blocks.` };
+      if (found.block.type !== "text" && found.block.type !== "qrcode") {
+        const label = found.block.type === "image" ? "an image" : `a ${found.block.type}`;
+        return {
+          index,
+          op: op.op,
+          block: op.block,
+          ok: false,
+          message: `Block "${op.block}" is ${label} block; set_text only applies to text and qrcode blocks.`,
+        };
       }
       found.block.content = op.text;
       return { index, op: op.op, block: op.block, ok: true };
@@ -239,7 +356,13 @@ function applySingleOp(
       const found = findBlock(pages, op.block);
       if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
       if (found.block.type !== "image") {
-        return { index, op: op.op, block: op.block, ok: false, message: `Block "${op.block}" is a text block; set_image only applies to image blocks.` };
+        return {
+          index,
+          op: op.op,
+          block: op.block,
+          ok: false,
+          message: `Block "${op.block}" is a ${found.block.type} block; set_image only applies to image blocks.`,
+        };
       }
       const checked = validateOpImage(op.image, images);
       if (!checked.ok) return { index, op: op.op, block: op.block, ok: false, message: checked.message };
@@ -250,10 +373,16 @@ function applySingleOp(
     case "set_style": {
       const found = findBlock(pages, op.block);
       if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
-      if (found.block.type !== "text") {
-        return { index, op: op.op, block: op.block, ok: false, message: `Block "${op.block}" is an image block; set_style only applies to text blocks.` };
+      if (found.block.type === "image") {
+        return {
+          index,
+          op: op.op,
+          block: op.block,
+          ok: false,
+          message: `Block "${op.block}" is an image block; set_style does not apply to image blocks.`,
+        };
       }
-      const checked = validateStyle(op.style, fonts, true);
+      const checked = validateStyle(op.style, fonts, found.block.type, true);
       if (!checked.ok) return { index, op: op.op, block: op.block, ok: false, message: checked.message };
       Object.assign(found.block, checked.patch);
       return { index, op: op.op, block: op.block, ok: true };
@@ -357,13 +486,14 @@ function applySingleOp(
         name = nextBlockName(pages, op.page, op.type);
       }
 
+      let stylePatch: TextStyle = {};
+      if (op.style) {
+        const checked = validateStyle(op.style, fonts, op.type, false);
+        if (!checked.ok) return { index, op: op.op, block: name, ok: false, message: checked.message };
+        stylePatch = checked.patch;
+      }
+
       if (op.type === "text") {
-        let stylePatch: TextStyle = {};
-        if (op.style) {
-          const checked = validateStyle(op.style, fonts, false);
-          if (!checked.ok) return { index, op: op.op, block: name, ok: false, message: checked.message };
-          stylePatch = checked.patch;
-        }
         const block: TextBlock = {
           name,
           type: "text",
@@ -378,6 +508,56 @@ function applySingleOp(
           alignment: stylePatch.alignment ?? "left",
           verticalAlignment: stylePatch.verticalAlignment ?? "top",
           ...(stylePatch.characterSpacing !== undefined ? { characterSpacing: stylePatch.characterSpacing } : {}),
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...(stylePatch.backgroundColor !== undefined ? { backgroundColor: stylePatch.backgroundColor } : {}),
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "rectangle" || op.type === "ellipse") {
+        const block: RectangleBlock | EllipseBlock = {
+          name,
+          type: op.type,
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          borderWidth: stylePatch.borderWidth ?? 1,
+          borderColor: stylePatch.borderColor ?? "#000000",
+          color: stylePatch.color ?? "",
+          radius: stylePatch.radius ?? 0,
+          readOnly: true,
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "line") {
+        const block: LineBlock = {
+          name,
+          type: "line",
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          color: stylePatch.color ?? "#000000",
+          readOnly: true,
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "qrcode") {
+        const block: QrcodeBlock = {
+          name,
+          type: "qrcode",
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          content: op.text ?? "https://pdfme.com/",
+          backgroundColor: stylePatch.backgroundColor ?? "#ffffff",
+          barColor: stylePatch.barColor ?? "#000000",
           ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
         };
         page.blocks.push(block);

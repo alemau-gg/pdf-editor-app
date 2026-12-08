@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getFontRegistry } from "./src/asset/fonts.ts";
-import { assetStore } from "./src/asset/store.ts";
+import { assetStore, type PageMutationAction } from "./src/asset/store.ts";
 import type { AssetPage } from "./src/asset/types.ts";
 import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import type { CompressLevel } from "./src/pdf-compress.ts";
@@ -146,6 +146,48 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     res.json({ doc: result.doc });
   });
 
+  app.post("/api/assets/:id/pages", async (req, res) => {
+    const baseVersion = req.body?.baseVersion;
+    const action = req.body?.action;
+    const pageIndex = req.body?.pageIndex;
+    const toIndex = req.body?.toIndex;
+    if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion) || typeof action !== "string") {
+      res.status(400).json({ ok: false, error: "Expected baseVersion (integer) and action" });
+      return;
+    }
+    if (pageIndex !== undefined && (typeof pageIndex !== "number" || !Number.isInteger(pageIndex))) {
+      res.status(400).json({ ok: false, error: "pageIndex must be an integer" });
+      return;
+    }
+    if (toIndex !== undefined && (typeof toIndex !== "number" || !Number.isInteger(toIndex))) {
+      res.status(400).json({ ok: false, error: "toIndex must be an integer" });
+      return;
+    }
+    try {
+      const result = await assetStore.mutatePages(String(req.params.id), {
+        baseVersion,
+        action: action as PageMutationAction,
+        pageIndex,
+        toIndex,
+      });
+      if (!result.ok) {
+        if (result.reason === "unknown") {
+          res.status(404).json({ ok: false, error: "Unknown asset" });
+          return;
+        }
+        if (result.reason === "conflict") {
+          res.status(409).json({ ok: false, error: "version_conflict", doc: result.doc });
+          return;
+        }
+        res.status(400).json({ ok: false, error: result.error });
+        return;
+      }
+      res.status(200).json({ ok: true, doc: result.doc });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "Page mutation failed" });
+    }
+  });
+
   app.get("/api/assets/:id/export.pdf", async (req, res) => {
     const id = String(req.params.id);
     const doc = assetStore.get(id);
@@ -155,8 +197,9 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       return;
     }
     try {
-      const bytes = await assetStore.exportPdf(id);
-      res.setHeader("Content-Disposition", `attachment; filename="${fileSlug(doc.title)}.pdf"`);
+      const clean = req.query.clean === "1" || req.query.clean === "true";
+      const bytes = await assetStore.exportPdf(id, { includeSource: !clean });
+      res.setHeader("Content-Disposition", `attachment; filename="${fileSlug(doc.title)}${clean ? "-clean" : ""}.pdf"`);
       res.setHeader("Cache-Control", "no-store");
       res.type("application/pdf").send(Buffer.from(bytes));
     } catch (error) {

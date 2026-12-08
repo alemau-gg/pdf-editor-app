@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { PDFDocument } from "@pdfme/pdf-lib";
+import { PDFDict, PDFDocument, PDFName } from "@pdfme/pdf-lib";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { exportAssetPdf, readEmbeddedSource } from "./pdf-export.ts";
 import { importPdf } from "./pdf-import.ts";
@@ -148,4 +148,146 @@ test("lossless reopen: import -> export without edits -> readEmbeddedSource equa
   assert.equal(reopened.version, 1);
   assert.deepEqual(reopened.pages, imported.pages);
   assert.equal(Buffer.compare(reopened.background, imported.background), 0);
+});
+
+test("exportAssetPdf exports rectangle, ellipse, line, and qrcode blocks and round-trips losslessly", async () => {
+  const bgDoc = await PDFDocument.create();
+  bgDoc.addPage([595.28, 841.89]);
+  const background = await bgDoc.save();
+
+  const pages: AssetPage[] = [
+    {
+      width: 210,
+      height: 297,
+      blocks: [
+        {
+          name: "p1-t1",
+          type: "text",
+          position: { x: 15, y: 15 },
+          width: 120,
+          height: 12,
+          content: "Shapes and QR test",
+          fontName: "NotoSans-Bold",
+          fontSize: 14,
+          fontColor: "#111111",
+          lineHeight: 1.2,
+          alignment: "left",
+          verticalAlignment: "top",
+        },
+        {
+          name: "p1-rect1",
+          type: "rectangle",
+          position: { x: 15, y: 40 },
+          width: 60,
+          height: 25,
+          borderWidth: 1.5,
+          borderColor: "#0033a0",
+          color: "#eef3ff",
+          radius: 3,
+          readOnly: true,
+        },
+        {
+          name: "p1-ell1",
+          type: "ellipse",
+          position: { x: 90, y: 40 },
+          width: 35,
+          height: 25,
+          borderWidth: 1,
+          borderColor: "#cc0044",
+          color: "#ffeef4",
+          radius: 0,
+          readOnly: true,
+          opacity: 0.9,
+        },
+        {
+          name: "p1-line1",
+          type: "line",
+          position: { x: 15, y: 75 },
+          width: 160,
+          height: 1.5,
+          color: "#222222",
+          readOnly: true,
+        },
+        {
+          name: "p1-qr1",
+          type: "qrcode",
+          position: { x: 15, y: 90 },
+          width: 35,
+          height: 35,
+          content: "https://langdock.com/maverik",
+          backgroundColor: "#ffffff",
+          barColor: "#0033a0",
+        },
+      ],
+    },
+  ];
+
+  const exported = await exportAssetPdf({ title: "Shapes & QR", version: 2, pages }, background);
+  assert.equal(Buffer.from(exported.subarray(0, 5)).toString("latin1"), "%PDF-");
+
+  const restored = await readEmbeddedSource(exported);
+  assert.ok(restored);
+  assert.equal(restored.title, "Shapes & QR");
+  assert.equal(restored.version, 2);
+  assert.deepEqual(restored.pages, pages);
+  assert.equal(Buffer.compare(restored.background, background), 0);
+
+  const extracted = await extractTextWithPdfjs(exported);
+  assert.ok(extracted.includes("Shapes and QR test"), `extracted text was: ${extracted}`);
+});
+
+test("exportAssetPdf with includeSource: false produces a valid PDF without maverik-editor-source.json", async () => {
+  const bgDoc = await PDFDocument.create();
+  bgDoc.addPage([595.28, 841.89]);
+  const background = await bgDoc.save();
+
+  const pages: AssetPage[] = [
+    {
+      width: 210,
+      height: 297,
+      blocks: [
+        {
+          name: "p1-t1",
+          type: "text",
+          position: { x: 15, y: 20 },
+          width: 160,
+          height: 15,
+          content: "Clean export copy",
+          fontName: "NotoSans-Regular",
+          fontSize: 14,
+          fontColor: "#000000",
+          lineHeight: 1.2,
+          alignment: "left",
+          verticalAlignment: "top",
+        },
+        {
+          name: "p1-rect1",
+          type: "rectangle",
+          position: { x: 15, y: 45 },
+          width: 80,
+          height: 20,
+          borderWidth: 1,
+          borderColor: "#000000",
+          color: "#f5f5f5",
+          radius: 2,
+          readOnly: true,
+        },
+      ],
+    },
+  ];
+
+  const withSource = await exportAssetPdf({ title: "Clean Check", version: 1, pages }, background);
+  const clean = await exportAssetPdf({ title: "Clean Check", version: 1, pages }, background, { includeSource: false });
+
+  assert.equal(Buffer.from(clean.subarray(0, 5)).toString("latin1"), "%PDF-");
+  assert.ok(clean.length < withSource.length, `expected clean (${clean.length}) < withSource (${withSource.length})`);
+  assert.ok(await readEmbeddedSource(withSource));
+  assert.equal(await readEmbeddedSource(clean), null);
+
+  const pdfDoc = await PDFDocument.load(clean);
+  const namesDict = pdfDoc.catalog.lookupMaybe(PDFName.of("Names"), PDFDict);
+  assert.equal(namesDict?.lookupMaybe(PDFName.of("EmbeddedFiles"), PDFDict), undefined);
+
+  const extracted = await extractTextWithPdfjs(clean);
+  assert.ok(extracted.includes("Clean export copy"), `extracted text was: ${extracted}`);
 });

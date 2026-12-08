@@ -12,7 +12,7 @@ import {
   rectangle,
   rgb,
 } from "pdf-lib";
-import type { Component, Page, PdfDoc, Rotation } from "./types.ts";
+import type { Component, Page, PdfDoc, Rotation, WatermarkConfig } from "./types.ts";
 
 /**
  * Turn a doc back into a PDF. Runs in the browser (Download) and in Node (the
@@ -51,8 +51,68 @@ export async function docToPdf(doc: PdfDoc, source?: Uint8Array | null): Promise
     for (const component of page.components) {
       await drawComponent(target, component, space, fonts, out, page);
     }
+    if (doc.watermark?.text?.trim()) {
+      await drawWatermark(target, doc.watermark, space, fonts);
+    }
   }
   return out.save({ useObjectStreams: true });
+}
+
+export const exportPdf = docToPdf;
+
+async function drawWatermark(
+  page: PDFPage,
+  watermark: WatermarkConfig,
+  space: DisplaySpace,
+  fonts: FontCache,
+) {
+  const rawText = watermark.text?.trim();
+  if (!rawText) return;
+
+  const font = await fonts.get(700);
+  const sanitized = sanitize(rawText, font).trim();
+  if (!sanitized) return;
+
+  const lines = sanitized.split("\n");
+  const rawSize = watermark.fontSize ?? 48;
+  const fontSize = Math.max(6, Math.min(300, Number.isFinite(rawSize) ? rawSize : 48));
+  const rawOpacity = watermark.opacity ?? 0.18;
+  const opacity = Math.max(0, Math.min(1, Number.isFinite(rawOpacity) ? rawOpacity : 0.18));
+  if (opacity <= 0) return;
+
+  const color = parseColor(watermark.color ?? "#64748b") ?? { r: 100 / 255, g: 116 / 255, b: 139 / 255, a: 1 };
+  const displayAngle = Number.isFinite(watermark.angle) ? watermark.angle! : -35;
+  const pdfAngle = space.rotation - displayAngle;
+  const rad = (pdfAngle * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const box = page.getCropBox();
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+
+  const capHeight = font.heightAtSize(fontSize, { descender: false }) || fontSize * 0.72;
+  const lineHeight = fontSize * 1.2;
+  const totalHeight = capHeight + (lines.length - 1) * lineHeight;
+  const rotate = degrees(pdfAngle);
+
+  lines.forEach((line, index) => {
+    if (!line) return;
+    const lineWidth = font.widthOfTextAtSize(line, fontSize);
+    const localX = -lineWidth / 2;
+    const localY = totalHeight / 2 - capHeight - index * lineHeight;
+    const x = cx + localX * cos - localY * sin;
+    const y = cy + localX * sin + localY * cos;
+    page.drawText(line, {
+      x,
+      y,
+      size: fontSize,
+      font,
+      rotate,
+      color: rgb(color.r, color.g, color.b),
+      opacity: color.a * opacity,
+    });
+  });
 }
 
 function normalizeRotation(angle: number): Rotation {

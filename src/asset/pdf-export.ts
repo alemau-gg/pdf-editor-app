@@ -11,7 +11,7 @@ import {
   PDFStream,
   PDFString,
 } from "@pdfme/pdf-lib";
-import { image, text } from "@pdfme/schemas";
+import { barcodes, ellipse, image, line, rectangle, text } from "@pdfme/schemas";
 import zlib from "node:zlib";
 import { MAX_PDF_BYTES } from "../store.ts";
 import { getFontRegistry } from "./fonts.ts";
@@ -65,6 +65,7 @@ async function ensureEmbeddableBackground(background: Uint8Array): Promise<Uint8
 export async function exportAssetPdf(
   doc: Pick<AssetDoc, "title" | "version" | "pages">,
   background: Uint8Array,
+  options?: { includeSource?: boolean },
 ): Promise<Uint8Array> {
   const registry = getFontRegistry();
   const schemas: Schema[][] = doc.pages.map((page) =>
@@ -84,7 +85,7 @@ export async function exportAssetPdf(
   const generated = await generate({
     template,
     inputs,
-    plugins: { text, image },
+    plugins: { text, image, rectangle, ellipse, line, qrcode: barcodes.qrcode },
     options: { font },
   });
 
@@ -93,20 +94,22 @@ export async function exportAssetPdf(
     pdfDoc.setTitle(doc.title);
   }
 
-  const source: EmbeddedSource = {
-    format: SOURCE_FORMAT,
-    formatVersion: SOURCE_FORMAT_VERSION,
-    title: doc.title,
-    version: doc.version,
-    pages: doc.pages,
-    backgroundPdf: Buffer.from(background.buffer, background.byteOffset, background.byteLength).toString("base64"),
-  };
-  const sourceBytes = new TextEncoder().encode(JSON.stringify(source));
+  if (options?.includeSource !== false) {
+    const source: EmbeddedSource = {
+      format: SOURCE_FORMAT,
+      formatVersion: SOURCE_FORMAT_VERSION,
+      title: doc.title,
+      version: doc.version,
+      pages: doc.pages,
+      backgroundPdf: Buffer.from(background.buffer, background.byteOffset, background.byteLength).toString("base64"),
+    };
+    const sourceBytes = new TextEncoder().encode(JSON.stringify(source));
 
-  await pdfDoc.attach(sourceBytes, SOURCE_ATTACHMENT_NAME, {
-    mimeType: "application/json",
-    description: "Editable asset source for design mode",
-  });
+    await pdfDoc.attach(sourceBytes, SOURCE_ATTACHMENT_NAME, {
+      mimeType: "application/json",
+      description: "Editable asset source for design mode",
+    });
+  }
 
   return pdfDoc.save();
 }

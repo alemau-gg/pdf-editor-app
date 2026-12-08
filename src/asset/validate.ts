@@ -140,10 +140,17 @@ export function validatePages(
       }
       seenNames.add(block.name);
 
-      if (block.type !== "text" && block.type !== "image") {
+      if (
+        block.type !== "text" &&
+        block.type !== "image" &&
+        block.type !== "rectangle" &&
+        block.type !== "ellipse" &&
+        block.type !== "line" &&
+        block.type !== "qrcode"
+      ) {
         return {
           ok: false,
-          error: `Block "${block.name}" has invalid type "${String(block.type)}" (must be "text" or "image").`,
+          error: `Block "${block.name}" has invalid type "${String(block.type)}" (must be "text", "image", "rectangle", "ellipse", "line", or "qrcode").`,
         };
       }
 
@@ -186,7 +193,7 @@ export function validatePages(
             return { ok: false, error: `Text block "${block.name}" uses unknown fontName "${block.fontName}".` };
           }
         }
-      } else {
+      } else if (block.type === "image") {
         if (typeof block.content !== "string") {
           return { ok: false, error: `Image block "${block.name}" content must be a string.` };
         }
@@ -195,6 +202,33 @@ export function validatePages(
           if (!imgCheck.ok) {
             return { ok: false, error: imgCheck.message };
           }
+        }
+      } else if (block.type === "rectangle" || block.type === "ellipse") {
+        if (block.borderWidth !== undefined && (!isFiniteNum(block.borderWidth) || block.borderWidth < 0)) {
+          return { ok: false, error: `Shape block "${block.name}" borderWidth must be a non-negative finite number.` };
+        }
+        if (block.radius !== undefined && (!isFiniteNum(block.radius) || block.radius < 0)) {
+          return { ok: false, error: `Shape block "${block.name}" radius must be a non-negative finite number.` };
+        }
+        if (block.borderColor !== undefined && typeof block.borderColor !== "string") {
+          return { ok: false, error: `Shape block "${block.name}" borderColor must be a string.` };
+        }
+        if (block.color !== undefined && typeof block.color !== "string") {
+          return { ok: false, error: `Shape block "${block.name}" color must be a string.` };
+        }
+      } else if (block.type === "line") {
+        if (block.color !== undefined && typeof block.color !== "string") {
+          return { ok: false, error: `Line block "${block.name}" color must be a string.` };
+        }
+      } else if (block.type === "qrcode") {
+        if (typeof block.content !== "string") {
+          return { ok: false, error: `QR code block "${block.name}" content must be a string.` };
+        }
+        if (block.backgroundColor !== undefined && typeof block.backgroundColor !== "string") {
+          return { ok: false, error: `QR code block "${block.name}" backgroundColor must be a string.` };
+        }
+        if (block.barColor !== undefined && typeof block.barColor !== "string") {
+          return { ok: false, error: `QR code block "${block.name}" barColor must be a string.` };
         }
       }
     }

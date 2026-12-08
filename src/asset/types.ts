@@ -1,7 +1,7 @@
 /**
  * Asset document: the editable model of the design mode.
  *
- * A block is a pdfme schema (https://pdfme.com) of type "text" or "image".
+ * A block is a pdfme schema (https://pdfme.com) of type "text", "image", "rectangle", "ellipse", "line", or "qrcode".
  * Units follow pdfme: millimetres, origin at the top-left corner of the page,
  * font sizes in points. `name` is the block id and is unique in the document.
  *
@@ -49,7 +49,38 @@ export interface ImageBlock extends BlockBase {
   content: string;
 }
 
-export type Block = TextBlock | ImageBlock;
+export interface RectangleBlock extends BlockBase {
+  type: "rectangle";
+  borderWidth: number;
+  borderColor: string;
+  color: string;
+  radius?: number;
+  readOnly?: boolean;
+}
+
+export interface EllipseBlock extends BlockBase {
+  type: "ellipse";
+  borderWidth: number;
+  borderColor: string;
+  color: string;
+  radius?: number;
+  readOnly?: boolean;
+}
+
+export interface LineBlock extends BlockBase {
+  type: "line";
+  color: string;
+  readOnly?: boolean;
+}
+
+export interface QrcodeBlock extends BlockBase {
+  type: "qrcode";
+  content: string;
+  backgroundColor?: string;
+  barColor?: string;
+}
+
+export type Block = TextBlock | ImageBlock | RectangleBlock | EllipseBlock | LineBlock | QrcodeBlock;
 
 export interface AssetPage {
   /** Page size in mm. */
@@ -118,6 +149,12 @@ export interface TextStyle {
   verticalAlignment?: VerticalAlignment;
   characterSpacing?: number;
   opacity?: number;
+  borderWidth?: number;
+  borderColor?: string;
+  color?: string;
+  radius?: number;
+  backgroundColor?: string;
+  barColor?: string;
 }
 
 export type AssetOp =
@@ -132,7 +169,7 @@ export type AssetOp =
       op: "add_block";
       /** 1-based page number. */
       page: number;
-      type: "text" | "image";
+      type: "text" | "image" | "rectangle" | "ellipse" | "line" | "qrcode";
       x: number;
       y: number;
       width: number;

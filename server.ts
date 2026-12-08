@@ -33,8 +33,8 @@ export function docFileUri(docId: string): string {
   return `file:///pdf/${docId}.pdf`;
 }
 
-export function assetFileUri(docId: string): string {
-  return `file:///asset/${docId}.pdf`;
+export function assetFileUri(docId: string, clean = false): string {
+  return clean ? `file:///asset/${docId}-clean.pdf` : `file:///asset/${docId}.pdf`;
 }
 
 const docSchema = z.object({
@@ -82,22 +82,28 @@ const assetDocIdSchema = z.string().describe("Asset id returned by open_asset_ed
 
 const textStyleSchema = z
   .object({
-    fontName: z.string().optional().describe("Font key from the server font registry, e.g. NotoSans-Regular or NotoSans-Bold."),
-    fontSize: z.number().optional().describe("Font size in pt (1–400)."),
-    fontColor: z.string().optional().describe("Hex colour as #rrggbb (or #rgb)."),
-    lineHeight: z.number().optional().describe("Line height multiplier (> 0, e.g. 1.2)."),
-    alignment: z.enum(["left", "center", "right", "justify"]).optional().describe("Horizontal text alignment."),
-    verticalAlignment: z.enum(["top", "middle", "bottom"]).optional().describe("Vertical text alignment."),
-    characterSpacing: z.number().optional().describe("Extra letter spacing in pt."),
-    opacity: z.number().optional().describe("Opacity between 0 and 1."),
+    fontName: z.string().optional().describe("Font key from the server font registry, e.g. NotoSans-Regular or NotoSans-Bold (text)."),
+    fontSize: z.number().optional().describe("Font size in pt (1–400, text)."),
+    fontColor: z.string().optional().describe("Hex colour as #rrggbb or #rgb (text)."),
+    lineHeight: z.number().optional().describe("Line height multiplier (> 0, text)."),
+    alignment: z.enum(["left", "center", "right", "justify"]).optional().describe("Horizontal text alignment (text)."),
+    verticalAlignment: z.enum(["top", "middle", "bottom"]).optional().describe("Vertical text alignment (text)."),
+    characterSpacing: z.number().optional().describe("Extra letter spacing in pt (text)."),
+    opacity: z.number().optional().describe("Opacity between 0 and 1 (all styled blocks)."),
+    borderWidth: z.number().optional().describe("Border width in mm >= 0 (rectangle/ellipse)."),
+    borderColor: z.string().optional().describe("Border hex colour #rrggbb/#rgb or empty string for none (rectangle/ellipse)."),
+    color: z.string().optional().describe("Fill hex colour #rrggbb/#rgb or empty string for transparent (rectangle/ellipse), or line hex colour (line)."),
+    radius: z.number().optional().describe("Corner radius in mm >= 0 (rectangle/ellipse)."),
+    backgroundColor: z.string().optional().describe("Background hex colour #rrggbb/#rgb (qrcode, or text with empty string allowed)."),
+    barColor: z.string().optional().describe("QR bar hex colour #rrggbb or #rgb (qrcode)."),
   })
-  .describe("Text style fields to update.");
+  .describe("Style fields to update (text, rectangle, ellipse, line, or qrcode).");
 
 const assetOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("set_text"),
-    block: z.string().describe("Text block name from get_asset, e.g. p1-t1."),
-    text: z.string().describe("New full text content for the block."),
+    block: z.string().describe("Text or qrcode block name from get_asset, e.g. p1-t1 or p1-qr1."),
+    text: z.string().describe("New full text or QR payload content for the block."),
   }),
   z.object({
     op: z.literal("set_image"),
@@ -106,7 +112,7 @@ const assetOpSchema = z.discriminatedUnion("op", [
   }),
   z.object({
     op: z.literal("set_style"),
-    block: z.string().describe("Text block name from get_asset."),
+    block: z.string().describe("Block name from get_asset (text, rectangle, ellipse, line, or qrcode)."),
     style: textStyleSchema,
   }),
   z.object({
@@ -126,15 +132,15 @@ const assetOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("add_block"),
     page: z.number().int().describe("1-based page number."),
-    type: z.enum(["text", "image"]).describe("Block type: text or image."),
+    type: z.enum(["text", "image", "rectangle", "ellipse", "line", "qrcode"]).describe("Block type: text, image, rectangle, ellipse, line, or qrcode."),
     x: z.number().describe("Left coordinate in mm from the page's left edge."),
     y: z.number().describe("Top coordinate in mm from the page's top edge."),
     width: z.number().describe("Width in mm (> 0)."),
     height: z.number().describe("Height in mm (> 0)."),
-    text: z.string().optional().describe("Initial text content (for type 'text')."),
-    style: textStyleSchema.optional().describe("Optional style overrides (defaults: fallback font, 11 pt, #000000, lineHeight 1.2, left/top)."),
+    text: z.string().optional().describe("Initial content (for type 'text' or 'qrcode')."),
+    style: textStyleSchema.optional().describe("Optional style overrides for text, rectangle, ellipse, line, or qrcode."),
     image: z.number().int().min(0).optional().describe("0-based index into `images` (required for type 'image', JPEG/PNG only)."),
-    name: z.string().optional().describe("Optional unique block name; auto-generated as p{page}-t{n} or p{page}-img{n} if omitted."),
+    name: z.string().optional().describe("Optional unique block name; auto-generated as p{page}-{prefix}{n} if omitted."),
   }),
   z.object({
     op: z.literal("delete_block"),
@@ -264,30 +270,31 @@ function fileLink(doc: PdfDoc, description: string) {
   };
 }
 
-function assetFileLink(doc: AssetDoc, description: string) {
+function assetFileLink(doc: AssetDoc, description: string, clean = false) {
   return {
     type: "resource_link" as const,
-    uri: assetFileUri(doc.id),
-    name: `${fileSlug(doc.title)}.pdf`,
+    uri: assetFileUri(doc.id, clean),
+    name: `${fileSlug(doc.title)}${clean ? "-clean" : ""}.pdf`,
     mimeType: "application/pdf",
     description,
   };
 }
 
-function assetExportResult(asset: AssetDoc, baseUrl: string, description: string) {
-  const fileName = `${fileSlug(asset.title)}.pdf`;
+function assetExportResult(asset: AssetDoc, baseUrl: string, description: string, clean = false) {
+  const fileName = `${fileSlug(asset.title)}${clean ? "-clean" : ""}.pdf`;
   return {
     content: [
       {
         type: "text" as const,
-        text: `Exported "${asset.title}" as ${fileName} (version ${asset.version}). Read the linked resource to attach the PDF.`,
+        text: `Exported "${asset.title}" as ${fileName} (version ${asset.version}${clean ? ", clean shareable copy without embedded source" : ""}). Read the linked resource to attach the PDF.`,
       },
-      assetFileLink(asset, description),
+      assetFileLink(asset, description, clean),
     ],
     structuredContent: {
       docId: asset.id,
       version: asset.version,
-      downloadUrl: baseUrl ? `${baseUrl}/api/assets/${asset.id}/export.pdf` : undefined,
+      clean,
+      downloadUrl: baseUrl ? `${baseUrl}/api/assets/${asset.id}/export.pdf${clean ? "?clean=1" : ""}` : undefined,
     },
   };
 }
@@ -453,7 +460,7 @@ export function createServer(baseUrl = ""): McpServer {
       description: [
         "Apply one or more structured edits to a design-mode asset. Call get_asset first to obtain block names and `baseVersion`.",
         "Units: positions and sizes (x, y, dx, dy, width, height) are in millimetres (top-left origin); fontSize and characterSpacing are in points (1–400 pt).",
-        "Rules: set_text and set_style apply only to text blocks; set_image applies only to image blocks (keeps box, JPEG/PNG only); fontName must be a registered font key; fontColor must be #rrggbb (or #rgb); width/height must be > 0; blocks may partially overlap page edges but cannot be completely outside their page.",
+        "Rules: set_text applies to text and qrcode blocks; set_style applies to text, rectangle, ellipse, line, and qrcode blocks (with properties matching the block type); set_image applies only to image blocks (keeps box, JPEG/PNG only); fontName must be a registered font key; hex colours must be #rrggbb or #rgb; width/height must be > 0; blocks may partially overlap page edges but cannot be completely outside their page.",
         "Valid ops in the batch apply even if another op is rejected; the open editor updates live. On a version conflict, call get_asset and retry with the new version.",
       ].join(" "),
       inputSchema: {
@@ -519,15 +526,26 @@ export function createServer(baseUrl = ""): McpServer {
     {
       title: "Export design-mode asset PDF",
       description: [
-        "Export a design-mode asset to a PDF file (with real embedded fonts and the editable source attached so reopening it restores blocks exactly).",
+        "Export a design-mode asset to a PDF file (with real embedded fonts and the editable source attached so reopening it restores blocks exactly, unless clean=true).",
         "Use when the user asks for the finished file or a download. Read the returned resource link to attach the PDF.",
       ].join(" "),
-      inputSchema: { docId: assetDocIdSchema },
+      inputSchema: {
+        docId: assetDocIdSchema,
+        clean: z.boolean().optional().describe("Set true for a smaller shareable PDF without the embedded editable source JSON (default false)."),
+      },
     },
-    async ({ docId }) => {
+    async ({ docId, clean }) => {
       const doc = assetStore.get(docId);
       if (!doc) return unknownAsset(docId);
-      return assetExportResult(doc, baseUrl, "Read this resource to attach the exported asset PDF");
+      const isClean = Boolean(clean);
+      return assetExportResult(
+        doc,
+        baseUrl,
+        isClean
+          ? "Read this resource to attach the clean exported asset PDF (-clean, without embedded source)"
+          : "Read this resource to attach the exported asset PDF",
+        isClean,
+      );
     },
   );
 
@@ -578,9 +596,12 @@ export function createServer(baseUrl = ""): McpServer {
         "Return the edited document as a PDF file (accepts either a touch-up docId or a design-mode asset docId). Use only when the user asks for the file or a download.",
         "The result includes a resource link; read it to hand the user the file as an attachment.",
       ].join(" "),
-      inputSchema: { docId: docIdSchema },
+      inputSchema: {
+        docId: docIdSchema,
+        clean: z.boolean().optional().describe("For design-mode assets, set true to omit the embedded editable source JSON (default false)."),
+      },
     },
-    async ({ docId }) => {
+    async ({ docId, clean }) => {
       const doc = docStore.get(docId);
       if (doc) {
         const id = docStore.snapshot(doc);
@@ -594,7 +615,15 @@ export function createServer(baseUrl = ""): McpServer {
       }
       const asset = assetStore.get(docId);
       if (asset) {
-        return assetExportResult(asset, baseUrl, "Read this resource to attach the edited PDF as a downloadable file");
+        const isClean = Boolean(clean);
+        return assetExportResult(
+          asset,
+          baseUrl,
+          isClean
+            ? "Read this resource to attach the clean edited PDF (-clean, without embedded source) as a downloadable file"
+            : "Read this resource to attach the edited PDF as a downloadable file",
+          isClean,
+        );
       }
       return unknownDoc(docId);
     },
@@ -789,6 +818,18 @@ export function createServer(baseUrl = ""): McpServer {
     },
   );
 
+  // Clean per-asset download resource (design mode, no embedded editable source).
+  // Registered before asset-file; asset-file also strips trailing -clean as a fallback.
+  server.registerResource(
+    "asset-clean-file",
+    new ResourceTemplate("file:///asset/{docId}-clean.pdf", { list: undefined }),
+    { title: "Clean exported asset PDF", description: "Shareable design-mode asset PDF without embedded editable source.", mimeType: "application/pdf" },
+    async (uri, { docId }) => {
+      const bytes = await assetStore.exportPdf(String(docId), { includeSource: false });
+      return { contents: [{ uri: uri.href, mimeType: "application/pdf", blob: Buffer.from(bytes).toString("base64") }] };
+    },
+  );
+
   // Per-asset download resource (design mode). Includes the embedded source
   // attachment so re-opening the exported PDF restores blocks losslessly.
   server.registerResource(
@@ -796,7 +837,10 @@ export function createServer(baseUrl = ""): McpServer {
     new ResourceTemplate("file:///asset/{docId}.pdf", { list: undefined }),
     { title: "Exported asset PDF", description: "The design-mode asset with this id as a PDF.", mimeType: "application/pdf" },
     async (uri, { docId }) => {
-      const bytes = await assetStore.exportPdf(String(docId));
+      const rawId = String(docId);
+      const isClean = rawId.endsWith("-clean");
+      const id = isClean ? rawId.slice(0, -"-clean".length) : rawId;
+      const bytes = await assetStore.exportPdf(id, { includeSource: !isClean });
       return { contents: [{ uri: uri.href, mimeType: "application/pdf", blob: Buffer.from(bytes).toString("base64") }] };
     },
   );

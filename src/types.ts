@@ -60,6 +60,14 @@ export type Page = {
   components: Component[];
 };
 
+export type WatermarkConfig = {
+  text: string;
+  opacity?: number;
+  fontSize?: number;
+  color?: string;
+  angle?: number;
+};
+
 export type PdfDoc = {
   /** Server-assigned. Every tool call and save is scoped to this id. */
   id?: string;
@@ -72,6 +80,8 @@ export type PdfDoc = {
   /** Whether the server holds an original PDF for this doc (pages with a
    *  sourceIndex refer to it). The bytes travel separately, never in JSON. */
   hasSource?: boolean;
+  /** Optional diagonal watermark drawn across every page on export. */
+  watermark?: WatermarkConfig | null;
 };
 
 /** Page sizes for new pages, pt. */

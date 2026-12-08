@@ -31,7 +31,53 @@ export interface DescribedImageBlock {
   image: { mime: string; bytes: number };
 }
 
-export type DescribedBlock = DescribedTextBlock | DescribedImageBlock;
+export interface DescribedShapeBlock {
+  name: string;
+  type: "rectangle" | "ellipse";
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  borderWidth: number;
+  borderColor: string;
+  color: string;
+  radius?: number;
+  opacity?: number;
+  rotate?: number;
+}
+
+export interface DescribedLineBlock {
+  name: string;
+  type: "line";
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  opacity?: number;
+  rotate?: number;
+}
+
+export interface DescribedQrcodeBlock {
+  name: string;
+  type: "qrcode";
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  backgroundColor?: string;
+  barColor?: string;
+  opacity?: number;
+  rotate?: number;
+  content: string;
+}
+
+export type DescribedBlock =
+  | DescribedTextBlock
+  | DescribedImageBlock
+  | DescribedShapeBlock
+  | DescribedLineBlock
+  | DescribedQrcodeBlock;
 
 export interface DescribedPage {
   page: number;
@@ -111,6 +157,76 @@ function describeBlock(block: Block): { line: string; structured: DescribedBlock
     return { line, structured };
   }
 
+  if (block.type === "rectangle" || block.type === "ellipse") {
+    const fill = block.color ? `fill=${block.color}` : "fill=none";
+    const border = block.borderColor && block.borderWidth > 0 ? `border=${block.borderWidth}mm ${block.borderColor}` : "border=none";
+    const extras: string[] = [];
+    if (block.radius !== undefined && block.radius !== 0) extras.push(`r=${block.radius}mm`);
+    if (block.opacity !== undefined && block.opacity !== 1) extras.push(`opacity=${block.opacity}`);
+    if (block.rotate !== undefined && block.rotate !== 0) extras.push(`rot=${block.rotate}°`);
+    const extraStr = extras.length ? ` ${extras.join(" ")}` : "";
+    const line = `- ${block.name} [${block.type}] ${geom} | ${fill} ${border}${extraStr}`;
+    const structured: DescribedShapeBlock = {
+      name: block.name,
+      type: block.type,
+      x,
+      y,
+      width,
+      height,
+      borderWidth: block.borderWidth,
+      borderColor: block.borderColor,
+      color: block.color,
+      ...(block.radius !== undefined ? { radius: block.radius } : {}),
+      ...(block.opacity !== undefined ? { opacity: block.opacity } : {}),
+      ...(block.rotate !== undefined ? { rotate: block.rotate } : {}),
+    };
+    return { line, structured };
+  }
+
+  if (block.type === "line") {
+    const extras: string[] = [];
+    if (block.opacity !== undefined && block.opacity !== 1) extras.push(`opacity=${block.opacity}`);
+    if (block.rotate !== undefined && block.rotate !== 0) extras.push(`rot=${block.rotate}°`);
+    const extraStr = extras.length ? ` ${extras.join(" ")}` : "";
+    const line = `- ${block.name} [line] ${geom} | color=${block.color}${extraStr}`;
+    const structured: DescribedLineBlock = {
+      name: block.name,
+      type: "line",
+      x,
+      y,
+      width,
+      height,
+      color: block.color,
+      ...(block.opacity !== undefined ? { opacity: block.opacity } : {}),
+      ...(block.rotate !== undefined ? { rotate: block.rotate } : {}),
+    };
+    return { line, structured };
+  }
+
+  if (block.type === "qrcode") {
+    const bg = block.backgroundColor ?? "#ffffff";
+    const fg = block.barColor ?? "#000000";
+    const extras: string[] = [];
+    if (block.opacity !== undefined && block.opacity !== 1) extras.push(`opacity=${block.opacity}`);
+    if (block.rotate !== undefined && block.rotate !== 0) extras.push(`rot=${block.rotate}°`);
+    const extraStr = extras.length ? ` ${extras.join(" ")}` : "";
+    const line = `- ${block.name} [qrcode] ${geom} | bar=${fg} bg=${bg}${extraStr} | ${JSON.stringify(block.content)}`;
+    const structured: DescribedQrcodeBlock = {
+      name: block.name,
+      type: "qrcode",
+      x,
+      y,
+      width,
+      height,
+      ...(block.backgroundColor !== undefined ? { backgroundColor: block.backgroundColor } : {}),
+      ...(block.barColor !== undefined ? { barColor: block.barColor } : {}),
+      ...(block.opacity !== undefined ? { opacity: block.opacity } : {}),
+      ...(block.rotate !== undefined ? { rotate: block.rotate } : {}),
+      content: block.content,
+    };
+    return { line, structured };
+  }
+
   const image = inspectImageDataUrl(block.content);
   const line = `- ${block.name} [image] ${geom} | ${image.mime}, ${image.bytes} bytes`;
   const structured: DescribedImageBlock = {
@@ -186,13 +302,21 @@ export function describeOpenAsset(doc: AssetDoc, report?: ImportReport, reopened
     const page = doc.pages[index]!;
     let textCount = 0;
     let imageCount = 0;
+    let shapeCount = 0;
+    let qrCount = 0;
     for (const block of page.blocks) {
       if (block.type === "text") textCount++;
-      else imageCount++;
+      else if (block.type === "image") imageCount++;
+      else if (block.type === "qrcode") qrCount++;
+      else shapeCount++;
     }
-    lines.push(
-      `Page ${index + 1} (${fmt1(page.width)}×${fmt1(page.height)} mm): ${textCount} text block${textCount === 1 ? "" : "s"}, ${imageCount} image${imageCount === 1 ? "" : "s"}`,
-    );
+    const counts = [
+      `${textCount} text block${textCount === 1 ? "" : "s"}`,
+      `${imageCount} image${imageCount === 1 ? "" : "s"}`,
+      ...(shapeCount > 0 ? [`${shapeCount} shape${shapeCount === 1 ? "" : "s"}`] : []),
+      ...(qrCount > 0 ? [`${qrCount} QR code${qrCount === 1 ? "" : "s"}`] : []),
+    ];
+    lines.push(`Page ${index + 1} (${fmt1(page.width)}×${fmt1(page.height)} mm): ${counts.join(", ")}`);
   }
 
   if (report?.fonts.length) {

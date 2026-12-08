@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import { createApp } from "../../main.ts";
 import { createServer } from "../../server.ts";
-import type { DescribedAsset, DescribedImageBlock, DescribedTextBlock } from "./describe.ts";
+import type { DescribedAsset, DescribedImageBlock, DescribedLineBlock, DescribedQrcodeBlock, DescribedShapeBlock, DescribedTextBlock } from "./describe.ts";
+import { readEmbeddedSource } from "./pdf-export.ts";
 import type { AssetDoc, TextBlock } from "./types.ts";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -19,7 +20,7 @@ const LONG_BASE64_RE = /[A-Za-z0-9+/]{201,}/;
 
 interface ToolCallResult {
   isError?: boolean;
-  content?: Array<{ type: string; text?: string; uri?: string; mimeType?: string; name?: string }>;
+  content?: Array<{ type: string; text?: string; uri?: string; mimeType?: string; name?: string; description?: string }>;
   structuredContent?: Record<string, unknown>;
 }
 
@@ -470,12 +471,21 @@ test("HTTP asset and font routes handle happy paths, 404, 409 conflict, and font
     });
     assert.equal(putUnknown.status, 404);
 
-    // GET /api/assets/:id/export.pdf (200 & 404)
+    // GET /api/assets/:id/export.pdf (200, ?clean=1, & 404)
     const getExport = await fetch(`${baseUrl}/api/assets/${id}/export.pdf`);
     assert.equal(getExport.status, 200);
     assert.match(getExport.headers.get("content-disposition") ?? "", /attachment; filename=".*\.pdf"/);
     const expBuf = new Uint8Array(await getExport.arrayBuffer());
     assert.equal(Buffer.from(expBuf.subarray(0, 5)).toString("latin1"), "%PDF-");
+    assert.ok(await readEmbeddedSource(expBuf), "default HTTP export should embed source JSON");
+
+    const getCleanExport = await fetch(`${baseUrl}/api/assets/${id}/export.pdf?clean=1`);
+    assert.equal(getCleanExport.status, 200);
+    assert.match(getCleanExport.headers.get("content-disposition") ?? "", /attachment; filename=".*-clean\.pdf"/);
+    const cleanExpBuf = new Uint8Array(await getCleanExport.arrayBuffer());
+    assert.equal(Buffer.from(cleanExpBuf.subarray(0, 5)).toString("latin1"), "%PDF-");
+    assert.equal(await readEmbeddedSource(cleanExpBuf), null, "?clean=1 HTTP export must omit embedded source");
+
     assert.equal((await fetch(`${baseUrl}/api/assets/does-not-exist/export.pdf`)).status, 404);
 
     // GET /api/fonts and GET /fonts/:file (valid + traversal rejection)
@@ -538,5 +548,198 @@ test("MCP UI resource and /editor serve compact HTML referencing server-hosted /
     assert.match(jsRes.headers.get("cache-control") ?? "", /immutable/);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("MCP export_asset and export_pdf with clean: true omit embedded source while default retains it", async () => {
+  const fixtureBytes = new Uint8Array(await fs.readFile(fixturePath));
+  const { client, close } = await connectTestClient();
+  try {
+    const opened = (await client.callTool({
+      name: "open_asset_editor",
+      arguments: { file: fileArg(fixtureBytes, "maverik-test.pdf"), title: "Brochure" },
+    })) as ToolCallResult;
+    assert.ok(!opened.isError, firstText(opened));
+    const docId = String(opened.structuredContent?.docId);
+
+    // Default export_asset (clean omitted) retains embedded source
+    const defaultExp = (await client.callTool({
+      name: "export_asset",
+      arguments: { docId },
+    })) as ToolCallResult;
+    assert.ok(!defaultExp.isError, firstText(defaultExp));
+    assert.equal(defaultExp.structuredContent?.clean, false);
+    assert.equal(defaultExp.structuredContent?.downloadUrl, `http://test.local/api/assets/${docId}/export.pdf`);
+    const defaultLink = (defaultExp.content ?? []).find((c) => c.type === "resource_link");
+    assert.equal(defaultLink?.uri, `file:///asset/${docId}.pdf`);
+    assert.equal(defaultLink?.name, "brochure.pdf");
+    const defaultRead = await client.readResource({ uri: defaultLink!.uri! });
+    const defaultBytes = new Uint8Array(Buffer.from((defaultRead.contents[0] as { blob: string }).blob, "base64"));
+    assert.ok(await readEmbeddedSource(defaultBytes), "default export_asset must attach maverik-editor-source.json");
+
+    // Clean export_asset (clean: true) appends -clean and omits embedded source
+    const cleanExp = (await client.callTool({
+      name: "export_asset",
+      arguments: { docId, clean: true },
+    })) as ToolCallResult;
+    assert.ok(!cleanExp.isError, firstText(cleanExp));
+    assertNoLongBase64("export_asset (clean)", cleanExp);
+    assert.equal(cleanExp.structuredContent?.clean, true);
+    assert.equal(cleanExp.structuredContent?.downloadUrl, `http://test.local/api/assets/${docId}/export.pdf?clean=1`);
+    assert.match(firstText(cleanExp), /brochure-clean\.pdf/);
+    const cleanLink = (cleanExp.content ?? []).find((c) => c.type === "resource_link");
+    assert.equal(cleanLink?.uri, `file:///asset/${docId}-clean.pdf`);
+    assert.equal(cleanLink?.name, "brochure-clean.pdf");
+    assert.match(cleanLink?.description ?? "", /-clean/);
+
+    const cleanRead = await client.readResource({ uri: cleanLink!.uri! });
+    const cleanContent = cleanRead.contents[0] as { blob?: string; mimeType?: string };
+    assert.equal(cleanContent.mimeType, "application/pdf");
+    const cleanBytes = new Uint8Array(Buffer.from(cleanContent.blob!, "base64"));
+    assert.equal(Buffer.from(cleanBytes.subarray(0, 4)).toString("latin1"), "%PDF");
+    assert.equal(await readEmbeddedSource(cleanBytes), null, "clean export_asset must omit embedded source");
+
+    // export_pdf with clean: true on an asset also omits embedded source
+    const cleanPdfExp = (await client.callTool({
+      name: "export_pdf",
+      arguments: { docId, clean: true },
+    })) as ToolCallResult;
+    assert.ok(!cleanPdfExp.isError, firstText(cleanPdfExp));
+    const cleanPdfLink = (cleanPdfExp.content ?? []).find((c) => c.type === "resource_link");
+    assert.equal(cleanPdfLink?.uri, `file:///asset/${docId}-clean.pdf`);
+    assert.equal(cleanPdfLink?.name, "brochure-clean.pdf");
+    const cleanPdfRead = await client.readResource({ uri: cleanPdfLink!.uri! });
+    const cleanPdfBytes = new Uint8Array(Buffer.from((cleanPdfRead.contents[0] as { blob: string }).blob, "base64"));
+    assert.equal(await readEmbeddedSource(cleanPdfBytes), null);
+  } finally {
+    await close();
+  }
+});
+
+test("MCP apply_asset_edits supports shape and qrcode blocks end-to-end", async () => {
+  const fixtureBytes = new Uint8Array(await fs.readFile(fixturePath));
+  const { client, close } = await connectTestClient();
+  try {
+    const opened = (await client.callTool({
+      name: "open_asset_editor",
+      arguments: { file: fileArg(fixtureBytes, "maverik-test.pdf") },
+    })) as ToolCallResult;
+    assert.ok(!opened.isError, firstText(opened));
+    const docId = String(opened.structuredContent?.docId);
+
+    // Add rectangle, ellipse, line, and qrcode blocks, then style/edit/resize/move them
+    const applied = (await client.callTool({
+      name: "apply_asset_edits",
+      arguments: {
+        docId,
+        baseVersion: 1,
+        ops: [
+          {
+            op: "add_block",
+            page: 1,
+            type: "rectangle",
+            name: "badge-box",
+            x: 15,
+            y: 230,
+            width: 60,
+            height: 20,
+            style: { borderWidth: 1, borderColor: "#04c", color: "#eef", radius: 2 },
+          },
+          {
+            op: "add_block",
+            page: 1,
+            type: "ellipse",
+            name: "dot-mark",
+            x: 85,
+            y: 230,
+            width: 20,
+            height: 20,
+            style: { borderWidth: 1.5, borderColor: "#c00", color: "#fee" },
+          },
+          {
+            op: "add_block",
+            page: 1,
+            type: "line",
+            name: "divider",
+            x: 15,
+            y: 255,
+            width: 150,
+            height: 1,
+            style: { color: "#333" },
+          },
+          {
+            op: "add_block",
+            page: 1,
+            type: "qrcode",
+            name: "promo-qr",
+            x: 150,
+            y: 225,
+            width: 30,
+            height: 30,
+            text: "https://langdock.com/initial",
+            style: { backgroundColor: "#fff", barColor: "#000" },
+          },
+          { op: "set_text", block: "promo-qr", text: "https://langdock.com/updated" },
+          { op: "set_style", block: "promo-qr", style: { barColor: "#0033a0", opacity: 0.9 } },
+          { op: "set_style", block: "badge-box", style: { color: "#ddeeff", borderWidth: 2 } },
+          { op: "move", block: "badge-box", dx: 5, dy: -5 },
+          { op: "resize", block: "promo-qr", width: 35, height: 35 },
+          { op: "delete_block", block: "dot-mark" },
+        ],
+      },
+    })) as ToolCallResult;
+    assert.ok(!applied.isError, firstText(applied));
+    assertNoLongBase64("apply_asset_edits (shapes+qr)", applied);
+    assert.equal(applied.structuredContent?.version, 2);
+    const opResults = applied.structuredContent?.results as Array<{ ok: boolean; op: string }>;
+    assert.ok(opResults.every((r) => r.ok), JSON.stringify(opResults));
+
+    // Read back via get_asset and verify all shape & qr properties
+    const getRes = (await client.callTool({ name: "get_asset", arguments: { docId } })) as ToolCallResult;
+    assert.ok(!getRes.isError, firstText(getRes));
+    const desc = getRes.structuredContent as unknown as DescribedAsset;
+    const blocks = desc.pages[0]!.blocks;
+
+    const rect = blocks.find((b) => b.name === "badge-box") as DescribedShapeBlock;
+    assert.equal(rect.type, "rectangle");
+    assert.equal(rect.x, 20);
+    assert.equal(rect.y, 225);
+    assert.equal(rect.borderWidth, 2);
+    assert.equal(rect.borderColor, "#0044cc");
+    assert.equal(rect.color, "#ddeeff");
+
+    const line = blocks.find((b) => b.name === "divider") as DescribedLineBlock;
+    assert.equal(line.type, "line");
+    assert.equal(line.color, "#333333");
+
+    const qr = blocks.find((b) => b.name === "promo-qr") as DescribedQrcodeBlock;
+    assert.equal(qr.type, "qrcode");
+    assert.equal(qr.width, 35);
+    assert.equal(qr.height, 35);
+    assert.equal(qr.content, "https://langdock.com/updated");
+    assert.equal(qr.barColor, "#0033a0");
+    assert.equal(qr.opacity, 0.9);
+
+    assert.equal(blocks.find((b) => b.name === "dot-mark"), undefined);
+
+    // Export and reopen losslessly -> shape/line/qrcode blocks persist
+    const exp = (await client.callTool({ name: "export_asset", arguments: { docId } })) as ToolCallResult;
+    const link = (exp.content ?? []).find((c) => c.type === "resource_link");
+    const read = await client.readResource({ uri: link!.uri! });
+    const pdfBytes = new Uint8Array(Buffer.from((read.contents[0] as { blob: string }).blob, "base64"));
+
+    const reopened = (await client.callTool({
+      name: "open_asset_editor",
+      arguments: { file: fileArg(pdfBytes, "with-shapes.pdf") },
+    })) as ToolCallResult;
+    assert.ok(!reopened.isError, firstText(reopened));
+    const reopenedGet = (await client.callTool({
+      name: "get_asset",
+      arguments: { docId: String(reopened.structuredContent?.docId) },
+    })) as ToolCallResult;
+    const reopenedDesc = reopenedGet.structuredContent as unknown as DescribedAsset;
+    assert.deepEqual(reopenedDesc.pages, desc.pages);
+  } finally {
+    await close();
   }
 });

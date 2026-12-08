@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { PDFDocument } from "pdf-lib";
 import { MAX_PDF_BYTES, titleFromFileName } from "../store.ts";
 import { getFontRegistry } from "./fonts.ts";
 import { applyOps as runOps, type DecodedOpImage } from "./ops.ts";
@@ -9,6 +10,7 @@ import type { AssetDoc, AssetOp, AssetPage, ImportReport, OpResult } from "./typ
 import { validatePages } from "./validate.ts";
 
 const DOC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MM2PT = 72 / 25.4;
 
 /** Default total byte cap across stored docs (including embedded image data URLs) and backgrounds. */
 export const DEFAULT_ASSET_STORE_MAX_BYTES = 512 * 1024 * 1024;
@@ -86,6 +88,32 @@ function put(doc: AssetDoc, background?: Uint8Array): AssetDoc {
   }
 
   return structuredClone(doc);
+}
+
+export type PageMutationAction = "add" | "duplicate" | "delete" | "move";
+
+export interface MutatePagesInput {
+  baseVersion: number;
+  action: PageMutationAction;
+  pageIndex?: number;
+  toIndex?: number;
+}
+
+export type MutatePagesResult =
+  | { ok: true; doc: AssetDoc }
+  | { ok: false; reason: "unknown"; error: string }
+  | { ok: false; reason: "conflict"; conflict: true; doc: AssetDoc }
+  | { ok: false; reason: "invalid"; error: string };
+
+function uniqueBlockName(baseName: string, used: Set<string>): string {
+  const trimmed = baseName.trim() || "block";
+  let candidate = `${trimmed}-copy`;
+  let n = 2;
+  while (used.has(candidate)) {
+    candidate = `${trimmed}-copy${n++}`;
+  }
+  used.add(candidate);
+  return candidate;
 }
 
 export const assetStore = {
@@ -215,13 +243,164 @@ export const assetStore = {
     return { ok: true, doc: put(updated), results };
   },
 
-  async exportPdf(id: string): Promise<Uint8Array> {
+  async mutatePages(id: string, input: MutatePagesInput): Promise<MutatePagesResult> {
+    pruneAll();
+    const existing = docs.get(id)?.value;
+    const background = backgrounds.get(id)?.value;
+    if (!existing || !background) {
+      return { ok: false, reason: "unknown", error: "Unknown asset" };
+    }
+
+    const { baseVersion, action, pageIndex, toIndex } = input;
+    if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion)) {
+      return { ok: false, reason: "invalid", error: "baseVersion must be an integer." };
+    }
+    if (action !== "add" && action !== "duplicate" && action !== "delete" && action !== "move") {
+      return { ok: false, reason: "invalid", error: `Invalid page action "${String(action)}".` };
+    }
+    if (existing.version !== baseVersion) {
+      return { ok: false, reason: "conflict", conflict: true, doc: structuredClone(existing) };
+    }
+
+    const pageCount = existing.pages.length;
+    const nextPages = structuredClone(existing.pages);
+    const bgDoc = await PDFDocument.load(background, { ignoreEncryption: true, updateMetadata: false });
+    if (bgDoc.getPageCount() !== pageCount) {
+      return { ok: false, reason: "invalid", error: "Background PDF page count does not match document pages." };
+    }
+
+    let nextBackground: Uint8Array;
+
+    switch (action) {
+      case "add": {
+        if (pageIndex !== undefined && (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount)) {
+          return {
+            ok: false,
+            reason: "invalid",
+            error: `pageIndex ${String(pageIndex)} is out of bounds (0-${pageCount - 1}).`,
+          };
+        }
+        const insertIndex = pageIndex !== undefined ? pageIndex + 1 : pageCount;
+        const refPage = pageIndex !== undefined ? existing.pages[pageIndex] : existing.pages[pageCount - 1];
+        const width = refPage?.width ?? 210;
+        const height = refPage?.height ?? 297;
+        nextPages.splice(insertIndex, 0, { width, height, blocks: [] });
+
+        const widthPt = width * MM2PT;
+        const heightPt = height * MM2PT;
+        if (insertIndex >= bgDoc.getPageCount()) {
+          bgDoc.addPage([widthPt, heightPt]);
+        } else {
+          bgDoc.insertPage(insertIndex, [widthPt, heightPt]);
+        }
+        nextBackground = new Uint8Array(await bgDoc.save());
+        break;
+      }
+
+      case "duplicate": {
+        const idx = pageIndex ?? 0;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= pageCount) {
+          return {
+            ok: false,
+            reason: "invalid",
+            error: `pageIndex ${String(idx)} is out of bounds (0-${pageCount - 1}).`,
+          };
+        }
+        const usedNames = new Set<string>();
+        for (const page of existing.pages) {
+          for (const block of page.blocks) {
+            usedNames.add(block.name);
+          }
+        }
+        const clonedPage = structuredClone(existing.pages[idx]!);
+        for (const block of clonedPage.blocks) {
+          block.name = uniqueBlockName(block.name, usedNames);
+        }
+        const insertIndex = idx + 1;
+        nextPages.splice(insertIndex, 0, clonedPage);
+
+        const [copiedPage] = await bgDoc.copyPages(bgDoc, [idx]);
+        bgDoc.insertPage(insertIndex, copiedPage!);
+        nextBackground = new Uint8Array(await bgDoc.save());
+        break;
+      }
+
+      case "delete": {
+        if (pageCount <= 1) {
+          return { ok: false, reason: "invalid", error: "Cannot delete the only remaining page." };
+        }
+        if (pageIndex === undefined || !Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount) {
+          return {
+            ok: false,
+            reason: "invalid",
+            error: `pageIndex ${String(pageIndex)} is out of bounds (0-${pageCount - 1}).`,
+          };
+        }
+        nextPages.splice(pageIndex, 1);
+        bgDoc.removePage(pageIndex);
+        nextBackground = new Uint8Array(await bgDoc.save());
+        break;
+      }
+
+      case "move": {
+        if (pageIndex === undefined || !Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount) {
+          return {
+            ok: false,
+            reason: "invalid",
+            error: `pageIndex ${String(pageIndex)} is out of bounds (0-${pageCount - 1}).`,
+          };
+        }
+        if (toIndex === undefined || !Number.isInteger(toIndex) || toIndex < 0 || toIndex >= pageCount) {
+          return {
+            ok: false,
+            reason: "invalid",
+            error: `toIndex ${String(toIndex)} is out of bounds (0-${pageCount - 1}).`,
+          };
+        }
+        if (pageIndex === toIndex) {
+          return { ok: true, doc: put(existing) };
+        }
+        const [movedPage] = nextPages.splice(pageIndex, 1);
+        nextPages.splice(toIndex, 0, movedPage!);
+
+        const order = bgDoc.getPageIndices();
+        const [movedBgIdx] = order.splice(pageIndex, 1);
+        order.splice(toIndex, 0, movedBgIdx!);
+        const reordered = await PDFDocument.create();
+        const copied = await reordered.copyPages(bgDoc, order);
+        for (const page of copied) {
+          reordered.addPage(page);
+        }
+        nextBackground = new Uint8Array(await reordered.save());
+        break;
+      }
+    }
+
+    const latest = docs.get(id)?.value;
+    if (!latest) {
+      return { ok: false, reason: "unknown", error: "Unknown asset" };
+    }
+    if (latest.version !== baseVersion) {
+      return { ok: false, reason: "conflict", conflict: true, doc: structuredClone(latest) };
+    }
+
+    const updated: AssetDoc = {
+      ...latest,
+      version: latest.version + 1,
+      updatedAt: new Date().toISOString(),
+      lastEditedBy: "user",
+      pages: nextPages,
+    };
+    return { ok: true, doc: put(updated, nextBackground) };
+  },
+
+  async exportPdf(id: string, options?: { includeSource?: boolean }): Promise<Uint8Array> {
     pruneAll();
     const doc = docs.get(id)?.value;
     const background = backgrounds.get(id)?.value;
     if (!doc || !background) {
       throw new Error(`Unknown asset document ${id}`);
     }
-    return exportAssetPdf(doc, background);
+    return exportAssetPdf(doc, background, options);
   },
 };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyOps, normalizeHexColor } from "./ops.ts";
-import type { AssetOp, AssetPage, ImageBlock, OpImage, TextBlock } from "./types.ts";
+import type { AssetOp, AssetPage, EllipseBlock, ImageBlock, LineBlock, OpImage, QrcodeBlock, RectangleBlock, TextBlock } from "./types.ts";
 
 // Minimal valid 1x1 PNG and minimal JPEG SOI+APP0 header bytes for unit tests.
 const VALID_PNG_BYTES = Buffer.from(
@@ -301,4 +301,240 @@ test("applyOps works with minimal { has } font lookup as specified in contract",
     [true, false],
   );
   assert.equal((pages[0]!.blocks[0] as TextBlock).fontName, "NotoSans-Regular");
+});
+
+test("add_block creates rectangle, ellipse, line, and qrcode blocks with defaults and custom styles", () => {
+  const { pages, results } = applyOps(
+    makePages(),
+    [
+      { op: "add_block", page: 1, type: "rectangle", x: 10, y: 120, width: 60, height: 30 },
+      {
+        op: "add_block",
+        page: 1,
+        type: "rectangle",
+        x: 80,
+        y: 120,
+        width: 50,
+        height: 25,
+        style: { borderWidth: 2, borderColor: "#04C", color: "#eee", radius: 4, opacity: 0.8 },
+      },
+      {
+        op: "add_block",
+        page: 1,
+        type: "ellipse",
+        x: 15,
+        y: 160,
+        width: 40,
+        height: 40,
+        style: { borderWidth: 1.5, borderColor: "#112233", color: "", opacity: 0.5 },
+      },
+      {
+        op: "add_block",
+        page: 1,
+        type: "line",
+        x: 15,
+        y: 210,
+        width: 120,
+        height: 1,
+        style: { color: "#F00", opacity: 0.75 },
+      },
+      { op: "add_block", page: 1, type: "qrcode", x: 140, y: 160, width: 35, height: 35 },
+      {
+        op: "add_block",
+        page: 2,
+        type: "qrcode",
+        name: "custom-qr",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        text: "https://langdock.com",
+        style: { backgroundColor: "#fff", barColor: "#123", opacity: 0.95 },
+      },
+    ],
+    [],
+    FONTS,
+  );
+
+  assert.ok(results.every((r) => r.ok), JSON.stringify(results));
+  assert.deepEqual(
+    results.map((r) => r.block),
+    ["p1-rect1", "p1-rect2", "p1-ell1", "p1-line1", "p1-qr1", "custom-qr"],
+  );
+
+  const rect1 = pages[0]!.blocks.find((b) => b.name === "p1-rect1") as RectangleBlock;
+  assert.equal(rect1.type, "rectangle");
+  assert.equal(rect1.borderWidth, 1);
+  assert.equal(rect1.borderColor, "#000000");
+  assert.equal(rect1.color, "");
+  assert.equal(rect1.radius, 0);
+  assert.equal(rect1.readOnly, true);
+
+  const rect2 = pages[0]!.blocks.find((b) => b.name === "p1-rect2") as RectangleBlock;
+  assert.equal(rect2.borderWidth, 2);
+  assert.equal(rect2.borderColor, "#0044cc");
+  assert.equal(rect2.color, "#eeeeee");
+  assert.equal(rect2.radius, 4);
+  assert.equal(rect2.opacity, 0.8);
+
+  const ell1 = pages[0]!.blocks.find((b) => b.name === "p1-ell1") as EllipseBlock;
+  assert.equal(ell1.type, "ellipse");
+  assert.equal(ell1.borderWidth, 1.5);
+  assert.equal(ell1.borderColor, "#112233");
+  assert.equal(ell1.color, "");
+  assert.equal(ell1.opacity, 0.5);
+
+  const line1 = pages[0]!.blocks.find((b) => b.name === "p1-line1") as LineBlock;
+  assert.equal(line1.type, "line");
+  assert.equal(line1.color, "#ff0000");
+  assert.equal(line1.opacity, 0.75);
+  assert.equal(line1.readOnly, true);
+
+  const qr1 = pages[0]!.blocks.find((b) => b.name === "p1-qr1") as QrcodeBlock;
+  assert.equal(qr1.type, "qrcode");
+  assert.equal(qr1.content, "https://pdfme.com/");
+  assert.equal(qr1.backgroundColor, "#ffffff");
+  assert.equal(qr1.barColor, "#000000");
+
+  const customQr = pages[1]!.blocks.find((b) => b.name === "custom-qr") as QrcodeBlock;
+  assert.equal(customQr.content, "https://langdock.com");
+  assert.equal(customQr.backgroundColor, "#ffffff");
+  assert.equal(customQr.barColor, "#112233");
+  assert.equal(customQr.opacity, 0.95);
+});
+
+test("move, resize, set_style, set_text, and delete_block work on rectangle, ellipse, line, and qrcode blocks", () => {
+  const seed = applyOps(
+    makePages(),
+    [
+      { op: "add_block", page: 1, type: "rectangle", name: "r1", x: 10, y: 120, width: 50, height: 20 },
+      { op: "add_block", page: 1, type: "ellipse", name: "e1", x: 70, y: 120, width: 30, height: 30 },
+      { op: "add_block", page: 1, type: "line", name: "l1", x: 10, y: 160, width: 100, height: 1 },
+      { op: "add_block", page: 1, type: "qrcode", name: "q1", x: 120, y: 120, width: 25, height: 25, text: "v1" },
+    ],
+    [],
+    FONTS,
+  ).pages;
+
+  const { pages, results } = applyOps(
+    seed,
+    [
+      { op: "move", block: "r1", dx: 5, dy: -10 },
+      { op: "move", block: "e1", x: 80, y: 130 },
+      { op: "move", block: "l1", dx: 10 },
+      { op: "move", block: "q1", y: 150 },
+      { op: "resize", block: "r1", width: 70, height: 35 },
+      { op: "resize", block: "e1", width: 45 },
+      { op: "resize", block: "l1", width: 150, height: 2 },
+      { op: "resize", block: "q1", width: 32, height: 32 },
+      {
+        op: "set_style",
+        block: "r1",
+        style: { borderWidth: 0, borderColor: "", color: "#abc", radius: 3, opacity: 0.6 },
+      },
+      {
+        op: "set_style",
+        block: "e1",
+        style: { borderWidth: 2.5, borderColor: "#222", color: "#fed", opacity: 0.9 },
+      },
+      { op: "set_style", block: "l1", style: { color: "#08f", opacity: 0.4 } },
+      { op: "set_style", block: "q1", style: { backgroundColor: "#faf", barColor: "#012", opacity: 0.85 } },
+      { op: "set_text", block: "q1", text: "https://example.org/updated" },
+      { op: "delete_block", block: "l1" },
+    ],
+    [],
+    FONTS,
+  );
+
+  assert.ok(results.every((r) => r.ok), JSON.stringify(results));
+
+  const r1 = pages[0]!.blocks.find((b) => b.name === "r1") as RectangleBlock;
+  assert.deepEqual(r1.position, { x: 15, y: 110 });
+  assert.equal(r1.width, 70);
+  assert.equal(r1.height, 35);
+  assert.equal(r1.borderWidth, 0);
+  assert.equal(r1.borderColor, "");
+  assert.equal(r1.color, "#aabbcc");
+  assert.equal(r1.radius, 3);
+  assert.equal(r1.opacity, 0.6);
+
+  const e1 = pages[0]!.blocks.find((b) => b.name === "e1") as EllipseBlock;
+  assert.deepEqual(e1.position, { x: 80, y: 130 });
+  assert.equal(e1.width, 45);
+  assert.equal(e1.height, 30);
+  assert.equal(e1.borderWidth, 2.5);
+  assert.equal(e1.borderColor, "#222222");
+  assert.equal(e1.color, "#ffeedd");
+  assert.equal(e1.opacity, 0.9);
+
+  assert.equal(pages[0]!.blocks.find((b) => b.name === "l1"), undefined);
+
+  const q1 = pages[0]!.blocks.find((b) => b.name === "q1") as QrcodeBlock;
+  assert.deepEqual(q1.position, { x: 120, y: 150 });
+  assert.equal(q1.width, 32);
+  assert.equal(q1.height, 32);
+  assert.equal(q1.backgroundColor, "#ffaaff");
+  assert.equal(q1.barColor, "#001122");
+  assert.equal(q1.opacity, 0.85);
+  assert.equal(q1.content, "https://example.org/updated");
+
+  // Deleting an already-deleted shape block fails cleanly
+  const afterDelete = applyOps(pages, [{ op: "delete_block", block: "l1" }], [], FONTS);
+  assert.equal(afterDelete.results[0]!.ok, false);
+  assert.match(afterDelete.results[0]!.message!, /Unknown block "l1"/);
+});
+
+test("validation rejects mismatched style properties, invalid values, and wrong op types on shapes/qrcode", () => {
+  const seed = applyOps(
+    makePages(),
+    [
+      { op: "add_block", page: 1, type: "rectangle", name: "r1", x: 10, y: 120, width: 50, height: 20 },
+      { op: "add_block", page: 1, type: "ellipse", name: "e1", x: 70, y: 120, width: 30, height: 30 },
+      { op: "add_block", page: 1, type: "line", name: "l1", x: 10, y: 160, width: 100, height: 1 },
+      { op: "add_block", page: 1, type: "qrcode", name: "q1", x: 120, y: 120, width: 25, height: 25 },
+    ],
+    [{ dataUrl: VALID_PNG_URL }],
+    FONTS,
+  ).pages;
+
+  const { results } = applyOps(
+    seed,
+    [
+      // Wrong block type for set_text / set_image
+      { op: "set_text", block: "r1", text: "nope" },
+      { op: "set_text", block: "e1", text: "nope" },
+      { op: "set_text", block: "l1", text: "nope" },
+      { op: "set_image", block: "r1", image: 0 },
+      { op: "set_image", block: "q1", image: 0 },
+      // Style property mismatches across block types
+      { op: "set_style", block: "r1", style: { fontSize: 12 } },
+      { op: "set_style", block: "e1", style: { barColor: "#000" } },
+      { op: "set_style", block: "l1", style: { borderWidth: 2 } },
+      { op: "set_style", block: "q1", style: { color: "#111" } },
+      { op: "set_style", block: "p1-t1", style: { borderColor: "#000" } },
+      // Invalid style values
+      { op: "set_style", block: "r1", style: { borderWidth: -1 } },
+      { op: "set_style", block: "r1", style: { radius: -2 } },
+      { op: "set_style", block: "r1", style: { borderColor: "not-hex" } },
+      { op: "set_style", block: "e1", style: { color: "rgb(0,0,0)" } },
+      { op: "set_style", block: "l1", style: { color: "" } },
+      { op: "set_style", block: "q1", style: { backgroundColor: "" } },
+      { op: "set_style", block: "q1", style: { barColor: "#12345" } },
+      // Invalid add_block style / bounds for shape & qrcode
+      { op: "add_block", page: 1, type: "line", x: 10, y: 10, width: 40, height: 1, style: { borderWidth: 1 } },
+      { op: "add_block", page: 1, type: "qrcode", x: 300, y: 10, width: 30, height: 30 },
+      { op: "add_block", page: 1, type: "rectangle", x: 10, y: 10, width: 0, height: 10 },
+      // Move / resize rejections on shapes/qrcode
+      { op: "move", block: "r1", x: 250 },
+      { op: "resize", block: "q1", height: 0 },
+    ],
+    [{ dataUrl: VALID_PNG_URL }],
+    FONTS,
+  );
+
+  assert.equal(results.length, 22);
+  for (const r of results) {
+    assert.equal(r.ok, false, `expected op ${r.index} (${r.op}) to fail, but it succeeded`);
+    assert.ok(r.message && r.message.length > 0);
+  }
 });
