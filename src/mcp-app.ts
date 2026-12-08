@@ -140,12 +140,6 @@ function applyLayout() {
   }
   designRoot.dataset.mode = mode;
   designRoot.dataset.narrow = width < 900 ? "1" : "0";
-  const label = mode === "fullscreen" ? "Leave full screen" : "Full screen";
-  for (const id of ["maximize-btn", "design-maximize-btn"]) {
-    const btn = document.getElementById(id)!;
-    btn.title = label;
-    btn.setAttribute("aria-label", label);
-  }
 }
 
 function setMode(next: Mode) {
@@ -578,20 +572,8 @@ document.getElementById("viewport")!.addEventListener("pointerdown", () => {
   propsOpen = false;
   syncDrawerState();
 }, true);
-document.getElementById("maximize-btn")!.addEventListener("click", () => {
-  void app
-    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
-    .then((result) => setMode(result.mode))
-    .catch(() => setStatus("Host did not allow full screen"));
-});
 document.getElementById("theme-btn")!.addEventListener("click", toggleTheme);
 document.getElementById("design-theme-btn")!.addEventListener("click", toggleTheme);
-document.getElementById("design-maximize-btn")!.addEventListener("click", () => {
-  void app
-    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
-    .then((result) => setMode(result.mode))
-    .catch(() => document.getElementById("design-status")!.replaceChildren("Host did not allow full screen"));
-});
 // The overlay editor listens for keys on window (V, E, T, Ctrl+Z…). While the
 // Designer is up they must not reach it; pdfme itself listens on document.
 document.addEventListener("keydown", (event) => {
