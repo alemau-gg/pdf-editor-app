@@ -2,6 +2,7 @@ import type { Font, Template } from "@pdfme/common";
 import { image, text } from "@pdfme/schemas";
 import { Designer } from "@pdfme/ui";
 import { canonical, describeAssetChanges } from "./asset-context.ts";
+import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
 import type { AssetDoc, AssetPage, Block } from "./asset/types.ts";
 import { toPngDataUrl } from "./pdf-render.ts";
 
@@ -147,6 +148,9 @@ export class AssetEditor {
   private sidebarOpen = false;
   private rightSidebarWidth = 360;
   private lastStageWidth = 0;
+  private clipboard: Block | null = null;
+  private pendingImagePosition: { x: number; y: number; pageIndex: number } | undefined;
+  private selectToken = 0;
 
   constructor(
     private readonly root: HTMLElement,
@@ -155,7 +159,11 @@ export class AssetEditor {
     this.stage = this.el("design-stage");
     this.statusEl = this.el("design-status");
     this.el("design-add-text").addEventListener("click", () => this.addText());
-    this.el("design-add-image").addEventListener("click", () => this.el<HTMLInputElement>("design-image-file").click());
+    this.el("design-add-image").addEventListener("click", () => {
+      this.pendingImagePosition = undefined;
+      this.el<HTMLInputElement>("design-image-file").click();
+    });
+    this.stage.addEventListener("contextmenu", (event) => this.onContextMenu(event));
     this.el<HTMLInputElement>("design-image-file").addEventListener("change", (event) => {
       const input = event.target as HTMLInputElement;
       const file = input.files?.[0];
@@ -208,6 +216,9 @@ export class AssetEditor {
   }
 
   private teardown() {
+    closeContextMenu();
+    this.pendingImagePosition = undefined;
+    this.selectToken++;
     window.clearInterval(this.poll);
     window.clearTimeout(this.timer);
     this.poll = this.timer = undefined;
@@ -302,14 +313,31 @@ export class AssetEditor {
   }
 
   /** Push pages into the Designer without it counting as a user edit. */
-  private show(pages: AssetPage[]) {
+  private show(pages: AssetPage[], page = this.designer?.getPageCursor() ?? 0) {
     if (!this.designer) return;
     this.applying = true;
     try {
-      this.designer.updateTemplate(this.template(pages), { page: this.designer.getPageCursor() });
+      this.designer.updateTemplate(this.template(pages), { page });
     } finally {
       this.applying = false;
     }
+  }
+
+  /**
+   * updateTemplate() runs an async React update inside pdfme before mounting the new
+   * block elements. Poll across animation frames until the block is selected.
+   */
+  private selectAfterUpdate(name: string, pageIndex: number) {
+    const token = ++this.selectToken;
+    let remaining = 30;
+    const step = () => {
+      if (!this.designer || this.selectToken !== token || remaining-- <= 0) return;
+      const selected = this.designer.getSelectedSchemas();
+      if (selected.length === 1 && selected[0]!.name === name && selected[0]!.pageIndex === pageIndex) return;
+      this.designer.selectSchemas(name, { pageIndex, scroll: false });
+      window.requestAnimationFrame(step);
+    };
+    window.requestAnimationFrame(step);
   }
 
   // ---- history (undo / redo) ----
@@ -341,14 +369,37 @@ export class AssetEditor {
 
   private onKey(event: KeyboardEvent) {
     if (!this.designer || this.root.hidden) return;
-    const target = event.target as HTMLElement | null;
-    if (target?.isContentEditable || target?.matches("input, textarea, select")) return;
+    if (isTextInputTarget(event.target) || isTextInputTarget(document.activeElement)) return;
     if (!(event.ctrlKey || event.metaKey)) return;
     const key = event.key.toLowerCase();
-    if (key !== "z" && key !== "y") return;
-    event.preventDefault();
-    event.stopPropagation();
-    this.step(key === "y" || event.shiftKey ? 1 : -1);
+    if (key === "z" || key === "y") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.step(key === "y" || event.shiftKey ? 1 : -1);
+      return;
+    }
+    if (key === "c") {
+      const sel = this.selectedBlock();
+      if (!sel) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.copyBlock(sel.pageIndex, sel.block.name);
+      return;
+    }
+    if (key === "d") {
+      const sel = this.selectedBlock();
+      if (!sel) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.duplicateBlock(sel.pageIndex, sel.block.name);
+      return;
+    }
+    if (key === "v") {
+      if (!this.clipboard) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.pasteBlock();
+    }
   }
 
   // ---- user edits -> server ----
@@ -530,20 +581,29 @@ export class AssetEditor {
     return { x: 20 + (added % 6) * 6, y: 20 + (added % 6) * 6 };
   }
 
-  private addBlock(build: (name: string, position: { x: number; y: number }) => Block) {
+  private addBlock(
+    build: (name: string, position: { x: number; y: number }) => Block,
+    target?: { x: number; y: number; pageIndex: number },
+  ) {
     if (!this.designer) return;
-    const pageIndex = this.designer.getPageCursor();
-    const block = build(this.nextName(pageIndex + 1), this.nextPosition(pageIndex));
+    const pageIndex = target?.pageIndex ?? this.designer.getPageCursor();
     const pages = this.pagesOf(this.designer.getTemplate());
-    pages[pageIndex] = { ...pages[pageIndex]!, blocks: [...pages[pageIndex]!.blocks, block] };
+    const page = pages[pageIndex];
+    if (!page) return;
+    const raw = build(this.nextName(pageIndex + 1), target ? { x: target.x, y: target.y } : this.nextPosition(pageIndex));
+    const position = target
+      ? clampPosition(target.x - raw.width / 2, target.y - raw.height / 2, raw.width, raw.height, page)
+      : clampPosition(raw.position.x, raw.position.y, raw.width, raw.height, page);
+    const block = { ...raw, position } as Block;
+    pages[pageIndex] = { ...page, blocks: [...page.blocks, block] };
     this.local = pages;
     this.record();
-    this.show(pages);
-    this.designer.selectSchemas(block.name, { pageIndex });
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(block.name, pageIndex);
     this.changed();
   }
 
-  private addText() {
+  private addText(at?: { x: number; y: number; pageIndex: number }) {
     this.addBlock(
       (name, position) =>
         ({
@@ -560,15 +620,284 @@ export class AssetEditor {
           alignment: "left",
           verticalAlignment: "top",
         }) as Block,
+      at,
     );
   }
 
   private async addImage(file: File) {
+    const at = this.pendingImagePosition;
+    this.pendingImagePosition = undefined;
     const content = await toPngDataUrl(file, MAX_IMAGE_SIDE);
     const size = await imageSize(content);
     const width = NEW_IMAGE_WIDTH_MM;
     const height = Math.round((width * size.height) / Math.max(1, size.width) * 10) / 10;
-    this.addBlock((name, position) => ({ ...structuredClone(image.propPanel.defaultSchema), name, position, width, height, content }) as Block);
+    this.addBlock((name, position) => ({ ...structuredClone(image.propPanel.defaultSchema), name, position, width, height, content }) as Block, at);
+  }
+
+  // ---- context menu & block actions ----
+
+  private selectedBlock(): { pageIndex: number; block: Block } | undefined {
+    if (!this.designer) return undefined;
+    const selected = this.designer.getSelectedSchemas();
+    if (selected.length === 0) return undefined;
+    const first = selected[0]!;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const block = pages[first.pageIndex]?.blocks.find((item) => item.name === first.name);
+    return block ? { pageIndex: first.pageIndex, block } : undefined;
+  }
+
+  private openSidebar(pageIndex?: number, name?: string) {
+    if (!this.designer) return;
+    this.sidebarOpen = true;
+    this.designer.updateOptions({ sidebarOpen: true });
+    if (name !== undefined && pageIndex !== undefined) {
+      this.designer.selectSchemas(name, { pageIndex, scroll: false });
+    }
+  }
+
+  private copyBlock(pageIndex: number, name: string) {
+    if (!this.designer) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const block = pages[pageIndex]?.blocks.find((item) => item.name === name);
+    if (!block) return;
+    this.clipboard = structuredClone(block);
+    this.setStatus("Copied");
+  }
+
+  private duplicateBlock(pageIndex: number, name: string) {
+    if (!this.designer) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    const block = page?.blocks.find((item) => item.name === name);
+    if (!page || !block) return;
+    const position = clampPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page);
+    const copy = { ...structuredClone(block), name: this.nextName(pageIndex + 1), position } as Block;
+    pages[pageIndex] = { ...page, blocks: [...page.blocks, copy] };
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(copy.name, pageIndex);
+    this.changed();
+  }
+
+  private pasteBlock(target?: { pageIndex: number; x?: number; y?: number }) {
+    if (!this.designer || !this.clipboard) return;
+    const pageIndex = target?.pageIndex ?? this.designer.getPageCursor();
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    if (!page) return;
+    const base = structuredClone(this.clipboard);
+    const rawX = target?.x !== undefined ? target.x - base.width / 2 : base.position.x + 8;
+    const rawY = target?.y !== undefined ? target.y - base.height / 2 : base.position.y + 8;
+    const position = clampPosition(rawX, rawY, base.width, base.height, page);
+    const pasted = { ...base, name: this.nextName(pageIndex + 1), position } as Block;
+    pages[pageIndex] = { ...page, blocks: [...page.blocks, pasted] };
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(pasted.name, pageIndex);
+    this.changed();
+  }
+
+  private moveBlockLayer(pageIndex: number, name: string, direction: "front" | "forward" | "backward" | "back") {
+    if (!this.designer) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    if (!page) return;
+    const blocks = [...page.blocks];
+    const index = blocks.findIndex((item) => item.name === name);
+    if (index < 0) return;
+    const targetIndex =
+      direction === "front"
+        ? blocks.length - 1
+        : direction === "back"
+          ? 0
+          : direction === "forward"
+            ? Math.min(blocks.length - 1, index + 1)
+            : Math.max(0, index - 1);
+    if (targetIndex === index) return;
+    const [item] = blocks.splice(index, 1);
+    blocks.splice(targetIndex, 0, item!);
+    pages[pageIndex] = { ...page, blocks };
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(name, pageIndex);
+    this.changed();
+  }
+
+  private centerBlockHorizontally(pageIndex: number, name: string) {
+    if (!this.designer) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    if (!page) return;
+    const index = page.blocks.findIndex((item) => item.name === name);
+    if (index < 0) return;
+    const block = page.blocks[index]!;
+    const nextX = roundMm(Math.max(0, (page.width - block.width) / 2));
+    const blocks = [...page.blocks];
+    blocks[index] = { ...block, position: { ...block.position, x: nextX } } as Block;
+    pages[pageIndex] = { ...page, blocks };
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(name, pageIndex);
+    this.changed();
+  }
+
+  private deleteBlock(pageIndex: number, name: string) {
+    if (!this.designer) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    if (!page) return;
+    const blocks = page.blocks.filter((item) => item.name !== name);
+    if (blocks.length === page.blocks.length) return;
+    pages[pageIndex] = { ...page, blocks };
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.changed();
+  }
+
+  private resolveCanvasHit(event: MouseEvent): {
+    pageIndex: number;
+    mmX?: number;
+    mmY?: number;
+    block?: Block;
+    blockIndex: number;
+  } | null {
+    if (!this.designer) return null;
+    const target = event.target as HTMLElement | null;
+    if (isTextInputTarget(target) || isTextInputTarget(document.activeElement)) return null;
+    if (
+      target?.closest(
+        ".pdfme-ui-control-bar, .pdfme-designer-delete-button, .ant-popover, .ant-modal, .ant-select-dropdown, .ant-dropdown, .ctx-menu",
+      )
+    ) {
+      return null;
+    }
+    const canvas = target?.closest(".pdfme-designer-canvas");
+    if (!canvas) return null;
+    const paperRoot = Array.from(canvas.children).find(
+      (node): node is HTMLElement =>
+        node instanceof HTMLElement &&
+        !node.classList.contains("pdfme-selecto") &&
+        (node.style.transformOrigin === "left top" ||
+          node.style.transformOrigin === "top left" ||
+          node.style.transform.startsWith("scale(")),
+    );
+    const pages = this.pagesOf(this.designer.getTemplate());
+    if (!paperRoot) {
+      return { pageIndex: this.designer.getPageCursor(), blockIndex: -1 };
+    }
+    const pageDivs = Array.from(paperRoot.children).filter((node): node is HTMLElement => node instanceof HTMLElement);
+    for (let pageIndex = 0; pageIndex < Math.min(pageDivs.length, pages.length); pageIndex++) {
+      const rect = pageDivs[pageIndex]!.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+        continue;
+      }
+      const page = pages[pageIndex]!;
+      const mmX = roundMm(((event.clientX - rect.left) / Math.max(1, rect.width)) * page.width);
+      const mmY = roundMm(((event.clientY - rect.top) / Math.max(1, rect.height)) * page.height);
+      const onMoveable = Boolean(target?.closest(".moveable-control-box, .moveable-area"));
+      if (onMoveable) {
+        const active = this.selectedBlock();
+        if (active && active.pageIndex === pageIndex) {
+          const idx = page.blocks.findIndex((b) => b.name === active.block.name);
+          if (idx >= 0) return { pageIndex, mmX, mmY, block: page.blocks[idx]!, blockIndex: idx };
+        }
+      }
+      for (let i = page.blocks.length - 1; i >= 0; i--) {
+        const block = page.blocks[i]!;
+        if (pointInBlock(mmX, mmY, block)) {
+          return { pageIndex, mmX, mmY, block, blockIndex: i };
+        }
+      }
+      return { pageIndex, mmX, mmY, blockIndex: -1 };
+    }
+    return { pageIndex: this.designer.getPageCursor(), blockIndex: -1 };
+  }
+
+  private onContextMenu(event: MouseEvent) {
+    if (!this.designer) return;
+    const hit = this.resolveCanvasHit(event);
+    if (!hit) return;
+    event.preventDefault();
+
+    const mod = modKeyLabel();
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[hit.pageIndex];
+    if (!page) return;
+
+    if (hit.block) {
+      const block = hit.block;
+      const selected = this.designer.getSelectedSchemas();
+      if (selected.length !== 1 || selected[0]!.name !== block.name || selected[0]!.pageIndex !== hit.pageIndex) {
+        this.designer.selectSchemas(block.name, { pageIndex: hit.pageIndex, scroll: false });
+      }
+      const isTop = hit.blockIndex >= page.blocks.length - 1;
+      const isBottom = hit.blockIndex <= 0;
+      const kind = block.type === "image" ? "Image" : block.type === "text" ? "Text" : "Block";
+      const items: ContextMenuItem[] = [
+        { kind: "label", text: `${kind} · ${block.name}` },
+        { kind: "item", id: "copy", label: "Copy", shortcut: `${mod}C`, action: () => this.copyBlock(hit.pageIndex, block.name) },
+        { kind: "item", id: "duplicate", label: "Duplicate", shortcut: `${mod}D`, action: () => this.duplicateBlock(hit.pageIndex, block.name) },
+      ];
+      if (this.clipboard) {
+        items.push({
+          kind: "item",
+          id: "paste",
+          label: "Paste here",
+          shortcut: `${mod}V`,
+          action: () => this.pasteBlock({ pageIndex: hit.pageIndex, x: hit.mmX, y: hit.mmY }),
+        });
+      }
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "bring-front", label: "Bring to front", disabled: isTop, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "front") },
+        { kind: "item", id: "bring-forward", label: "Bring forward", disabled: isTop, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "forward") },
+        { kind: "item", id: "send-backward", label: "Send backward", disabled: isBottom, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "backward") },
+        { kind: "item", id: "send-back", label: "Send to back", disabled: isBottom, action: () => this.moveBlockLayer(hit.pageIndex, block.name, "back") },
+        { kind: "item", id: "center-h", label: "Center horizontally", action: () => this.centerBlockHorizontally(hit.pageIndex, block.name) },
+        { kind: "separator" },
+        { kind: "item", id: "props", label: "Block settings", primary: true, action: () => this.openSidebar(hit.pageIndex, block.name) },
+        { kind: "item", id: "delete", label: "Delete", shortcut: "Del", danger: true, action: () => this.deleteBlock(hit.pageIndex, block.name) },
+      );
+      showContextMenu(event.clientX, event.clientY, items);
+      return;
+    }
+
+    if (this.designer.getSelectedSchemas().length > 0) {
+      this.designer.selectSchemas([], { pageIndex: hit.pageIndex, scroll: false });
+    }
+    const at = hit.mmX !== undefined && hit.mmY !== undefined ? { x: hit.mmX, y: hit.mmY, pageIndex: hit.pageIndex } : undefined;
+    const items: ContextMenuItem[] = [
+      { kind: "label", text: `Page ${hit.pageIndex + 1}` },
+      { kind: "item", id: "add-text", label: at ? "Add text here" : "Add text", action: () => this.addText(at) },
+      {
+        kind: "item",
+        id: "add-image",
+        label: at ? "Add image here…" : "Add image…",
+        action: () => {
+          this.pendingImagePosition = at;
+          this.el<HTMLInputElement>("design-image-file").click();
+        },
+      },
+    ];
+    if (this.clipboard) {
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "paste", label: "Paste here", shortcut: `${mod}V`, action: () => this.pasteBlock(at ?? { pageIndex: hit.pageIndex }) },
+      );
+    }
+    items.push(
+      { kind: "separator" },
+      { kind: "item", id: "undo", label: "Undo", shortcut: `${mod}Z`, disabled: this.cursor <= 0, action: () => this.step(-1) },
+      { kind: "item", id: "redo", label: "Redo", shortcut: `${mod}⇧Z`, disabled: this.cursor >= this.history.length - 1, action: () => this.step(1) },
+      { kind: "separator" },
+      { kind: "item", id: "props", label: "Properties", action: () => this.openSidebar() },
+    );
+    showContextMenu(event.clientX, event.clientY, items);
   }
 
   // ---- download ----
@@ -650,4 +979,34 @@ export function withUniqueNames(pages: AssetPage[], known: Set<string>): { pages
     }),
   }));
   return { pages: renamed ? out : pages, renamed };
+}
+
+function roundMm(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function clampPosition(x: number, y: number, width: number, height: number, page: AssetPage): { x: number; y: number } {
+  const maxX = Math.max(0, page.width - width);
+  const maxY = Math.max(0, page.height - height);
+  return {
+    x: roundMm(Math.max(0, Math.min(x, maxX))),
+    y: roundMm(Math.max(0, Math.min(y, maxY))),
+  };
+}
+
+function pointInBlock(mmX: number, mmY: number, block: Block): boolean {
+  const cx = block.position.x + block.width / 2;
+  const cy = block.position.y + block.height / 2;
+  let dx = mmX - cx;
+  let dy = mmY - cy;
+  if (block.rotate) {
+    const rad = (-block.rotate * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const rx = dx * cos - dy * sin;
+    const ry = dx * sin + dy * cos;
+    dx = rx;
+    dy = ry;
+  }
+  return Math.abs(dx) <= block.width / 2 && Math.abs(dy) <= block.height / 2;
 }

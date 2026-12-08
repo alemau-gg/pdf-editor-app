@@ -1,4 +1,5 @@
 import { cssColorToHex } from "./color.ts";
+import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
 import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
 import { requestSignature } from "./signature.ts";
@@ -41,10 +42,13 @@ export class PdfEditor {
   onAction: ((action: DocAction) => void) | null = null;
   /** Fires whenever the properties panel updates for the active selection/page. */
   onSelectionChange: ((selected: Component | undefined, pageIndex: number) => void) | null = null;
+  /** Opens the properties panel/drawer when requested from a context menu. */
+  onOpenProps: (() => void) | null = null;
   /** Whether plain wheel/trackpad scroll pans the canvas (off for inline cards). */
   wheelPans = true;
 
   private source: PdfSource | null = null;
+  private clipboard: Component | null = null;
   private textItems = new Map<string, TextItem[]>();
   private sharpenTimer: number | undefined;
   private history: PdfDoc[] = [];
@@ -68,6 +72,7 @@ export class PdfEditor {
   }
 
   setDoc(doc: PdfDoc, status = "Loaded") {
+    closeContextMenu();
     this.finishTextEdit();
     this.drag = null;
     this.el("viewport").classList.remove("panning");
@@ -88,6 +93,7 @@ export class PdfEditor {
     this.textItems.clear();
     this.source = bytes ? await PdfSource.load(bytes) : null;
     this.render();
+    if (this.source) void this.ensureTextItems();
   }
 
   getDoc(): PdfDoc {
@@ -182,6 +188,7 @@ export class PdfEditor {
       },
       { passive: false },
     );
+    viewport.addEventListener("contextmenu", (event) => void this.onContextMenu(event));
     viewport.addEventListener("dblclick", (event) => this.onDoubleClick(event));
     viewport.addEventListener("dragover", (event) => event.preventDefault());
     viewport.addEventListener("drop", (event) => void this.onDrop(event));
@@ -308,7 +315,7 @@ export class PdfEditor {
     this.renderLayers();
     this.renderProps();
     this.scheduleSharpen();
-    if (this.tool === "edittext") void this.ensureTextItems();
+    void this.ensureTextItems();
   }
 
   private applyTransform() {
@@ -384,7 +391,7 @@ export class PdfEditor {
     this.renderStatus();
     this.renderLayers();
     this.renderProps();
-    if (this.tool === "edittext") void this.ensureTextItems();
+    void this.ensureTextItems();
   }
 
   /** Topmost layer under a page point. Thin layers (highlights on a zoomed-out
@@ -404,6 +411,10 @@ export class PdfEditor {
   }
 
   private onPointerDown(event: PointerEvent) {
+    if (event.button === 2) {
+      if (this.editing && !(event.target as HTMLElement).closest(".el.editing")) this.finishTextEdit();
+      return;
+    }
     if (this.editing) {
       const target = event.target as HTMLElement;
       if (!target.closest(".el.editing")) this.finishTextEdit();
@@ -763,6 +774,222 @@ export class PdfEditor {
     this.commit(direction > 0 ? "Brought forward" : "Sent back");
   }
 
+  private moveLayerTo(where: "front" | "back") {
+    const page = this.current();
+    const index = page.components.findIndex((component) => component.id === this.selectedId);
+    if (index < 0) return;
+    if (where === "front" && index >= page.components.length - 1) return;
+    if (where === "back" && index <= 0) return;
+    const [item] = page.components.splice(index, 1);
+    if (where === "front") page.components.push(item!);
+    else page.components.unshift(item!);
+    this.commit(where === "front" ? "Brought to front" : "Sent to back");
+  }
+
+  private centerHorizontally() {
+    const selected = this.selected();
+    if (!selected) return;
+    const page = this.current();
+    this.mutateSelected({ x: Math.round((page.width - selected.width) / 2) }, "Centered horizontally");
+  }
+
+  private copySelected() {
+    const selected = this.selected();
+    if (!selected) return;
+    const { replaces: _replaces, coverFor: _coverFor, ...rest } = structuredClone(selected);
+    this.clipboard = rest;
+    this.status = "Copied";
+    this.renderStatus();
+  }
+
+  private pasteAt(x?: number, y?: number) {
+    if (!this.clipboard) return;
+    const page = this.current();
+    const base = structuredClone(this.clipboard);
+    const targetX = x != null ? snap(x - base.width / 2, true) : base.x + 16;
+    const targetY = y != null ? snap(y - base.height / 2, true) : base.y + 16;
+    const pasted = clampComponent(
+      {
+        ...base,
+        id: uid(base.type),
+        x: targetX,
+        y: targetY,
+        name: base.name.endsWith(" copy") ? base.name : `${base.name} copy`,
+      },
+      page,
+    );
+    page.components.push(pasted);
+    this.selectedId = pasted.id;
+    this.commit("Pasted");
+  }
+
+  private async onContextMenu(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    if (isTextInputTarget(target) || (this.editing && target?.closest(".el.editing"))) return;
+    event.preventDefault();
+    if (this.editing) this.finishTextEdit();
+
+    const point = this.clientToPage(event);
+    this.focusPage(point.pageIndex);
+    const page = this.current();
+    const mod = modKeyLabel();
+    const hit = this.hit(point.x, point.y);
+
+    if (hit) {
+      if (hit.id !== this.selectedId) {
+        this.selectedId = hit.id;
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+      }
+      const index = page.components.findIndex((c) => c.id === hit.id);
+      const isTop = index >= page.components.length - 1;
+      const isBottom = index <= 0;
+      const kind = hit.role ?? hit.type;
+      const kindLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
+      const items: ContextMenuItem[] = [{ kind: "label", text: kindLabel }];
+      if (hit.type === "text") {
+        items.push({ kind: "item", id: "edit-text", label: "Edit text", primary: true, shortcut: "Enter", action: () => this.startTextEdit() });
+      } else if (hit.type === "image" && hit.role === "signature") {
+        items.push({ kind: "item", id: "replace-signature", label: "Replace signature…", primary: true, action: () => void this.placeSignature(hit.x, hit.y, hit.id) });
+      } else if (hit.type === "image") {
+        items.push({
+          kind: "item",
+          id: "replace-image",
+          label: "Replace image…",
+          primary: true,
+          action: () => {
+            this.pendingImageId = hit.id;
+            this.el<HTMLInputElement>("file").click();
+          },
+        });
+      }
+      if (items.length > 1) items.push({ kind: "separator" });
+      items.push(
+        { kind: "item", id: "copy", label: "Copy", shortcut: `${mod}C`, action: () => this.copySelected() },
+        { kind: "item", id: "duplicate", label: "Duplicate", shortcut: `${mod}D`, action: () => this.duplicate() },
+      );
+      if (this.clipboard) {
+        items.push({ kind: "item", id: "paste", label: "Paste here", shortcut: `${mod}V`, action: () => this.pasteAt(point.x, point.y) });
+      }
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "bring-front", label: "Bring to front", disabled: isTop, action: () => this.moveLayerTo("front") },
+        { kind: "item", id: "bring-forward", label: "Bring forward", disabled: isTop, action: () => this.nudgeLayer(1) },
+        { kind: "item", id: "send-backward", label: "Send backward", disabled: isBottom, action: () => this.nudgeLayer(-1) },
+        { kind: "item", id: "send-back", label: "Send to back", disabled: isBottom, action: () => this.moveLayerTo("back") },
+        { kind: "item", id: "center-h", label: "Center horizontally", action: () => this.centerHorizontally() },
+        { kind: "separator" },
+        { kind: "item", id: "props", label: "Properties", action: () => this.onOpenProps?.() },
+        { kind: "item", id: "delete", label: "Delete", shortcut: "Del", danger: true, action: () => this.removeSelected() },
+      );
+      showContextMenu(event.clientX, event.clientY, items);
+      return;
+    }
+
+    await this.ensureTextItems(page);
+    const textItem = this.hitText(point.x, point.y);
+    if (this.selectedId) {
+      this.selectedId = null;
+      this.renderOverlay();
+      this.renderLayers();
+      this.renderProps();
+    }
+
+    if (textItem) {
+      const items: ContextMenuItem[] = [
+        { kind: "label", text: "PDF text" },
+        { kind: "item", id: "edit-pdf-text", label: "Edit this text", primary: true, action: () => this.editExistingText(textItem) },
+        {
+          kind: "item",
+          id: "highlight-pdf-text",
+          label: "Highlight this text",
+          action: () => {
+            const hl = clampComponent(
+              {
+                ...defaultComponent("highlight", textItem.x - 2, textItem.y - 1),
+                name: `Highlight: ${textItem.text.slice(0, 18)}`,
+                width: Math.max(8, textItem.width + 4),
+                height: Math.max(8, textItem.height + 2),
+              },
+              page,
+            );
+            page.components.push(hl);
+            this.selectedId = hl.id;
+            this.commit("Highlighted text");
+          },
+        },
+        {
+          kind: "item",
+          id: "whiteout-pdf-text",
+          label: "Whiteout this text",
+          action: () => {
+            const wo = clampComponent(
+              {
+                ...defaultComponent("whiteout", textItem.x - 1.5, textItem.y - 1.5),
+                name: `Cover: ${textItem.text.slice(0, 18)}`,
+                width: Math.max(8, textItem.width + 3),
+                height: Math.max(8, textItem.height + 3),
+                background: page.background || "#ffffff",
+              },
+              page,
+            );
+            page.components.push(wo);
+            this.selectedId = wo.id;
+            this.commit("Covered text");
+          },
+        },
+        { kind: "separator" },
+        {
+          kind: "item",
+          id: "copy-pdf-text",
+          label: "Copy text",
+          action: () => {
+            void navigator.clipboard?.writeText(textItem.text).catch(() => undefined);
+            this.status = "Copied PDF text";
+            this.renderStatus();
+          },
+        },
+      ];
+      if (this.clipboard) {
+        items.push({ kind: "item", id: "paste", label: "Paste here", shortcut: `${mod}V`, action: () => this.pasteAt(point.x, point.y) });
+      }
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "page-props", label: "Page & document…", action: () => this.onOpenProps?.() },
+      );
+      showContextMenu(event.clientX, event.clientY, items);
+      return;
+    }
+
+    const items: ContextMenuItem[] = [
+      { kind: "label", text: `Page ${this.pageIndex + 1}` },
+      { kind: "item", id: "add-text", label: "Add text here", action: () => this.placeComponent("text", point.x, point.y) },
+      { kind: "item", id: "add-image", label: "Add image here…", action: () => this.placeComponent("image", point.x, point.y) },
+      { kind: "item", id: "add-sign", label: "Add signature here…", action: () => void this.placeSignature(point.x, point.y) },
+      { kind: "item", id: "add-highlight", label: "Add highlight here", action: () => this.placeComponent("highlight", point.x, point.y) },
+      { kind: "item", id: "add-whiteout", label: "Add whiteout here", action: () => this.placeComponent("whiteout", point.x, point.y) },
+      { kind: "item", id: "add-rect", label: "Add rectangle here", action: () => this.placeComponent("rect", point.x, point.y) },
+    ];
+    if (this.clipboard) {
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "paste", label: "Paste here", shortcut: `${mod}V`, action: () => this.pasteAt(point.x, point.y) },
+      );
+    }
+    items.push(
+      { kind: "separator" },
+      { kind: "item", id: "undo", label: "Undo", shortcut: `${mod}Z`, disabled: !this.history.length, action: () => this.undo() },
+      { kind: "item", id: "redo", label: "Redo", shortcut: `${mod}⇧Z`, disabled: !this.future.length, action: () => this.redo() },
+      { kind: "item", id: "fit", label: "Fit to view", action: () => { this.userZoomed = false; this.fit(); } },
+      { kind: "separator" },
+      { kind: "item", id: "rotate-r", label: "Rotate page ⟳", action: () => this.rotatePage(90) },
+      { kind: "item", id: "add-page", label: "Add blank page", action: () => this.addPage() },
+      { kind: "item", id: "page-props", label: "Page & document…", action: () => this.onOpenProps?.() },
+    );
+    showContextMenu(event.clientX, event.clientY, items);
+  }
+
   // ---- pages ---------------------------------------------------------------
 
   private addPage() {
@@ -838,13 +1065,13 @@ export class PdfEditor {
 
   private onKey(event: KeyboardEvent) {
     if (event.code === "Space") this.spaceDown = true;
-    const target = event.target as HTMLElement;
-    const inField = target.matches("input, textarea, select, [contenteditable='true']");
+    const target = event.target as HTMLElement | null;
+    const inField = isTextInputTarget(target);
     if (this.editing || inField) {
       if (event.key === "Escape") {
         event.preventDefault();
         this.finishTextEdit();
-        target.blur();
+        target?.blur();
       }
       return;
     }
@@ -858,6 +1085,20 @@ export class PdfEditor {
     if (meta && event.key.toLowerCase() === "d") {
       event.preventDefault();
       this.duplicate();
+      return;
+    }
+    if (meta && event.key.toLowerCase() === "c") {
+      if (this.selected()) {
+        event.preventDefault();
+        this.copySelected();
+      }
+      return;
+    }
+    if (meta && event.key.toLowerCase() === "v") {
+      if (this.clipboard) {
+        event.preventDefault();
+        this.pasteAt();
+      }
       return;
     }
     if (!meta && !event.altKey && TOOL_KEYS[event.key.toLowerCase()]) {
@@ -910,7 +1151,7 @@ export class PdfEditor {
     this.selectedId = null;
     this.render();
     this.scrollToPage(index);
-    if (this.tool === "edittext") void this.ensureTextItems();
+    void this.ensureTextItems();
   }
 
   private duplicate() {

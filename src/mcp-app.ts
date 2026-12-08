@@ -1,5 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import type { AssetEditor } from "./asset-editor.ts";
+import { closeContextMenu } from "./context-menu.ts";
 import { type DocAction, PdfEditor } from "./editor.ts";
 import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
 import type { PdfDoc } from "./types.ts";
@@ -64,6 +65,17 @@ function updateSelectionLabels(selected: { role?: string; type: string } | undef
 }
 
 editor.onSelectionChange = updateSelectionLabels;
+editor.onOpenProps = () => {
+  if (mode === "inline" && !panelsOpen) {
+    panelsOpen = true;
+    applyLayout();
+  }
+  if (appRoot.dataset.props === "drawer") {
+    propsOpen = true;
+    if (window.innerWidth < 520) railExpanded = false;
+    syncDrawerState();
+  }
+};
 
 function syncDrawerState() {
   appRoot.dataset.railOpen = railExpanded ? "1" : "0";
@@ -195,6 +207,7 @@ let surface: Surface = "touchup";
 let assetEditor: Promise<AssetEditor> | undefined;
 
 function showSurface(next: Surface) {
+  closeContextMenu();
   if (next === surface) return;
   surface = next;
   appRoot.hidden = next === "design";
@@ -204,6 +217,7 @@ function showSurface(next: Surface) {
 }
 
 async function openAsset(docId: string) {
+  closeContextMenu();
   showSurface("design");
   assetEditor ??= import("./asset-editor.ts").then(({ AssetEditor }) => new AssetEditor(designRoot, { serverBase, shareChanges: shareAssetChanges, openUrl }));
   await (await assetEditor).open(docId);
@@ -225,6 +239,7 @@ function docFromToolResult(result: { content?: Array<{ type: string; text?: stri
 
 /** Load a doc into the editor and fetch its original PDF for rendering. */
 async function openDoc(doc: PdfDoc, status: string) {
+  closeContextMenu();
   showSurface("touchup");
   editor.setDoc(doc, status);
   if (!doc.hasSource || !doc.id) {
