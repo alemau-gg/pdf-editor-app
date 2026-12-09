@@ -1127,15 +1127,15 @@ export function createServer(baseUrl = ""): McpServer {
     {
       title: "OCR scanned PDF",
       description: [
-        "Run Tesseract OCR on a scanned PDF (or selected pages) to add an invisible searchable text layer while keeping page visuals untouched.",
+        "Run OCR (PP-OCR neural models, with Tesseract as fallback) on a scanned PDF (or selected pages) to add an invisible searchable text layer while keeping page visuals untouched. Large documents are processed within a time budget: pages not finished are listed in the warnings, re-run with `pages` for those.",
         "Takes the attached PDF in `file` or an existing `docId` (touch-up or design-mode asset). Returns a new searchable touch-up document with a resource link.",
       ].join(" "),
       inputSchema: {
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
         pages: z.array(z.number().int().min(1)).optional().describe("1-based page numbers to OCR. Defaults to scanned pages only (unless force=true)."),
-        lang: z.string().optional().describe("Tesseract language code(s), e.g. 'eng', 'deu', or 'eng+deu'. Defaults to 'eng'."),
-        dpi: z.number().int().min(72).max(600).optional().describe("Rasterization DPI (72–600). Defaults to 200."),
+        lang: z.string().optional().describe("Tesseract language code(s), e.g. 'eng', 'deu', or 'eng+deu'. Only used by the Tesseract fallback engine; the default PP-OCR engine is multilingual (Latin scripts) and ignores it."),
+        dpi: z.number().int().min(72).max(600).optional().describe("Rasterization DPI (72–600). Defaults to the scan's own resolution, clamped to 150–300 (200 for pages without an image)."),
         force: z.boolean().optional().describe("Set true to OCR pages that already have digital text."),
         autoRotate: z.boolean().optional().describe("Set true to detect and rotate sideways/upside-down scanned pages."),
         title: z.string().optional().describe("Title for the searchable output PDF."),
@@ -1145,7 +1145,7 @@ export function createServer(baseUrl = ""): McpServer {
       try {
         const avail = await isOcrAvailable();
         if (!avail.available) {
-          return errorResult("OCR is unavailable on this server (missing tesseract or pdftoppm).");
+          return errorResult("OCR is unavailable on this server (missing pdftoppm, or neither the PP-OCR models nor tesseract).");
         }
 
         let sourceBytes: Uint8Array;
@@ -1183,7 +1183,7 @@ export function createServer(baseUrl = ""): McpServer {
           content: [
             {
               type: "text" as const,
-              text: `OCR completed for "${sourceTitle}" (language: ${ocrRes.language}): processed ${ocrRes.pagesProcessed.length} page(s) [${ocrRes.pagesProcessed.join(", ") || "none"}], skipped ${ocrRes.pagesSkipped.length} page(s), ${ocrRes.totalWords} words (avg confidence ${ocrRes.averageConfidence.toFixed(1)}%).\ndocId: ${ocrDoc.id}. Read the linked resource to attach the searchable PDF.${warningNote}`,
+              text: `OCR completed for "${sourceTitle}" (language: ${ocrRes.language}): processed ${ocrRes.pagesProcessed.length} page(s) [${ocrRes.pagesProcessed.join(", ") || "none"}], skipped ${ocrRes.pagesSkipped.length} page(s), ${ocrRes.totalWords} words (avg confidence ${ocrRes.averageConfidence.toFixed(1)}%).${ocrRes.pagesNotProcessed ? ` NOT processed: page(s) ${ocrRes.pagesNotProcessed.join(", ")} (call ocr_pdf again with \`pages\` for those).` : ""}\ndocId: ${ocrDoc.id}. Read the linked resource to attach the searchable PDF.${warningNote}`,
             },
             fileLink(ocrDoc, "The OCR-processed searchable PDF"),
           ],
@@ -1196,6 +1196,8 @@ export function createServer(baseUrl = ""): McpServer {
             totalWords: ocrRes.totalWords,
             averageConfidence: ocrRes.averageConfidence,
             language: ocrRes.language,
+            engine: ocrRes.engine,
+            ...(ocrRes.pagesNotProcessed ? { pagesNotProcessed: ocrRes.pagesNotProcessed } : {}),
             warnings: ocrRes.warnings,
           },
         };

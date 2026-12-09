@@ -165,6 +165,91 @@ Design mode (no auth, like `/api/docs`):
 
 `/editor?asset=<id>` opens design mode for that asset in the standalone page.
 
+## OCR
+
+`ocr_pdf` (and `POST /api/docs/:id/ocr`) makes scanned pages searchable by
+adding an invisible text layer. Result fields include `engine` (`ppocr` or
+`tesseract`) and `pagesNotProcessed`.
+
+Pipeline, per page:
+
+1. Raster with `pdftoppm -cropbox`. DPI is the given `dpi`, else the page's
+   native image resolution clamped to 150-300, else 200. Raster cap 36 MP.
+2. Auto-levels for faint pages (ink quantile 0.02%, smaller than a short
+   word's ink share, so sparse pages are not mistaken for blank).
+3. DB text detector (long side up to 1536; re-run enlarged when the median
+   box is under 22 px high).
+4. Orientation from box geometry plus a textline classifier vote; single
+   lines are flipped 180 degrees when the classifier is over 90% sure.
+5. Recogniser (height 48, batch 6), greedy CTC restricted to characters the
+   embedded NotoSans can draw. Lines with mean character probability under
+   0.5 are dropped.
+6. XY-cut reading order. A column split needs at least 3 lines with a median
+   of at least 3 words, otherwise cells are read across rows.
+7. Invisible text. A line is cut into runs at gaps wider than 1.5 line
+   heights and wherever the words' baselines spread by more than 0.25 of the
+   font size, so a run sits on its own words' baseline: a search highlight
+   lands on its word however skewed the scan is, and straight text stays one
+   run per segment. Runs are axis-aligned (direction snapped to the page
+   axis), with a horizontal scale fit only, font size 0.8 x box height and
+   baseline at 0.79 (measured on the benchmark's non-holdout synthetic items).
+   `/Rotate` becomes the existing value plus the detected one.
+
+Tesseract is the fallback when the models or the ONNX runtime are missing, or
+the primary engine fails on a page; warnings name the engine. `lang` applies
+to Tesseract only.
+
+Models (Apache-2.0, RapidOCR ONNX conversions, sources and sha256 in
+`src/ocr/models.manifest.json`): PP-OCRv6 det small, PP-OCRv6 rec small,
+PP-LCNet x0.25 textline orientation. 32 MB total. They are gitignored under
+`models/ocr/`; `pnpm ocr:models [--check]` fetches or verifies them, and the
+Dockerfile runs it at build time.
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `OCR_WORKERS` | min(2, cpus), max 8 | Worker processes |
+| `OCR_THREADS` | floor(cpus / workers) | ONNX threads per worker |
+| `OCR_DEADLINE_SEC` | 150 | Time budget per call; unfinished pages go to `pagesNotProcessed` with a warning to re-run with `pages` |
+| `OCR_PAGE_TIMEOUT_SEC` | 60 | Per-page timeout |
+| `OCR_WORKER_IDLE_SEC` | 10 | Idle workers exit |
+| `OCR_WORKER_MAX_RSS_MB` | 1200 | Worker is recycled above this |
+| `OCR_MODELS_DIR` | `models/ocr` | Model directory |
+| `OCR_MODELS_MIRROR` | | Alternative download base for `pnpm ocr:models` |
+| `OCR_TEXT_PLACEMENT` | `stair` | `stair`: runs follow the ink's baseline (see below); `flat`: one run per line on its mean baseline |
+
+Skewed scans: `stair` keeps highlights on the text, and pdf.js and
+`pdftotext -raw` read it correctly (they follow the content stream; other
+content-stream extractors are expected to, but were not measured). Extractors
+that rebuild lines from page geometry (`pdftotext` default and `-layout`,
+pdfminer) see lines as skewed as the scan and, from about 2 degrees on A4
+(more than one line of drift across the width), interleave neighbouring lines.
+`flat` reverses the trade: `pdftotext` reads skewed scans cleanly, but
+highlights miss by half the line's drift at its ends (a whole line height at
+2 degrees). Pick `flat` only if skewed scans are consumed by such extractors.
+Measured on a skew sweep (text page, 200 dpi):
+
+| Skew | `pdftotext` CER stair / flat | pdf.js CER, both | Highlights off their line, stair / flat |
+| --- | --- | --- | --- |
+| 1 deg | 0.00 / 0.00 | 0.00 | 0% / 1% |
+| 2 deg | 0.41 / 0.00 | 0.00 | 1% / 23% |
+| 3 deg | 0.52 / 0.00 | 0.00 | 0% / 42% |
+| 7 deg | 0.67 / 0.00 | 0.00 | 0% / 69% |
+
+`averageConfidence` is the recogniser's own character probability, averaged
+over the recognised lines. It is not calibrated as an accuracy estimate: it is
+close to 100 on almost every page, including pages with visible errors such as
+merged words. Do not use it to decide whether a page needs review.
+
+Measured on 4 CPUs, Node 24: about 60 pages/min with 2 workers (45 with one),
+roughly 3.4 CPU-seconds per page. Peak process-tree RSS is about 1.6 GB for 2
+workers (parent about 0.5 GB, each worker 0.3-0.6 GB). Models are about 54 MB
+per worker session.
+
+Limits: at most 25 pages per call (`MAX_OCR_PAGES`) and the time budget above;
+no handwriting; non-Latin scripts are not output; faint tiny print is
+unreliable; complex multi-column newspaper order, and skewed pages read by
+geometry-based extractors (see `OCR_TEXT_PLACEMENT`), are weaker. `pdftotext -raw` can drop the space between two runs of one line.
+
 ## Run
 
 ```sh
@@ -180,7 +265,8 @@ Scripts:
 | Script | Needs | What it does |
 | --- | --- | --- |
 | `pnpm build` | | Vite single-file build into `dist/mcp-app.html` |
-| `pnpm test` | | `tsx --test` over `src/*.test.ts` and `src/asset/*.test.ts` |
+| `pnpm test` | | `tsx --test` over `src/*.test.ts`, `src/asset/*.test.ts`, `src/ocr/*.test.ts` and `src/ocr/ppocr/*.test.ts` |
+| `pnpm ocr:models [--check]` | network | Fetches or verifies the OCR models |
 | `pnpm smoke:mcp [baseUrl]` | running server (default `http://localhost:8789`) | Calls the tools over `/mcp` end to end |
 | `pnpm smoke:ui [baseUrl]` | running server (default `http://127.0.0.1:8789`), Chrome (`CHROME` env, default `/opt/langdock-browser/chrome-linux64/chrome`), `pdftotext` | Drives the design UI in headless Chrome: open, edit, drag, style, add text, model edit sync, conflict, download, sandboxed iframe, touch-up |
 | `pnpm fidelity <in.pdf> [outDir]` | poppler tools (`pdftoppm`, `pdffonts`) | Imports and exports a PDF, rasterises both at 100 dpi, reports differing pixels, block counts and fonts |

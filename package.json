@@ -8,10 +8,12 @@
     "dev": "concurrently --raw \"cross-env NODE_ENV=development vite build --watch\" \"tsx watch main.ts\"",
     "build": "vite build",
     "start": "tsx main.ts",
-    "test": "tsx --test src/*.test.ts src/asset/*.test.ts",
+    "test": "tsx --test src/*.test.ts src/asset/*.test.ts src/ocr/*.test.ts src/ocr/ppocr/*.test.ts",
     "smoke:mcp": "node scripts/mcp-smoke.mjs",
     "smoke:ui": "node scripts/ui-smoke.mjs",
-    "fidelity": "node scripts/fidelity.mjs"
+    "fidelity": "node scripts/fidelity.mjs",
+    "bench:ocr": "tsx scripts/ocr-bench/run.ts",
+    "ocr:models": "node scripts/fetch-ocr-models.mjs"
   },
   "engines": {
     "node": ">=20"
@@ -27,6 +29,7 @@
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "fontkit": "^3.0.0",
+    "onnxruntime-node": "1.22.0",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.3.289",
     "sharp": "^0.35.4",
