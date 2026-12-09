@@ -1355,6 +1355,339 @@ button.btn.danger:hover {
   flex-shrink: 0;
 }
 
+
+/* ==== Touch-up mode: Document menu, OCR banner, Stamp picker, Annotations, Multi-select, Crop/HF guides, Modals ==== */
+.doc-menu-caret {
+  width: 12px;
+  height: 12px;
+  opacity: 0.75;
+}
+
+#doc-menu-btn[aria-expanded="true"] {
+  background: var(--panel-2);
+  border-color: var(--line-hover);
+  color: var(--text);
+}
+
+.doc-menu {
+  position: fixed;
+  top: 46px;
+  right: 12px;
+  z-index: 45;
+  min-width: 230px;
+  max-width: calc(100vw - 24px);
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.doc-menu[hidden],
+.ocr-banner[hidden],
+.stamp-picker[hidden],
+.extract-selected-btn[hidden] {
+  display: none !important;
+}
+
+.ocr-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 28;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 5px 8px 5px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: var(--shadow);
+  white-space: nowrap;
+}
+
+.ocr-banner span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ocr-banner .btn.primary {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.ocr-banner .btn.icon {
+  width: 24px;
+  height: 24px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.stamp-picker {
+  position: fixed;
+  left: calc(var(--rail-w) + 8px);
+  top: 180px;
+  z-index: 42;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 248px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.stamp-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+}
+
+.stamp-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.el[data-type="arrow"],
+.el[data-type="pen"] {
+  overflow: visible;
+  pointer-events: auto;
+}
+
+.el[data-type="arrow"] svg,
+.el[data-type="pen"] svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.el[data-has-link="1"]::after {
+  content: "";
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 1.5px solid var(--bg);
+  pointer-events: none;
+}
+
+.marquee-box {
+  position: absolute;
+  z-index: 5;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+
+.sel-multi {
+  position: absolute;
+  border: 1px dashed var(--handle);
+  pointer-events: none;
+}
+
+.page-crop-guide {
+  position: absolute;
+  border: 1px dashed rgba(239, 68, 68, 0.75);
+  box-shadow: 0 0 0 9999px rgba(15, 16, 22, 0.14);
+  pointer-events: none;
+}
+
+.page-hf-preview {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 9px;
+  color: var(--muted);
+  opacity: 0.75;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.page-hf-preview.header {
+  top: 10px;
+}
+
+.page-hf-preview.footer {
+  bottom: 10px;
+}
+
+.thumb-check {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.thumb:hover .thumb-check,
+.thumb-check:checked,
+.thumb-check:focus-visible {
+  opacity: 1;
+}
+
+.extract-selected-btn {
+  flex-shrink: 0;
+  height: 30px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Modal form layout (src/doc-dialogs.ts) */
+.dialog.dialog-wide {
+  width: min(640px, 100%);
+}
+
+.dialog-body {
+  max-height: min(70vh, 560px);
+  overflow-y: auto;
+}
+
+.modal-form-grid {
+  display: grid;
+  gap: 10px;
+}
+
+.modal-form-grid.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.modal-form-grid.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.modal-field {
+  display: grid;
+  gap: 4px;
+}
+
+.modal-field-label {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.modal-field input,
+.modal-field select,
+.modal-field textarea,
+.form-field-row input[type="text"],
+.form-field-row select,
+.form-field-row textarea {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.modal-field input[type="color"] {
+  padding: 2px;
+}
+
+.modal-field textarea,
+.form-field-row textarea {
+  height: auto;
+  min-height: 60px;
+  padding: 6px 9px;
+  resize: vertical;
+}
+
+.modal-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.modal-check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.modal-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-error {
+  margin: 8px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.form-field-row {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.form-field-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.form-type-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.form-locate-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
 /* ==== Design mode (src/asset-editor.ts): pdfme Designer on an asset's blocks ==== */
 #app[hidden],
 #design-app[hidden] {
