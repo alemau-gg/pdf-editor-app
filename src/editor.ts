@@ -1,12 +1,25 @@
 import { cssColorToHex } from "./color.ts";
+import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
+import { openCropModal, openHeaderFooterModal, openLinkModal, openMetadataModal } from "./doc-dialogs.ts";
 import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
 import { requestSignature } from "./signature.ts";
-import type { Component, Page, PdfDoc } from "./types.ts";
+import type { Component, HeaderFooterConfig, Page, PdfDoc, Point, WatermarkConfig } from "./types.ts";
 import { blankPage, clampComponent, defaultComponent, rotatedSize, uid } from "./types.ts";
 import "./editor.css";
 
-export type Tool = "select" | "text" | "image" | "rect" | "highlight" | "whiteout" | "edittext" | "sign";
+export type Tool =
+  | "select"
+  | "text"
+  | "image"
+  | "rect"
+  | "highlight"
+  | "whiteout"
+  | "edittext"
+  | "sign"
+  | "arrow"
+  | "pen"
+  | "stamp";
 type Handle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
 
 /** Document-level actions the editor delegates to whoever owns the server connection. */
@@ -21,7 +34,33 @@ const DRAG_THRESHOLD = 4;
 const SIGNATURE_WIDTH = 180;
 /** Gap between pages in stage (unscaled) units — matches `#pages` CSS gap. */
 const PAGE_GAP = 24;
-const TOOL_KEYS: Record<string, Tool> = { v: "select", t: "text", i: "image", r: "rect", h: "highlight", w: "whiteout", e: "edittext", s: "sign" };
+const TOOL_KEYS: Record<string, Tool> = {
+  v: "select",
+  t: "text",
+  i: "image",
+  r: "rect",
+  h: "highlight",
+  w: "whiteout",
+  e: "edittext",
+  s: "sign",
+  a: "arrow",
+  p: "pen",
+  m: "stamp",
+};
+const DEFAULT_WATERMARK = {
+  opacity: 0.18,
+  fontSize: 48,
+  color: "#64748b",
+  angle: -35,
+} as const;
+
+type FindMatch = {
+  pageIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
 
 function snap(value: number, enabled: boolean): number {
   return enabled ? Math.round(value / GRID) * GRID : value;
@@ -31,6 +70,8 @@ export class PdfEditor {
   doc: PdfDoc;
   pageIndex = 0;
   selectedId: string | null = null;
+  selectedIds = new Set<string>();
+  selectedPages = new Set<number>();
   tool: Tool = "select";
   zoom = 1;
   panX = 48;
@@ -41,10 +82,17 @@ export class PdfEditor {
   onAction: ((action: DocAction) => void) | null = null;
   /** Fires whenever the properties panel updates for the active selection/page. */
   onSelectionChange: ((selected: Component | undefined, pageIndex: number) => void) | null = null;
+  /** Opens the properties panel/drawer when requested from a context menu. */
+  onOpenProps: (() => void) | null = null;
+  onRequestForms: (() => void) | null = null;
+  onRequestOcr: (() => void) | null = null;
+  onDownloadRedacted: (() => void) | null = null;
+  onExtractPages: ((pages: number[]) => void) | null = null;
   /** Whether plain wheel/trackpad scroll pans the canvas (off for inline cards). */
   wheelPans = true;
 
   private source: PdfSource | null = null;
+  private clipboard: Component | null = null;
   private textItems = new Map<string, TextItem[]>();
   private sharpenTimer: number | undefined;
   private history: PdfDoc[] = [];
@@ -55,8 +103,45 @@ export class PdfEditor {
   private userZoomed = false;
   private pendingImageId: string | null = null;
   private lastClick: { id: string; at: number } | null = null;
+  private findOpen = false;
+  private findQuery = "";
+  private findMatches: FindMatch[] = [];
+  private findIndex = -1;
+  private findSeq = 0;
+  private textMeasureCtx: CanvasRenderingContext2D | null = null;
+  private watermarkOpen = false;
+  private watermarkDraft: WatermarkConfig | null | undefined = undefined;
+  private stampPickerOpen = false;
+  private docMenuOpen = false;
   private drag:
-    | { kind: "move" | "resize" | "pan"; handle?: Handle; startX: number; startY: number; origin: Component; moved: boolean }
+    | {
+        kind: "move";
+        startX: number;
+        startY: number;
+        origins: Map<string, Component>;
+        primaryId: string;
+        hadMulti: boolean;
+        moved: boolean;
+      }
+    | { kind: "resize"; handle: Handle; startX: number; startY: number; origin: Component; moved: boolean }
+    | { kind: "pan"; startX: number; startY: number; moved: boolean }
+    | {
+        kind: "marquee";
+        pageIndex: number;
+        startPt: Point;
+        currentPt: Point;
+        additive: boolean;
+        baseIds: Set<string>;
+        moved: boolean;
+      }
+    | {
+        kind: "draw";
+        tool: "arrow" | "pen";
+        pageIndex: number;
+        id: string;
+        rawPoints: Point[];
+        moved: boolean;
+      }
     | null = null;
 
   constructor(private readonly root: HTMLElement, doc: PdfDoc) {
@@ -68,6 +153,7 @@ export class PdfEditor {
   }
 
   setDoc(doc: PdfDoc, status = "Loaded") {
+    closeContextMenu();
     this.finishTextEdit();
     this.drag = null;
     this.el("viewport").classList.remove("panning");
@@ -75,12 +161,45 @@ export class PdfEditor {
     this.committed = structuredClone(doc);
     this.pageIndex = 0;
     this.selectedId = null;
+    this.selectedIds.clear();
+    this.selectedPages.clear();
     this.history = [];
     this.future = [];
     this.status = status;
     this.userZoomed = false;
+    this.findQuery = "";
+    const findInput = this.optEl<HTMLInputElement>("find-input");
+    if (findInput) findInput.value = "";
+    this.closeFind(false);
+    this.closeWatermarkPanel(false);
+    this.closeStampPicker();
+    this.closeDocMenu();
     this.render();
     this.fit();
+  }
+
+  getSource(): PdfSource | null {
+    return this.source;
+  }
+
+  applyDocUpdate(fn: (doc: PdfDoc) => void, label: string) {
+    fn(this.doc);
+    this.commit(label);
+  }
+
+  highlightRect(pageIndex: number, rect: { x: number; y: number; width: number; height: number }) {
+    if (pageIndex < 0 || pageIndex >= this.doc.pages.length) return;
+    this.goToPage(pageIndex);
+    const overlay = this.overlayNode(pageIndex);
+    if (!overlay) return;
+    const box = document.createElement("div");
+    box.className = "find-match active";
+    box.style.left = `${rect.x}px`;
+    box.style.top = `${rect.y}px`;
+    box.style.width = `${Math.max(8, rect.width)}px`;
+    box.style.height = `${Math.max(8, rect.height)}px`;
+    overlay.append(box);
+    window.setTimeout(() => box.remove(), 2200);
   }
 
   /** The original PDF bytes for `doc`; pages render from these. */
@@ -88,6 +207,8 @@ export class PdfEditor {
     this.textItems.clear();
     this.source = bytes ? await PdfSource.load(bytes) : null;
     this.render();
+    if (this.source) void this.ensureTextItems();
+    if (this.findOpen) void this.runFind(false);
   }
 
   getDoc(): PdfDoc {
@@ -109,6 +230,20 @@ export class PdfEditor {
     return this.doc.pages[this.pageIndex] ?? this.doc.pages[0]!;
   }
 
+  private selectSingle(id: string | null) {
+    this.selectedIds.clear();
+    if (id) {
+      this.selectedIds.add(id);
+      this.selectedId = id;
+    } else {
+      this.selectedId = null;
+    }
+  }
+
+  private selectedComponents(): Component[] {
+    return this.current().components.filter((component) => this.selectedIds.has(component.id));
+  }
+
   private selected(): Component | undefined {
     return this.current().components.find((component) => component.id === this.selectedId);
   }
@@ -124,6 +259,7 @@ export class PdfEditor {
     if (label) this.status = label;
     this.onChange?.(this.getDoc());
     if (redraw) this.render();
+    if (this.findOpen) void this.runFind(false);
   }
 
   private mutateSelected(patch: Partial<Component>, label?: string, redraw = true) {
@@ -136,7 +272,11 @@ export class PdfEditor {
 
   private bind() {
     this.root.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((button) => {
-      button.addEventListener("click", () => this.setTool(button.dataset.tool as Tool));
+      button.addEventListener("click", () => {
+        const t = button.dataset.tool as Tool;
+        if (t === "stamp") this.toggleStampPicker();
+        else this.setTool(t);
+      });
     });
     this.el("fit-btn").addEventListener("click", () => {
       this.userZoomed = false;
@@ -182,6 +322,7 @@ export class PdfEditor {
       },
       { passive: false },
     );
+    viewport.addEventListener("contextmenu", (event) => void this.onContextMenu(event));
     viewport.addEventListener("dblclick", (event) => this.onDoubleClick(event));
     viewport.addEventListener("dragover", (event) => event.preventDefault());
     viewport.addEventListener("drop", (event) => void this.onDrop(event));
@@ -199,10 +340,17 @@ export class PdfEditor {
     new ResizeObserver(() => {
       if (!this.userZoomed) this.fit();
     }).observe(viewport);
+    this.optEl("extract-selected-btn")?.addEventListener("click", () => this.extractSelectedPages());
+    window.addEventListener("paste", (event) => void this.onPaste(event));
+    this.bindFind();
+    this.bindWatermark();
+    this.bindDocMenu();
+    this.bindStampPicker();
   }
 
   private setTool(tool: Tool) {
     this.finishTextEdit();
+    if (tool !== "stamp") this.closeStampPicker();
     this.tool = tool;
     const hints: Record<Tool, string> = {
       select: "Select",
@@ -213,6 +361,9 @@ export class PdfEditor {
       whiteout: "Click the page to cover something",
       edittext: "Click a line of text to edit it",
       sign: "Click where the signature should go",
+      arrow: "Drag on the page to draw an arrow",
+      pen: "Drag on the page to draw freehand",
+      stamp: "Choose a stamp preset",
     };
     this.status = hints[tool];
     if (tool === "edittext") void this.ensureTextItems();
@@ -225,6 +376,10 @@ export class PdfEditor {
     const node = this.root.querySelector<T>(`#${id}`);
     if (!node) throw new Error(`Missing #${id}`);
     return node;
+  }
+
+  private optEl<T extends HTMLElement = HTMLElement>(id: string): T | null {
+    return this.root.querySelector<T>(`#${id}`) ?? (document.getElementById(id) as T | null);
   }
 
   private stageWidth(): number {
@@ -308,7 +463,7 @@ export class PdfEditor {
     this.renderLayers();
     this.renderProps();
     this.scheduleSharpen();
-    if (this.tool === "edittext") void this.ensureTextItems();
+    void this.ensureTextItems();
   }
 
   private applyTransform() {
@@ -334,7 +489,6 @@ export class PdfEditor {
       kind: "pan",
       startX: event.clientX - this.panX,
       startY: event.clientY - this.panY,
-      origin: this.selected() ?? defaultComponent("rect", 0, 0),
       moved: false,
     };
     this.userZoomed = true;
@@ -384,7 +538,7 @@ export class PdfEditor {
     this.renderStatus();
     this.renderLayers();
     this.renderProps();
-    if (this.tool === "edittext") void this.ensureTextItems();
+    void this.ensureTextItems();
   }
 
   /** Topmost layer under a page point. Thin layers (highlights on a zoomed-out
@@ -404,6 +558,10 @@ export class PdfEditor {
   }
 
   private onPointerDown(event: PointerEvent) {
+    if (event.button === 2) {
+      if (this.editing && !(event.target as HTMLElement).closest(".el.editing")) this.finishTextEdit();
+      return;
+    }
     if (this.editing) {
       const target = event.target as HTMLElement;
       if (!target.closest(".el.editing")) this.finishTextEdit();
@@ -444,6 +602,14 @@ export class PdfEditor {
       void this.placeSignature(point.x, point.y);
       return;
     }
+    if (this.tool === "arrow" || this.tool === "pen") {
+      this.startDraw(this.tool, point.pageIndex, point.x, point.y);
+      return;
+    }
+    if (this.tool === "stamp") {
+      this.toggleStampPicker(true);
+      return;
+    }
     if (this.tool !== "select") {
       this.placeComponent(this.tool, point.x, point.y);
       return;
@@ -454,8 +620,8 @@ export class PdfEditor {
     const isDouble = !!hit && !!this.lastClick && this.lastClick.id === hit.id && now - this.lastClick.at < 450;
     this.lastClick = hit ? { id: hit.id, at: now } : null;
 
-    if (hit && isDouble && hit.type === "text") {
-      this.selectedId = hit.id;
+    if (hit && isDouble && hit.type === "text" && !event.shiftKey) {
+      this.selectSingle(hit.id);
       this.lastClick = null;
       event.preventDefault();
       this.startTextEdit();
@@ -464,15 +630,64 @@ export class PdfEditor {
       return;
     }
 
-    const changed = (hit?.id ?? null) !== this.selectedId;
-    this.selectedId = hit?.id ?? null;
+    const prevKey = [...this.selectedIds].sort().join(",");
     if (hit) {
-      this.drag = { kind: "move", startX: event.clientX, startY: event.clientY, origin: structuredClone(hit), moved: false };
+      if (event.shiftKey) {
+        if (this.selectedIds.has(hit.id)) {
+          this.selectedIds.delete(hit.id);
+          this.selectedId = [...this.selectedIds].pop() ?? null;
+        } else {
+          this.selectedIds.add(hit.id);
+          this.selectedId = hit.id;
+        }
+        if (this.selectedIds.has(hit.id)) {
+          const origins = new Map<string, Component>();
+          for (const c of this.selectedComponents()) origins.set(c.id, structuredClone(c));
+          this.drag = {
+            kind: "move",
+            startX: event.clientX,
+            startY: event.clientY,
+            origins,
+            primaryId: hit.id,
+            hadMulti: false,
+            moved: false,
+          };
+        }
+      } else {
+        const hadMulti = this.selectedIds.size > 1 && this.selectedIds.has(hit.id);
+        if (!hadMulti) {
+          this.selectSingle(hit.id);
+        } else {
+          this.selectedId = hit.id;
+        }
+        const origins = new Map<string, Component>();
+        for (const c of this.selectedComponents()) origins.set(c.id, structuredClone(c));
+        this.drag = {
+          kind: "move",
+          startX: event.clientX,
+          startY: event.clientY,
+          origins,
+          primaryId: hit.id,
+          hadMulti,
+          moved: false,
+        };
+      }
+    } else if (event.button === 0) {
+      this.drag = {
+        kind: "marquee",
+        pageIndex: point.pageIndex,
+        startPt: { x: point.x, y: point.y },
+        currentPt: { x: point.x, y: point.y },
+        additive: event.shiftKey,
+        baseIds: new Set(this.selectedIds),
+        moved: false,
+      };
     } else {
       this.startPan(event);
     }
     this.renderOverlay();
-    if (changed) {
+    const nextKey = [...this.selectedIds].sort().join(",");
+    if (nextKey !== prevKey) {
       this.renderLayers();
       this.renderProps();
     }
@@ -503,6 +718,17 @@ export class PdfEditor {
     if (!hover.parentElement) overlay.append(hover);
   }
 
+  private eventToPageCoords(event: PointerEvent, pageIndex: number): Point {
+    const page = this.doc.pages[pageIndex] ?? this.current();
+    const pageEl = this.pageNode(pageIndex);
+    if (!pageEl) return { x: 0, y: 0 };
+    const rect = pageEl.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return { x: 0, y: 0 };
+    const x = Math.max(0, Math.min(page.width, ((event.clientX - rect.left) / rect.width) * page.width));
+    const y = Math.max(0, Math.min(page.height, ((event.clientY - rect.top) / rect.height) * page.height));
+    return { x, y };
+  }
+
   private onPointerMove(event: PointerEvent) {
     if (!this.drag) return;
     if (this.drag.kind === "pan") {
@@ -511,6 +737,47 @@ export class PdfEditor {
       this.applyTransform();
       return;
     }
+    if (this.drag.kind === "draw") {
+      const pt = this.eventToPageCoords(event, this.drag.pageIndex);
+      if (this.drag.tool === "arrow") {
+        this.drag.rawPoints = [this.drag.rawPoints[0]!, pt];
+        if (Math.hypot(pt.x - this.drag.rawPoints[0]!.x, pt.y - this.drag.rawPoints[0]!.y) >= 4) {
+          this.drag.moved = true;
+        }
+      } else {
+        const last = this.drag.rawPoints[this.drag.rawPoints.length - 1]!;
+        if (Math.hypot(pt.x - last.x, pt.y - last.y) >= 1.5) {
+          this.drag.rawPoints.push(pt);
+          this.drag.moved = true;
+        }
+      }
+      this.updateDrawnComponent(this.drag);
+      return;
+    }
+    if (this.drag.kind === "marquee") {
+      const pt = this.eventToPageCoords(event, this.drag.pageIndex);
+      this.drag.currentPt = pt;
+      const dist = Math.hypot(pt.x - this.drag.startPt.x, pt.y - this.drag.startPt.y) * this.zoom;
+      if (dist > DRAG_THRESHOLD) this.drag.moved = true;
+      if (this.drag.moved) {
+        const rx = Math.min(this.drag.startPt.x, pt.x);
+        const ry = Math.min(this.drag.startPt.y, pt.y);
+        const rw = Math.abs(pt.x - this.drag.startPt.x);
+        const rh = Math.abs(pt.y - this.drag.startPt.y);
+        const page = this.doc.pages[this.drag.pageIndex] ?? this.current();
+        const nextIds = new Set<string>(this.drag.additive ? this.drag.baseIds : []);
+        for (const c of page.components) {
+          if (c.x < rx + rw && c.x + c.width > rx && c.y < ry + rh && c.y + c.height > ry) {
+            nextIds.add(c.id);
+          }
+        }
+        this.selectedIds = nextIds;
+        this.selectedId = [...nextIds].pop() ?? null;
+      }
+      this.renderOverlay();
+      return;
+    }
+
     const dist = Math.hypot(event.clientX - this.drag.startX, event.clientY - this.drag.startY);
     if (dist > DRAG_THRESHOLD) this.drag.moved = true;
     if (!this.drag.moved && this.drag.kind === "move") return;
@@ -523,20 +790,34 @@ export class PdfEditor {
     if (rect.width < 1 || rect.height < 1) return;
     const dx = ((event.clientX - this.drag.startX) / rect.width) * page.width;
     const dy = ((event.clientY - this.drag.startY) / rect.height) * page.height;
+
+    if (this.drag.kind === "move") {
+      for (const [id, origin] of this.drag.origins) {
+        const index = page.components.findIndex((c) => c.id === id);
+        if (index < 0) continue;
+        const next = { ...origin, x: snap(origin.x + dx, useGrid), y: snap(origin.y + dy, useGrid) };
+        const updated = clampComponent(next, page);
+        page.components[index] = updated;
+        const node = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
+        if (node) this.positionNode(node, updated);
+      }
+      this.renderOverlay();
+      return;
+    }
+
     const origin = this.drag.origin;
-    const next =
-      this.drag.kind === "move"
-        ? { ...origin, x: snap(origin.x + dx, useGrid), y: snap(origin.y + dy, useGrid) }
-        : resizeBox(origin, this.drag.handle!, dx, dy, useGrid);
+    const next = resizeBox(origin, this.drag.handle, dx, dy, useGrid);
     const index = page.components.findIndex((component) => component.id === origin.id);
     if (index < 0) return;
     const updated = clampComponent(next, page);
     page.components[index] = updated;
-    // Move the existing node rather than rebuilding the page: keeps the
-    // pointer target alive and spares image layers a re-decode per frame.
     const node = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
-    if (node) this.positionNode(node, updated);
-    else this.renderPages();
+    if (node) {
+      this.positionNode(node, updated);
+      if (updated.type === "arrow" || updated.type === "pen") this.renderVectorSvg(node, updated);
+    } else {
+      this.renderPages();
+    }
     this.renderOverlay();
   }
 
@@ -556,7 +837,29 @@ export class PdfEditor {
       this.syncPageFromView();
       return;
     }
-    if (drag.moved) this.commit("Moved");
+    if (drag.kind === "marquee") {
+      if (!drag.moved && !drag.additive) this.selectSingle(null);
+      this.renderOverlay();
+      this.renderLayers();
+      this.renderProps();
+      return;
+    }
+    if (drag.kind === "draw") {
+      this.finishDraw(drag);
+      return;
+    }
+    if (drag.kind === "move") {
+      if (!drag.moved && drag.hadMulti) {
+        this.selectSingle(drag.primaryId);
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+        return;
+      }
+      if (drag.moved) this.commit(drag.origins.size > 1 ? "Moved items" : "Moved");
+      return;
+    }
+    if (drag.moved) this.commit("Resized");
   }
 
   private onDoubleClick(event: MouseEvent) {
@@ -565,7 +868,7 @@ export class PdfEditor {
     this.focusPage(point.pageIndex);
     const hit = this.hit(point.x, point.y);
     if (hit?.type === "text") {
-      this.selectedId = hit.id;
+      this.selectSingle(hit.id);
       this.startTextEdit();
     }
   }
@@ -600,7 +903,7 @@ export class PdfEditor {
     const existing = replaceId ? page.components.find((c) => c.id === replaceId) : undefined;
     if (existing) {
       const w = existing.width;
-      this.selectedId = existing.id;
+      this.selectSingle(existing.id);
       this.mutateSelected({ src: signature.src, height: w * ratio }, "Signature replaced");
       return;
     }
@@ -616,17 +919,22 @@ export class PdfEditor {
     created.x = snap(x - created.width / 2, true);
     created.y = snap(y - created.height / 2, true);
     page.components.push(clampComponent(created, page));
-    this.selectedId = created.id;
+    this.selectSingle(created.id);
     this.commit("Signed");
   }
 
-  private placeComponent(type: Exclude<Tool, "select" | "edittext" | "sign">, x: number, y: number, pickImage = true) {
+  private placeComponent(
+    type: Exclude<Tool, "select" | "edittext" | "sign" | "arrow" | "pen" | "stamp">,
+    x: number,
+    y: number,
+    pickImage = true,
+  ) {
     const created = defaultComponent(type, 0, 0);
     created.x = snap(x - created.width / 2, true);
     created.y = snap(y - created.height / 2, true);
     const page = this.current();
     page.components.push(clampComponent(created, page));
-    this.selectedId = created.id;
+    this.selectSingle(created.id);
     this.tool = "select";
     if (type === "image" && pickImage) {
       this.pendingImageId = created.id;
@@ -667,7 +975,7 @@ export class PdfEditor {
       coverFor: text.id,
     };
     page.components.push(clampComponent(cover, page), clampComponent(text, page));
-    this.selectedId = text.id;
+    this.selectSingle(text.id);
     this.tool = "select";
     this.commit("Editing original text");
     window.setTimeout(() => this.startTextEdit(), 0);
@@ -698,7 +1006,7 @@ export class PdfEditor {
       height = Math.max(8, dims.height * scale);
     }
     page.components[index] = clampComponent({ ...existing, src, width, height, name: file.name || "Image" }, page);
-    this.selectedId = id;
+    this.selectSingle(id);
     this.commit("Image added");
   }
 
@@ -747,10 +1055,11 @@ export class PdfEditor {
   }
 
   private removeSelected() {
-    if (!this.selectedId) return;
-    this.current().components = this.current().components.filter((component) => component.id !== this.selectedId);
-    this.selectedId = null;
-    this.commit("Deleted");
+    if (!this.selectedIds.size) return;
+    const count = this.selectedIds.size;
+    this.current().components = this.current().components.filter((component) => !this.selectedIds.has(component.id));
+    this.selectSingle(null);
+    this.commit(count > 1 ? `Deleted ${count} items` : "Deleted");
   }
 
   private nudgeLayer(direction: 1 | -1) {
@@ -763,6 +1072,330 @@ export class PdfEditor {
     this.commit(direction > 0 ? "Brought forward" : "Sent back");
   }
 
+  private moveLayerTo(where: "front" | "back") {
+    const page = this.current();
+    const index = page.components.findIndex((component) => component.id === this.selectedId);
+    if (index < 0) return;
+    if (where === "front" && index >= page.components.length - 1) return;
+    if (where === "back" && index <= 0) return;
+    const [item] = page.components.splice(index, 1);
+    if (where === "front") page.components.push(item!);
+    else page.components.unshift(item!);
+    this.commit(where === "front" ? "Brought to front" : "Sent to back");
+  }
+
+  private alignSelected(align: "left" | "center-h" | "right" | "top" | "center-v" | "bottom") {
+    const items = this.selectedComponents();
+    if (!items.length) return;
+    const page = this.current();
+    if (items.length === 1) {
+      const s = items[0]!;
+      if (align === "left") this.mutateSelected({ x: 0 }, "Aligned left");
+      else if (align === "center-h") this.mutateSelected({ x: Math.round((page.width - s.width) / 2) }, "Centered horizontally");
+      else if (align === "right") this.mutateSelected({ x: Math.round(page.width - s.width) }, "Aligned right");
+      else if (align === "top") this.mutateSelected({ y: 0 }, "Aligned top");
+      else if (align === "center-v") this.mutateSelected({ y: Math.round((page.height - s.height) / 2) }, "Centered vertically");
+      else this.mutateSelected({ y: Math.round(page.height - s.height) }, "Aligned bottom");
+      return;
+    }
+    const minX = Math.min(...items.map((c) => c.x));
+    const minY = Math.min(...items.map((c) => c.y));
+    const maxX = Math.max(...items.map((c) => c.x + c.width));
+    const maxY = Math.max(...items.map((c) => c.y + c.height));
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    for (let i = 0; i < page.components.length; i++) {
+      const c = page.components[i]!;
+      if (!this.selectedIds.has(c.id)) continue;
+      let patch: Partial<Component> = {};
+      if (align === "left") patch = { x: minX };
+      else if (align === "center-h") patch = { x: midX - c.width / 2 };
+      else if (align === "right") patch = { x: maxX - c.width };
+      else if (align === "top") patch = { y: minY };
+      else if (align === "center-v") patch = { y: midY - c.height / 2 };
+      else patch = { y: maxY - c.height };
+      page.components[i] = clampComponent({ ...c, ...patch }, page);
+    }
+    this.commit("Aligned selection");
+  }
+
+  private distributeSelected(axis: "h" | "v") {
+    const items = this.selectedComponents();
+    if (items.length < 3) return;
+    const page = this.current();
+    const sorted = [...items].sort((a, b) => (axis === "h" ? a.x - b.x : a.y - b.y));
+    const first = sorted[0]!;
+    const last = sorted[sorted.length - 1]!;
+    if (axis === "h") {
+      const span = last.x + last.width - first.x;
+      const totalW = sorted.reduce((acc, c) => acc + c.width, 0);
+      const gap = (span - totalW) / (sorted.length - 1);
+      let curX = first.x;
+      const nextMap = new Map<string, number>();
+      for (const c of sorted) {
+        nextMap.set(c.id, curX);
+        curX += c.width + gap;
+      }
+      page.components = page.components.map((c) =>
+        nextMap.has(c.id) ? clampComponent({ ...c, x: nextMap.get(c.id)! }, page) : c,
+      );
+      this.commit("Distributed horizontally");
+    } else {
+      const span = last.y + last.height - first.y;
+      const totalH = sorted.reduce((acc, c) => acc + c.height, 0);
+      const gap = (span - totalH) / (sorted.length - 1);
+      let curY = first.y;
+      const nextMap = new Map<string, number>();
+      for (const c of sorted) {
+        nextMap.set(c.id, curY);
+        curY += c.height + gap;
+      }
+      page.components = page.components.map((c) =>
+        nextMap.has(c.id) ? clampComponent({ ...c, y: nextMap.get(c.id)! }, page) : c,
+      );
+      this.commit("Distributed vertically");
+    }
+  }
+
+  private copySelected() {
+    const selected = this.selected();
+    if (!selected) return;
+    const { replaces: _replaces, coverFor: _coverFor, ...rest } = structuredClone(selected);
+    this.clipboard = rest;
+    this.status = "Copied";
+    this.renderStatus();
+  }
+
+  private pasteAt(x?: number, y?: number) {
+    if (!this.clipboard) return;
+    const page = this.current();
+    const base = structuredClone(this.clipboard);
+    const targetX = x != null ? snap(x - base.width / 2, true) : base.x + 16;
+    const targetY = y != null ? snap(y - base.height / 2, true) : base.y + 16;
+    const pasted = clampComponent(
+      {
+        ...base,
+        id: uid(base.type),
+        x: targetX,
+        y: targetY,
+        name: base.name.endsWith(" copy") ? base.name : `${base.name} copy`,
+      },
+      page,
+    );
+    page.components.push(pasted);
+    this.selectSingle(pasted.id);
+    this.commit("Pasted");
+  }
+
+  private async onContextMenu(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    if (isTextInputTarget(target) || (this.editing && target?.closest(".el.editing"))) return;
+    event.preventDefault();
+    if (this.editing) this.finishTextEdit();
+
+    const point = this.clientToPage(event);
+    this.focusPage(point.pageIndex);
+    const page = this.current();
+    const mod = modKeyLabel();
+    const hit = this.hit(point.x, point.y);
+
+    if (hit) {
+      if (!this.selectedIds.has(hit.id)) {
+        this.selectSingle(hit.id);
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+      } else if (hit.id !== this.selectedId) {
+        this.selectedId = hit.id;
+      }
+      if (this.selectedIds.size > 1) {
+        const items: ContextMenuItem[] = [
+          { kind: "label", text: `${this.selectedIds.size} selected` },
+          { kind: "item", id: "align-left", label: "Align left", action: () => this.alignSelected("left") },
+          { kind: "item", id: "center-h", label: "Align center", action: () => this.alignSelected("center-h") },
+          { kind: "item", id: "align-right", label: "Align right", action: () => this.alignSelected("right") },
+          { kind: "item", id: "align-top", label: "Align top", action: () => this.alignSelected("top") },
+          { kind: "item", id: "center-v", label: "Align middle", action: () => this.alignSelected("center-v") },
+          { kind: "item", id: "align-bottom", label: "Align bottom", action: () => this.alignSelected("bottom") },
+        ];
+        if (this.selectedIds.size >= 3) {
+          items.push(
+            { kind: "separator" },
+            { kind: "item", id: "dist-h", label: "Distribute horizontally", action: () => this.distributeSelected("h") },
+            { kind: "item", id: "dist-v", label: "Distribute vertically", action: () => this.distributeSelected("v") },
+          );
+        }
+        items.push(
+          { kind: "separator" },
+          { kind: "item", id: "props", label: "Properties", action: () => this.onOpenProps?.() },
+          { kind: "item", id: "delete", label: `Delete ${this.selectedIds.size} items`, shortcut: "Del", danger: true, action: () => this.removeSelected() },
+        );
+        showContextMenu(event.clientX, event.clientY, items);
+        return;
+      }
+      const index = page.components.findIndex((c) => c.id === hit.id);
+      const isTop = index >= page.components.length - 1;
+      const isBottom = index <= 0;
+      const kind = hit.role ?? hit.type;
+      const kindLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
+      const items: ContextMenuItem[] = [{ kind: "label", text: kindLabel }];
+      if (hit.type === "text") {
+        items.push({ kind: "item", id: "edit-text", label: "Edit text", primary: true, shortcut: "Enter", action: () => this.startTextEdit() });
+      } else if (hit.type === "image" && hit.role === "signature") {
+        items.push({ kind: "item", id: "replace-signature", label: "Replace signature…", primary: true, action: () => void this.placeSignature(hit.x, hit.y, hit.id) });
+      } else if (hit.type === "image") {
+        items.push({
+          kind: "item",
+          id: "replace-image",
+          label: "Replace image…",
+          primary: true,
+          action: () => {
+            this.pendingImageId = hit.id;
+            this.el<HTMLInputElement>("file").click();
+          },
+        });
+      }
+      if (items.length > 1) items.push({ kind: "separator" });
+      items.push(
+        { kind: "item", id: "copy", label: "Copy", shortcut: `${mod}C`, action: () => this.copySelected() },
+        { kind: "item", id: "duplicate", label: "Duplicate", shortcut: `${mod}D`, action: () => this.duplicate() },
+      );
+      if (this.clipboard) {
+        items.push({ kind: "item", id: "paste", label: "Paste here", shortcut: `${mod}V`, action: () => this.pasteAt(point.x, point.y) });
+      }
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "bring-front", label: "Bring to front", shortcut: `${mod}⇧]`, disabled: isTop, action: () => this.moveLayerTo("front") },
+        { kind: "item", id: "bring-forward", label: "Bring forward", shortcut: `${mod}]`, disabled: isTop, action: () => this.nudgeLayer(1) },
+        { kind: "item", id: "send-backward", label: "Send backward", shortcut: `${mod}[`, disabled: isBottom, action: () => this.nudgeLayer(-1) },
+        { kind: "item", id: "send-back", label: "Send to back", shortcut: `${mod}⇧[`, disabled: isBottom, action: () => this.moveLayerTo("back") },
+        { kind: "separator" },
+        { kind: "item", id: "align-left", label: "Align left", action: () => this.alignSelected("left") },
+        { kind: "item", id: "center-h", label: "Center horizontally", action: () => this.alignSelected("center-h") },
+        { kind: "item", id: "align-right", label: "Align right", action: () => this.alignSelected("right") },
+        { kind: "item", id: "center-v", label: "Center vertically", action: () => this.alignSelected("center-v") },
+        { kind: "separator" },
+        {
+          kind: "item",
+          id: "edit-link",
+          label: hit.link ? "Edit Link (URI)…" : "Set / Edit Link (URI)…",
+          action: () => {
+            openLinkModal(hit.link, (link) => {
+              this.selectSingle(hit.id);
+              this.mutateSelected({ link }, link ? "Updated link" : "Removed link");
+            });
+          },
+        },
+        { kind: "item", id: "props", label: "Properties", action: () => this.onOpenProps?.() },
+        { kind: "item", id: "delete", label: "Delete", shortcut: "Del", danger: true, action: () => this.removeSelected() },
+      );
+      showContextMenu(event.clientX, event.clientY, items);
+      return;
+    }
+
+    await this.ensureTextItems(page);
+    const textItem = this.hitText(point.x, point.y);
+    if (this.selectedIds.size) {
+      this.selectSingle(null);
+      this.renderOverlay();
+      this.renderLayers();
+      this.renderProps();
+    }
+
+    if (textItem) {
+      const items: ContextMenuItem[] = [
+        { kind: "label", text: "PDF text" },
+        { kind: "item", id: "edit-pdf-text", label: "Edit this text", primary: true, action: () => this.editExistingText(textItem) },
+        {
+          kind: "item",
+          id: "highlight-pdf-text",
+          label: "Highlight this text",
+          action: () => {
+            const hl = clampComponent(
+              {
+                ...defaultComponent("highlight", textItem.x - 2, textItem.y - 1),
+                name: `Highlight: ${textItem.text.slice(0, 18)}`,
+                width: Math.max(8, textItem.width + 4),
+                height: Math.max(8, textItem.height + 2),
+              },
+              page,
+            );
+            page.components.push(hl);
+            this.selectSingle(hl.id);
+            this.commit("Highlighted text");
+          },
+        },
+        {
+          kind: "item",
+          id: "whiteout-pdf-text",
+          label: "Whiteout this text",
+          action: () => {
+            const wo = clampComponent(
+              {
+                ...defaultComponent("whiteout", textItem.x - 1.5, textItem.y - 1.5),
+                name: `Cover: ${textItem.text.slice(0, 18)}`,
+                width: Math.max(8, textItem.width + 3),
+                height: Math.max(8, textItem.height + 3),
+                background: page.background || "#ffffff",
+              },
+              page,
+            );
+            page.components.push(wo);
+            this.selectSingle(wo.id);
+            this.commit("Covered text");
+          },
+        },
+        { kind: "separator" },
+        {
+          kind: "item",
+          id: "copy-pdf-text",
+          label: "Copy text",
+          action: () => {
+            void navigator.clipboard?.writeText(textItem.text).catch(() => undefined);
+            this.status = "Copied PDF text";
+            this.renderStatus();
+          },
+        },
+      ];
+      if (this.clipboard) {
+        items.push({ kind: "item", id: "paste", label: "Paste here", shortcut: `${mod}V`, action: () => this.pasteAt(point.x, point.y) });
+      }
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "page-props", label: "Page & document…", action: () => this.onOpenProps?.() },
+      );
+      showContextMenu(event.clientX, event.clientY, items);
+      return;
+    }
+
+    const items: ContextMenuItem[] = [
+      { kind: "label", text: `Page ${this.pageIndex + 1}` },
+      { kind: "item", id: "add-text", label: "Add text here", action: () => this.placeComponent("text", point.x, point.y) },
+      { kind: "item", id: "add-image", label: "Add image here…", action: () => this.placeComponent("image", point.x, point.y) },
+      { kind: "item", id: "add-sign", label: "Add signature here…", action: () => void this.placeSignature(point.x, point.y) },
+      { kind: "item", id: "add-highlight", label: "Add highlight here", action: () => this.placeComponent("highlight", point.x, point.y) },
+      { kind: "item", id: "add-whiteout", label: "Add whiteout here", action: () => this.placeComponent("whiteout", point.x, point.y) },
+      { kind: "item", id: "add-rect", label: "Add rectangle here", action: () => this.placeComponent("rect", point.x, point.y) },
+    ];
+    if (this.clipboard) {
+      items.push(
+        { kind: "separator" },
+        { kind: "item", id: "paste", label: "Paste here", shortcut: `${mod}V`, action: () => this.pasteAt(point.x, point.y) },
+      );
+    }
+    items.push(
+      { kind: "separator" },
+      { kind: "item", id: "undo", label: "Undo", shortcut: `${mod}Z`, disabled: !this.history.length, action: () => this.undo() },
+      { kind: "item", id: "redo", label: "Redo", shortcut: `${mod}⇧Z`, disabled: !this.future.length, action: () => this.redo() },
+      { kind: "item", id: "fit", label: "Fit to view", action: () => { this.userZoomed = false; this.fit(); } },
+      { kind: "separator" },
+      { kind: "item", id: "rotate-r", label: "Rotate page ⟳", action: () => this.rotatePage(90) },
+      { kind: "item", id: "add-page", label: "Add blank page", action: () => this.addPage() },
+      { kind: "item", id: "page-props", label: "Page & document…", action: () => this.onOpenProps?.() },
+    );
+    showContextMenu(event.clientX, event.clientY, items);
+  }
+
   // ---- pages ---------------------------------------------------------------
 
   private addPage() {
@@ -770,7 +1403,7 @@ export class PdfEditor {
     const page = blankPage(current.width, current.height, `Page ${this.doc.pages.length + 1}`);
     this.doc.pages.splice(this.pageIndex + 1, 0, page);
     this.pageIndex += 1;
-    this.selectedId = null;
+    this.selectSingle(null);
     this.commit("Added blank page");
     this.scrollToPage(this.pageIndex);
   }
@@ -787,7 +1420,7 @@ export class PdfEditor {
     }));
     this.doc.pages.splice(this.pageIndex + 1, 0, copy);
     this.pageIndex += 1;
-    this.selectedId = null;
+    this.selectSingle(null);
     this.commit("Duplicated page");
     this.scrollToPage(this.pageIndex);
   }
@@ -800,7 +1433,8 @@ export class PdfEditor {
     }
     this.doc.pages.splice(this.pageIndex, 1);
     this.pageIndex = Math.min(this.pageIndex, this.doc.pages.length - 1);
-    this.selectedId = null;
+    this.selectSingle(null);
+    this.selectedPages.clear();
     this.commit("Deleted page");
     this.scrollToPage(this.pageIndex);
   }
@@ -837,18 +1471,33 @@ export class PdfEditor {
   // ---- keyboard ------------------------------------------------------------
 
   private onKey(event: KeyboardEvent) {
+    if (this.root.hidden) return;
     if (event.code === "Space") this.spaceDown = true;
-    const target = event.target as HTMLElement;
-    const inField = target.matches("input, textarea, select, [contenteditable='true']");
-    if (this.editing || inField) {
-      if (event.key === "Escape") {
+    const meta = event.metaKey || event.ctrlKey;
+    if (meta && !event.altKey && event.key.toLowerCase() === "f") {
+      if (this.optEl("find-bar") || this.optEl("find-input")) {
         event.preventDefault();
         this.finishTextEdit();
-        target.blur();
+        this.openFind();
       }
       return;
     }
-    const meta = event.metaKey || event.ctrlKey;
+    const target = event.target as HTMLElement | null;
+    const inField = isTextInputTarget(target);
+    if (this.editing || inField) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (this.watermarkOpen && this.optEl("watermark-panel")?.contains(target)) {
+          this.closeWatermarkPanel(true);
+        } else if (this.findOpen && this.optEl("find-bar")?.contains(target)) {
+          this.closeFind();
+        } else {
+          this.finishTextEdit();
+          target?.blur();
+        }
+      }
+      return;
+    }
     if (meta && event.key.toLowerCase() === "z") {
       event.preventDefault();
       if (event.shiftKey) this.redo();
@@ -860,8 +1509,32 @@ export class PdfEditor {
       this.duplicate();
       return;
     }
+    if (meta && event.key.toLowerCase() === "c") {
+      if (this.selected()) {
+        event.preventDefault();
+        this.copySelected();
+      }
+      return;
+    }
+    if (meta && event.key.toLowerCase() === "v") {
+      if (this.clipboard) {
+        event.preventDefault();
+        this.pasteAt();
+      }
+      return;
+    }
+    if (meta && (event.code === "BracketLeft" || event.code === "BracketRight")) {
+      if (this.selected()) {
+        event.preventDefault();
+        if (event.shiftKey) this.moveLayerTo(event.code === "BracketLeft" ? "back" : "front");
+        else this.nudgeLayer(event.code === "BracketLeft" ? -1 : 1);
+      }
+      return;
+    }
     if (!meta && !event.altKey && TOOL_KEYS[event.key.toLowerCase()]) {
-      this.setTool(TOOL_KEYS[event.key.toLowerCase()]!);
+      const nextTool = TOOL_KEYS[event.key.toLowerCase()]!;
+      if (nextTool === "stamp") this.toggleStampPicker();
+      else this.setTool(nextTool);
       return;
     }
     if (event.key === "Enter" && this.selected()?.type === "text") {
@@ -875,7 +1548,28 @@ export class PdfEditor {
       return;
     }
     if (event.key === "Escape") {
-      this.selectedId = null;
+      if (this.docMenuOpen) {
+        event.preventDefault();
+        this.closeDocMenu();
+        return;
+      }
+      if (this.stampPickerOpen) {
+        event.preventDefault();
+        this.closeStampPicker();
+        this.setTool("select");
+        return;
+      }
+      if (this.watermarkOpen) {
+        event.preventDefault();
+        this.closeWatermarkPanel(true);
+        return;
+      }
+      if (this.findOpen) {
+        event.preventDefault();
+        this.closeFind();
+        return;
+      }
+      this.selectSingle(null);
       this.setTool("select");
       this.render();
       return;
@@ -888,18 +1582,20 @@ export class PdfEditor {
       this.goToPage(this.pageIndex - 1);
       return;
     }
-    const selected = this.selected();
-    if (!selected) return;
+    const items = this.selectedComponents();
+    if (!items.length) return;
     const step = event.shiftKey ? 10 : 1;
-    const map: Record<string, Partial<Component>> = {
-      ArrowLeft: { x: selected.x - step },
-      ArrowRight: { x: selected.x + step },
-      ArrowUp: { y: selected.y - step },
-      ArrowDown: { y: selected.y + step },
-    };
-    if (map[event.key]) {
+    const dx = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
+    const dy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
+    if (dx !== 0 || dy !== 0) {
       event.preventDefault();
-      this.mutateSelected(map[event.key]!, "Nudged");
+      const page = this.current();
+      for (let i = 0; i < page.components.length; i++) {
+        const c = page.components[i]!;
+        if (!this.selectedIds.has(c.id)) continue;
+        page.components[i] = clampComponent({ ...c, x: c.x + dx, y: c.y + dy }, page);
+      }
+      this.commit("Nudged");
     }
   }
 
@@ -907,10 +1603,10 @@ export class PdfEditor {
     if (index < 0 || index >= this.doc.pages.length) return;
     this.finishTextEdit();
     this.pageIndex = index;
-    this.selectedId = null;
+    this.selectSingle(null);
     this.render();
     this.scrollToPage(index);
-    if (this.tool === "edittext") void this.ensureTextItems();
+    void this.ensureTextItems();
   }
 
   private duplicate() {
@@ -922,7 +1618,7 @@ export class PdfEditor {
       this.current(),
     );
     this.current().components.push(copy);
-    this.selectedId = copy.id;
+    this.selectSingle(copy.id);
     this.commit("Duplicated");
   }
 
@@ -937,6 +1633,7 @@ export class PdfEditor {
     this.status = "Undo";
     this.onChange?.(this.getDoc());
     this.render();
+    if (this.findOpen) void this.runFind(false);
   }
 
   private redo() {
@@ -949,11 +1646,21 @@ export class PdfEditor {
     this.status = "Redo";
     this.onChange?.(this.getDoc());
     this.render();
+    if (this.findOpen) void this.runFind(false);
   }
 
   private clampSelection() {
     this.pageIndex = Math.min(this.pageIndex, this.doc.pages.length - 1);
-    if (this.selectedId && !this.selected()) this.selectedId = null;
+    const validIds = new Set(this.current().components.map((c) => c.id));
+    for (const id of [...this.selectedIds]) {
+      if (!validIds.has(id)) this.selectedIds.delete(id);
+    }
+    if (this.selectedId && !validIds.has(this.selectedId)) {
+      this.selectedId = [...this.selectedIds].pop() ?? null;
+    }
+    for (const idx of [...this.selectedPages]) {
+      if (idx < 0 || idx >= this.doc.pages.length) this.selectedPages.delete(idx);
+    }
   }
 
   // ---- rendering -----------------------------------------------------------
@@ -968,6 +1675,8 @@ export class PdfEditor {
     this.renderProps();
     this.renderThumbs();
     this.renderStatus();
+    this.syncWatermarkButton();
+    this.renderFindUI();
   }
 
   private renderTools() {
@@ -1092,7 +1801,69 @@ export class PdfEditor {
           loading.textContent = this.source ? "Rendering page…" : "Loading PDF…";
           children.push(loading);
         }
-        node.replaceChildren(...children, ...page.components.map((component) => this.componentNode(component)));
+        const cropAndHf: HTMLElement[] = [];
+        if (page.cropBox) {
+          const guide = document.createElement("div");
+          guide.className = "page-crop-guide";
+          guide.setAttribute("aria-hidden", "true");
+          guide.style.left = `${page.cropBox.x}px`;
+          guide.style.top = `${page.cropBox.y}px`;
+          guide.style.width = `${page.cropBox.width}px`;
+          guide.style.height = `${page.cropBox.height}px`;
+          cropAndHf.push(guide);
+        }
+        const hf = this.doc.headerFooter;
+        if (hf) {
+          const expand = (raw: string | undefined) => {
+            if (!raw) return "";
+            const pageNum = (hf.startPage ?? 1) + index;
+            const totalPages = this.doc.pages.length;
+            const today = new Date().toISOString().slice(0, 10);
+            return raw
+              .replaceAll("{page}", String(pageNum))
+              .replaceAll("{pages}", String(totalPages))
+              .replaceAll("{date}", today)
+              .replaceAll("{title}", this.doc.title);
+          };
+          const hl = expand(hf.headerLeft);
+          const hc = expand(hf.headerCenter);
+          const hr = expand(hf.headerRight);
+          if (hl || hc || hr) {
+            const hdr = document.createElement("div");
+            hdr.className = "page-hf-preview header";
+            hdr.setAttribute("aria-hidden", "true");
+            if (hf.fontSize) hdr.style.fontSize = `${hf.fontSize}px`;
+            if (hf.color) hdr.style.color = hf.color;
+            for (const txt of [hl, hc, hr]) {
+              const span = document.createElement("span");
+              span.textContent = txt;
+              hdr.append(span);
+            }
+            cropAndHf.push(hdr);
+          }
+          const fl = expand(hf.footerLeft);
+          let fc = expand(hf.footerCenter);
+          const fr = expand(hf.footerRight);
+          if (!fc && hf.pageNumbers) {
+            const pageNum = (hf.startPage ?? 1) + index;
+            fc = `Page ${pageNum} of ${this.doc.pages.length}`;
+          }
+          if (fl || fc || fr) {
+            const ftr = document.createElement("div");
+            ftr.className = "page-hf-preview footer";
+            ftr.setAttribute("aria-hidden", "true");
+            if (hf.fontSize) ftr.style.fontSize = `${hf.fontSize}px`;
+            if (hf.color) ftr.style.color = hf.color;
+            for (const txt of [fl, fc, fr]) {
+              const span = document.createElement("span");
+              span.textContent = txt;
+              ftr.append(span);
+            }
+            cropAndHf.push(ftr);
+          }
+        }
+
+        node.replaceChildren(...children, ...page.components.map((component) => this.componentNode(component)), ...cropAndHf);
 
         const overlay = document.createElement("div");
         overlay.className = "page-overlay";
@@ -1101,6 +1872,7 @@ export class PdfEditor {
         return wrap;
       }),
     );
+    this.renderWatermarkOverlays();
   }
 
   private componentNode(component: Component): HTMLElement {
@@ -1108,6 +1880,8 @@ export class PdfEditor {
     el.className = "el";
     el.dataset.id = component.id;
     el.dataset.type = component.type;
+    if (component.role) el.dataset.role = component.role;
+    if (component.link) el.dataset.hasLink = "1";
     this.positionNode(el, component);
     el.style.opacity = String(component.opacity);
     el.style.borderRadius = component.borderRadius != null ? `${component.borderRadius}px` : "";
@@ -1141,16 +1915,122 @@ export class PdfEditor {
         ph.textContent = "Drop an image";
         el.append(ph);
       }
+    } else if (component.type === "arrow" || component.type === "pen") {
+      this.renderVectorSvg(el, component);
     }
     return el;
   }
 
+  private renderVectorSvg(el: HTMLElement, component: Component) {
+    const ns = "http://www.w3.org/2000/svg";
+    let svg = el.querySelector<SVGSVGElement>("svg");
+    if (!svg) {
+      svg = document.createElementNS(ns, "svg");
+      el.replaceChildren(svg);
+    }
+    const w = Math.max(1, component.width);
+    const h = Math.max(1, component.height);
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+
+    const color = component.color || (component.type === "arrow" ? "#dc2626" : "#111111");
+    const strokeWidth = component.strokeWidth ?? (component.type === "arrow" ? 2.5 : 2);
+    let pts: Point[] = [];
+    if (component.points && component.points.length > 0) {
+      pts = component.points;
+    } else if (component.type === "arrow") {
+      const endX = component.x2 !== undefined ? component.x2 - component.x : w;
+      const endY = component.y2 !== undefined ? component.y2 - component.y : h / 2;
+      const startY = component.x2 !== undefined || component.y2 !== undefined ? 0 : h / 2;
+      pts = [
+        { x: 0, y: startY },
+        { x: endX, y: endY },
+      ];
+    }
+
+    svg.replaceChildren();
+    if (pts.length === 1) {
+      const dot = document.createElementNS(ns, "circle");
+      dot.setAttribute("cx", String(pts[0]!.x));
+      dot.setAttribute("cy", String(pts[0]!.y));
+      dot.setAttribute("r", String(Math.max(1, strokeWidth / 2)));
+      dot.setAttribute("fill", color);
+      svg.append(dot);
+      return;
+    }
+    if (pts.length >= 2) {
+      const poly = document.createElementNS(ns, "polyline");
+      poly.setAttribute("points", pts.map((p) => `${p.x},${p.y}`).join(" "));
+      poly.setAttribute("fill", "none");
+      poly.setAttribute("stroke", color);
+      poly.setAttribute("stroke-width", String(strokeWidth));
+      poly.setAttribute("stroke-linecap", "round");
+      poly.setAttribute("stroke-linejoin", "round");
+      svg.append(poly);
+
+      if (component.type === "arrow" && component.arrowhead !== false) {
+        const tail = pts[pts.length - 2]!;
+        const tip = pts[pts.length - 1]!;
+        const angle = Math.atan2(tip.y - tail.y, tip.x - tail.x);
+        const headLen = Math.max(8, strokeWidth * 3.5);
+        const spread = Math.PI / 6;
+        const p1x = tip.x - headLen * Math.cos(angle - spread);
+        const p1y = tip.y - headLen * Math.sin(angle - spread);
+        const p2x = tip.x - headLen * Math.cos(angle + spread);
+        const p2y = tip.y - headLen * Math.sin(angle + spread);
+        const head = document.createElementNS(ns, "polygon");
+        head.setAttribute("points", `${tip.x},${tip.y} ${p1x},${p1y} ${p2x},${p2y}`);
+        head.setAttribute("fill", color);
+        svg.append(head);
+      }
+    }
+  }
+
   private renderOverlay() {
     this.root.querySelectorAll(".page-overlay").forEach((node) => node.replaceChildren());
-    const selected = this.selected();
-    if (!selected || this.editing) return;
+    if (this.findOpen && this.findMatches.length) {
+      this.findMatches.forEach((match, index) => {
+        const overlay = this.overlayNode(match.pageIndex);
+        if (!overlay) return;
+        const box = document.createElement("div");
+        box.className = index === this.findIndex ? "find-match active" : "find-match";
+        box.style.left = `${match.x}px`;
+        box.style.top = `${match.y}px`;
+        box.style.width = `${match.width}px`;
+        box.style.height = `${match.height}px`;
+        overlay.append(box);
+      });
+    }
+    if (this.drag?.kind === "marquee" && this.drag.moved) {
+      const mOverlay = this.overlayNode(this.drag.pageIndex);
+      if (mOverlay) {
+        const mBox = document.createElement("div");
+        mBox.className = "marquee-box";
+        mBox.style.left = `${Math.min(this.drag.startPt.x, this.drag.currentPt.x)}px`;
+        mBox.style.top = `${Math.min(this.drag.startPt.y, this.drag.currentPt.y)}px`;
+        mBox.style.width = `${Math.abs(this.drag.currentPt.x - this.drag.startPt.x)}px`;
+        mBox.style.height = `${Math.abs(this.drag.currentPt.y - this.drag.startPt.y)}px`;
+        mOverlay.append(mBox);
+      }
+    }
+    if (this.editing) return;
     const overlay = this.overlayNode();
     if (!overlay) return;
+    const items = this.selectedComponents();
+    if (items.length > 1) {
+      for (const item of items) {
+        const box = document.createElement("div");
+        box.className = "sel-multi";
+        box.style.left = `${item.x}px`;
+        box.style.top = `${item.y}px`;
+        box.style.width = `${item.width}px`;
+        box.style.height = `${item.height}px`;
+        overlay.append(box);
+      }
+      return;
+    }
+    const selected = items[0];
+    if (!selected) return;
     const box = document.createElement("div");
     box.className = "sel";
     box.style.left = `${selected.x}px`;
@@ -1173,10 +2053,20 @@ export class PdfEditor {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "layer";
-      button.dataset.active = String(component.id === this.selectedId);
+      button.dataset.active = String(this.selectedIds.has(component.id));
       button.innerHTML = `<small>${escape(component.role ?? component.type)}</small><span>${escape(component.name)}</span>`;
-      button.addEventListener("click", () => {
-        this.selectedId = component.id;
+      button.addEventListener("click", (event) => {
+        if (event.shiftKey) {
+          if (this.selectedIds.has(component.id)) {
+            this.selectedIds.delete(component.id);
+            this.selectedId = [...this.selectedIds].pop() ?? null;
+          } else {
+            this.selectedIds.add(component.id);
+            this.selectedId = component.id;
+          }
+        } else {
+          this.selectSingle(component.id);
+        }
         this.renderPages();
         this.renderOverlay();
         this.renderLayers();
@@ -1210,25 +2100,114 @@ export class PdfEditor {
         img.draggable = false;
         button.append(img);
       }
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "thumb-check";
+      check.checked = this.selectedPages.has(index);
+      check.setAttribute("aria-label", `Select page ${index + 1}`);
+      check.addEventListener("pointerdown", (e) => e.stopPropagation());
+      check.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (check.checked) this.selectedPages.add(index);
+        else this.selectedPages.delete(index);
+        this.syncExtractButton();
+      });
+      button.append(check);
+
       const label = document.createElement("span");
       label.textContent = `${index + 1}`;
       button.append(label);
       button.title = page.name;
       button.addEventListener("click", () => this.goToPage(index));
+      button.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const menuItems: ContextMenuItem[] = [
+          { kind: "label", text: `Page ${index + 1}` },
+          {
+            kind: "item",
+            id: "extract-page",
+            label: `Extract Page ${index + 1}…`,
+            action: () => this.onExtractPages?.([index + 1]),
+          },
+        ];
+        if (this.selectedPages.size > 0) {
+          menuItems.push({
+            kind: "item",
+            id: "extract-selected",
+            label: `Extract Selected Pages (${this.selectedPages.size})…`,
+            action: () => this.extractSelectedPages(),
+          });
+        }
+        showContextMenu(event.clientX, event.clientY, menuItems);
+      });
       thumbs.append(button);
     });
+    this.syncExtractButton();
     thumbs.querySelector<HTMLElement>(".thumb[data-active='true']")?.scrollIntoView({
       inline: "nearest",
       block: "nearest",
     });
   }
 
+  private syncExtractButton() {
+    const btn = this.optEl<HTMLButtonElement>("extract-selected-btn");
+    if (!btn) return;
+    btn.hidden = this.selectedPages.size === 0;
+    btn.textContent = `Extract (${this.selectedPages.size})`;
+  }
+
+  private extractSelectedPages() {
+    if (!this.selectedPages.size) return;
+    const pages = [...this.selectedPages].sort((a, b) => a - b).map((idx) => idx + 1);
+    this.onExtractPages?.(pages);
+  }
+
   private renderProps() {
     const props = this.el("props");
-    const selected = this.selected();
+    const selectedList = this.selectedComponents();
+    const selected = selectedList.length === 1 ? selectedList[0] : this.selected();
     this.onSelectionChange?.(selected, this.pageIndex);
     if (props.contains(document.activeElement) && document.activeElement?.matches("input, textarea, select")) {
       if (selected) this.syncPropValues(selected);
+      return;
+    }
+    if (selectedList.length > 1) {
+      props.innerHTML = `
+        <h2>${selectedList.length} selected</h2>
+        <div class="field"><label>Align</label></div>
+        <div class="prop-row">
+          <button class="btn" id="multi-align-l" type="button">Left</button>
+          <button class="btn" id="multi-align-ch" type="button">Center</button>
+          <button class="btn" id="multi-align-r" type="button">Right</button>
+        </div>
+        <div class="prop-row">
+          <button class="btn" id="multi-align-t" type="button">Top</button>
+          <button class="btn" id="multi-align-cv" type="button">Middle</button>
+          <button class="btn" id="multi-align-b" type="button">Bottom</button>
+        </div>
+        ${
+          selectedList.length >= 3
+            ? `<div class="field"><label>Distribute</label></div>
+               <div class="prop-row">
+                 <button class="btn" id="multi-dist-h" type="button">Horizontal</button>
+                 <button class="btn" id="multi-dist-v" type="button">Vertical</button>
+               </div>`
+            : ""
+        }
+        <div class="prop-row">
+          <button class="btn danger" id="multi-delete" type="button">Delete ${selectedList.length} selected</button>
+        </div>
+      `;
+      props.querySelector("#multi-align-l")?.addEventListener("click", () => this.alignSelected("left"));
+      props.querySelector("#multi-align-ch")?.addEventListener("click", () => this.alignSelected("center-h"));
+      props.querySelector("#multi-align-r")?.addEventListener("click", () => this.alignSelected("right"));
+      props.querySelector("#multi-align-t")?.addEventListener("click", () => this.alignSelected("top"));
+      props.querySelector("#multi-align-cv")?.addEventListener("click", () => this.alignSelected("center-v"));
+      props.querySelector("#multi-align-b")?.addEventListener("click", () => this.alignSelected("bottom"));
+      props.querySelector("#multi-dist-h")?.addEventListener("click", () => this.distributeSelected("h"));
+      props.querySelector("#multi-dist-v")?.addEventListener("click", () => this.distributeSelected("v"));
+      props.querySelector("#multi-delete")?.addEventListener("click", () => this.removeSelected());
       return;
     }
     if (!selected) {
@@ -1361,6 +2340,27 @@ export class PdfEditor {
         ${selected.role ? "" : numField("Radius", "prop-radius", selected.borderRadius ?? 0)}`
           : ""
       }
+      ${
+        selected.type === "arrow" || selected.type === "pen"
+          ? `
+        <div class="xywh">
+          <div class="field"><label>Color</label><input id="prop-stroke-color" type="color" value="${cssColorToHex(selected.color ?? (selected.type === "arrow" ? "#dc2626" : "#111111"))}" /></div>
+          ${numField("Stroke", "prop-stroke-width", selected.strokeWidth ?? (selected.type === "arrow" ? 2.5 : 2), 0.5)}
+        </div>
+        ${
+          selected.type === "arrow"
+            ? `<label class="modal-check"><input id="prop-arrowhead" type="checkbox" ${selected.arrowhead !== false ? "checked" : ""} /> Arrowhead</label>`
+            : ""
+        }`
+          : ""
+      }
+      <div class="field">
+        <label>Link URL</label>
+        <div class="prop-row">
+          <input id="prop-link" type="url" placeholder="https://example.com" value="${escape(selected.link ?? "")}" />
+          <button class="btn" id="prop-link-modal" type="button">Edit…</button>
+        </div>
+      </div>
     `;
 
     const bindNum = (id: string, key: keyof Component) => {
@@ -1395,6 +2395,33 @@ export class PdfEditor {
     props.querySelector("#prop-resign")?.addEventListener("click", () => {
       void this.placeSignature(selected.x, selected.y, selected.id);
     });
+    this.bindField("prop-stroke-color", (value) => this.mutateSelected({ color: value }, "Stroke color"), "input");
+    this.bindField("prop-stroke-width", (value) => this.mutateSelected({ strokeWidth: clampNumber(Number(value), 0.5, 24, 2) }, "Stroke width"));
+    const arrowHeadEl = props.querySelector<HTMLInputElement>("#prop-arrowhead");
+    arrowHeadEl?.addEventListener("change", () => this.mutateSelected({ arrowhead: arrowHeadEl.checked }, "Arrowhead"));
+    const linkEl = props.querySelector<HTMLInputElement>("#prop-link");
+    linkEl?.addEventListener("change", () => {
+      const raw = linkEl.value.trim();
+      if (!raw) {
+        this.mutateSelected({ link: undefined }, "Removed link");
+        return;
+      }
+      try {
+        const u = new URL(raw);
+        if (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "mailto:") {
+          this.mutateSelected({ link: raw }, "Updated link");
+        } else {
+          this.status = "Link must start with http://, https://, or mailto:";
+          this.renderStatus();
+        }
+      } catch {
+        this.status = "Invalid link URL";
+        this.renderStatus();
+      }
+    });
+    props.querySelector("#prop-link-modal")?.addEventListener("click", () => {
+      openLinkModal(selected.link, (link) => this.mutateSelected({ link }, link ? "Updated link" : "Removed link"));
+    });
   }
 
   private syncPropValues(selected: Component) {
@@ -1412,6 +2439,831 @@ export class PdfEditor {
       if (!field || field === document.activeElement || value == null) continue;
       if (field.value !== value) field.value = value;
     }
+  }
+
+
+  // ---- find ----------------------------------------------------------------
+
+  private bindFind() {
+    this.optEl("find-btn")?.addEventListener("click", () => {
+      if (this.findOpen) this.closeFind();
+      else this.openFind();
+    });
+    const input = this.optEl<HTMLInputElement>("find-input");
+    input?.addEventListener("input", () => {
+      this.findQuery = input.value;
+      void this.runFind(true);
+    });
+    input?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        this.stepFind(event.shiftKey ? -1 : 1);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeFind();
+      } else if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        event.stopPropagation();
+        input.focus();
+        input.select();
+      }
+    });
+    this.optEl("find-prev")?.addEventListener("click", () => this.stepFind(-1));
+    this.optEl("find-next")?.addEventListener("click", () => this.stepFind(1));
+    this.optEl("find-close")?.addEventListener("click", () => this.closeFind());
+  }
+
+  private openFind() {
+    this.findOpen = true;
+    const input = this.optEl<HTMLInputElement>("find-input");
+    if (input) {
+      if (this.findQuery && input.value !== this.findQuery) input.value = this.findQuery;
+      else this.findQuery = input.value;
+    }
+    this.renderFindUI();
+    if (input) {
+      input.focus();
+      input.select();
+    }
+    if (this.findQuery.trim()) void this.runFind(true);
+    else void this.ensureAllTextItems();
+  }
+
+  private closeFind(redraw = true) {
+    this.findOpen = false;
+    this.findSeq++;
+    this.findMatches = [];
+    this.findIndex = -1;
+    this.renderFindUI();
+    if (redraw) this.renderOverlay();
+  }
+
+  private renderFindUI() {
+    const btn = this.optEl("find-btn");
+    if (btn) {
+      btn.classList.toggle("active", this.findOpen);
+      btn.setAttribute("aria-pressed", String(this.findOpen));
+      btn.setAttribute("aria-expanded", String(this.findOpen));
+    }
+    const bar = this.optEl("find-bar");
+    if (bar) {
+      bar.hidden = !this.findOpen;
+      bar.classList.toggle("open", this.findOpen);
+    }
+    const total = this.findMatches.length;
+    const active = total > 0 && this.findIndex >= 0 ? this.findIndex + 1 : 0;
+    const count = this.optEl("find-count");
+    if (count) {
+      count.textContent = `${active} / ${total}`;
+      count.dataset.empty = this.findQuery.trim().length > 0 && total === 0 ? "1" : "0";
+    }
+    const prev = this.optEl<HTMLButtonElement>("find-prev");
+    if (prev) prev.disabled = total === 0;
+    const next = this.optEl<HTMLButtonElement>("find-next");
+    if (next) next.disabled = total === 0;
+  }
+
+  private async ensureAllTextItems() {
+    if (!this.source) return;
+    await Promise.all(this.doc.pages.map((page) => this.ensureTextItems(page)));
+  }
+
+  private async runFind(resetIndex: boolean) {
+    const seq = ++this.findSeq;
+    const query = this.findQuery;
+    if (!query.trim()) {
+      this.findMatches = [];
+      this.findIndex = -1;
+      this.renderFindUI();
+      this.renderOverlay();
+      return;
+    }
+    await this.ensureAllTextItems();
+    if (seq !== this.findSeq || !this.findOpen) return;
+
+    const matches = this.collectFindMatches(query);
+    this.findMatches = matches;
+    if (!matches.length) {
+      this.findIndex = -1;
+      this.renderFindUI();
+      this.renderOverlay();
+      return;
+    }
+
+    if (resetIndex || this.findIndex < 0) {
+      const fromCurrent = matches.findIndex((m) => m.pageIndex >= this.pageIndex);
+      this.findIndex = fromCurrent >= 0 ? fromCurrent : 0;
+      this.focusFindMatch(this.findIndex);
+    } else {
+      this.findIndex = Math.min(this.findIndex, matches.length - 1);
+      this.renderFindUI();
+      this.renderOverlay();
+    }
+  }
+
+  private stepFind(delta: 1 | -1) {
+    if (!this.findMatches.length) return;
+    const total = this.findMatches.length;
+    this.findIndex = (this.findIndex + delta + total) % total;
+    this.focusFindMatch(this.findIndex);
+  }
+
+  private focusFindMatch(index: number) {
+    const match = this.findMatches[index];
+    if (!match) return;
+    const page = this.doc.pages[match.pageIndex];
+    if (!page) return;
+    this.focusPage(match.pageIndex);
+    const viewport = this.el("viewport");
+    const vw = viewport.clientWidth;
+    const vh = viewport.clientHeight;
+    if (vw > 0 && vh > 0) {
+      const stageX = (this.stageWidth() - page.width) / 2 + match.x;
+      const stageY = this.pageTop(match.pageIndex) + match.y;
+      const vx0 = this.panX + stageX * this.zoom;
+      const vx1 = this.panX + (stageX + match.width) * this.zoom;
+      const vy0 = this.panY + stageY * this.zoom;
+      const vy1 = this.panY + (stageY + match.height) * this.zoom;
+      const mx = Math.min(48, vw * 0.15);
+      const my = Math.min(64, vh * 0.2);
+      let moved = false;
+      if (vx0 < mx || vx1 > vw - mx) {
+        this.panX = vw / 2 - (stageX + match.width / 2) * this.zoom;
+        moved = true;
+      }
+      if (vy0 < my || vy1 > vh - my) {
+        this.panY = vh / 2 - (stageY + match.height / 2) * this.zoom;
+        moved = true;
+      }
+      if (moved) {
+        this.applyTransform();
+        this.scheduleSharpen();
+      }
+    }
+    this.renderFindUI();
+    this.renderOverlay();
+  }
+
+  private collectFindMatches(query: string): FindMatch[] {
+    const needle = query.toLowerCase();
+    const results: FindMatch[] = [];
+    for (let pageIndex = 0; pageIndex < this.doc.pages.length; pageIndex++) {
+      const page = this.doc.pages[pageIndex]!;
+      const pageMatches: FindMatch[] = [];
+
+      const items = this.textItems.get(this.pageKey(page)) ?? [];
+      const replacedIndices = new Set<number>();
+      for (const component of page.components) {
+        if (component.type !== "text" || !component.replaces) continue;
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < items.length; i++) {
+          if (replacedIndices.has(i)) continue;
+          const item = items[i]!;
+          if (item.text !== component.replaces) continue;
+          const dist = Math.hypot(item.x - component.x, item.y - component.y);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) replacedIndices.add(bestIdx);
+      }
+
+      for (let i = 0; i < items.length; i++) {
+        if (replacedIndices.has(i)) continue;
+        const item = items[i]!;
+        const lower = item.text.toLowerCase();
+        const weight = item.bold ? 700 : 400;
+        const totalW = this.measureTextWidth(item.text, item.fontSize, weight, "Helvetica, Arial, sans-serif");
+        let from = 0;
+        while (from <= lower.length - needle.length) {
+          const pos = lower.indexOf(needle, from);
+          if (pos < 0) break;
+          const startFrac =
+            totalW > 0
+              ? this.measureTextWidth(item.text.slice(0, pos), item.fontSize, weight, "Helvetica, Arial, sans-serif") / totalW
+              : pos / Math.max(1, item.text.length);
+          const endFrac =
+            totalW > 0
+              ? this.measureTextWidth(item.text.slice(0, pos + needle.length), item.fontSize, weight, "Helvetica, Arial, sans-serif") / totalW
+              : (pos + needle.length) / Math.max(1, item.text.length);
+          pageMatches.push({
+            pageIndex,
+            x: item.x + item.width * startFrac,
+            y: item.y,
+            width: Math.max(4, item.width * (endFrac - startFrac)),
+            height: Math.max(4, item.height),
+          });
+          from = pos + Math.max(1, needle.length);
+        }
+      }
+
+      for (const component of page.components) {
+        if (component.type !== "text") continue;
+        const text = component.text ?? "";
+        if (!text) continue;
+        const fontSize = component.fontSize ?? 12;
+        const fontWeight = component.fontWeight ?? 400;
+        const fontFamily = component.fontFamily ?? "Helvetica, Arial, sans-serif";
+        const lineHeight = (component.lineHeight ?? 1.25) * fontSize;
+        const pad = component.padding ?? 0;
+        const maxWidth = Math.max(1, component.width - 2 * pad);
+        const lines = this.wrapTextLines(text, maxWidth, fontSize, fontWeight, fontFamily);
+        lines.forEach((line, lineIdx) => {
+          if (!line) return;
+          const lower = line.toLowerCase();
+          const lineWidth = this.measureTextWidth(line, fontSize, fontWeight, fontFamily);
+          let lx = component.x + pad;
+          if (component.textAlign === "center") lx = component.x + (component.width - lineWidth) / 2;
+          else if (component.textAlign === "right") lx = component.x + component.width - pad - lineWidth;
+          const ly = component.y + pad + lineIdx * lineHeight;
+          let from = 0;
+          while (from <= lower.length - needle.length) {
+            const pos = lower.indexOf(needle, from);
+            if (pos < 0) break;
+            const prefixW = this.measureTextWidth(line.slice(0, pos), fontSize, fontWeight, fontFamily);
+            const matchW = this.measureTextWidth(line.slice(pos, pos + needle.length), fontSize, fontWeight, fontFamily);
+            pageMatches.push({
+              pageIndex,
+              x: lx + prefixW,
+              y: ly,
+              width: Math.max(4, matchW),
+              height: Math.max(fontSize, lineHeight),
+            });
+            from = pos + Math.max(1, needle.length);
+          }
+        });
+      }
+
+      pageMatches.sort((a, b) => a.y - b.y || a.x - b.x);
+      results.push(...pageMatches);
+    }
+    return results;
+  }
+
+  private measureCtx(): CanvasRenderingContext2D | null {
+    if (typeof document === "undefined") return null;
+    if (!this.textMeasureCtx) {
+      const canvas = document.createElement("canvas");
+      this.textMeasureCtx = canvas.getContext("2d");
+    }
+    return this.textMeasureCtx;
+  }
+
+  private measureTextWidth(text: string, fontSize: number, fontWeight = 400, fontFamily = "Helvetica, Arial, sans-serif"): number {
+    const ctx = this.measureCtx();
+    if (!ctx) return text.length * fontSize * 0.55;
+    ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+    return ctx.measureText(text).width;
+  }
+
+  private wrapTextLines(text: string, maxWidth: number, fontSize: number, fontWeight: number, fontFamily: string): string[] {
+    const out: string[] = [];
+    for (const paragraph of text.replace(/\r\n?/g, "\n").split("\n")) {
+      const words = paragraph.split(/(\s+)/).filter((w) => w.length);
+      let line = "";
+      for (const word of words) {
+        const candidate = line + word;
+        if (line && this.measureTextWidth(candidate.trimEnd(), fontSize, fontWeight, fontFamily) > maxWidth && word.trim()) {
+          out.push(line.trimEnd());
+          line = word.trimStart();
+        } else {
+          line = candidate;
+        }
+      }
+      out.push(line.trimEnd());
+    }
+    return out;
+  }
+
+  // ---- watermark -----------------------------------------------------------
+
+  private bindWatermark() {
+    this.optEl("doc-menu-watermark")?.addEventListener("click", () => {
+      this.closeDocMenu();
+      if (this.watermarkOpen) this.closeWatermarkPanel(true);
+      else this.openWatermarkPanel();
+    });
+    const panel = this.optEl("watermark-panel");
+    const fieldIds = ["watermark-text", "watermark-opacity", "watermark-size", "watermark-color", "watermark-angle"];
+    for (const id of fieldIds) {
+      const field = this.optEl(id);
+      if (!field) continue;
+      field.addEventListener("input", () => this.onWatermarkInput());
+      field.addEventListener("change", () => this.onWatermarkInput());
+    }
+    panel?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeWatermarkPanel(true);
+      } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
+        event.preventDefault();
+        this.applyWatermark();
+      }
+    });
+    this.optEl("watermark-apply")?.addEventListener("click", () => this.applyWatermark());
+    this.optEl("watermark-clear")?.addEventListener("click", () => this.clearWatermark());
+    window.addEventListener("pointerdown", (event) => {
+      if (!this.watermarkOpen) return;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      const panelEl = this.optEl("watermark-panel");
+      const btnEl = this.optEl("doc-menu-watermark");
+      if (panelEl?.contains(target) || btnEl?.contains(target)) return;
+      this.closeWatermarkPanel(true);
+    });
+  }
+
+  private openWatermarkPanel() {
+    this.finishTextEdit();
+    this.watermarkOpen = true;
+    const wm = this.doc.watermark;
+    const textEl = this.optEl<HTMLInputElement | HTMLTextAreaElement>("watermark-text");
+    const opacityEl = this.optEl<HTMLInputElement>("watermark-opacity");
+    const sizeEl = this.optEl<HTMLInputElement>("watermark-size");
+    const colorEl = this.optEl<HTMLInputElement>("watermark-color");
+    const angleEl = this.optEl<HTMLInputElement>("watermark-angle");
+
+    if (textEl) textEl.value = wm?.text ?? "";
+    if (opacityEl) {
+      const op = clampNumber(wm?.opacity ?? DEFAULT_WATERMARK.opacity, 0, 1, DEFAULT_WATERMARK.opacity);
+      const max = Number(opacityEl.max);
+      opacityEl.value = String(Number.isFinite(max) && max > 1 ? Math.round(op * max) : op);
+    }
+    if (sizeEl) sizeEl.value = String(clampNumber(wm?.fontSize ?? DEFAULT_WATERMARK.fontSize, 6, 300, DEFAULT_WATERMARK.fontSize));
+    if (colorEl) colorEl.value = cssColorToHex(wm?.color ?? DEFAULT_WATERMARK.color);
+    if (angleEl) angleEl.value = String(clampNumber(wm?.angle ?? DEFAULT_WATERMARK.angle, -180, 180, DEFAULT_WATERMARK.angle));
+
+    this.watermarkDraft = wm ? { ...wm } : null;
+    const panel = this.optEl("watermark-panel");
+    if (panel) {
+      panel.hidden = false;
+      panel.classList.add("open");
+    }
+    this.syncWatermarkButton();
+    if (textEl) {
+      textEl.focus();
+      textEl.select();
+    }
+  }
+
+  private closeWatermarkPanel(restorePreview: boolean) {
+    this.watermarkOpen = false;
+    this.watermarkDraft = undefined;
+    const panel = this.optEl("watermark-panel");
+    if (panel) {
+      panel.hidden = true;
+      panel.classList.remove("open");
+    }
+    this.syncWatermarkButton();
+    if (restorePreview) this.renderWatermarkOverlays();
+  }
+
+  private onWatermarkInput() {
+    this.watermarkDraft = this.readWatermarkInputs();
+    this.renderWatermarkOverlays();
+  }
+
+  private readWatermarkInputs(): WatermarkConfig | null {
+    const textEl = this.optEl<HTMLInputElement | HTMLTextAreaElement>("watermark-text");
+    const text = textEl?.value.trim() ?? "";
+    if (!text) return null;
+
+    const opacityEl = this.optEl<HTMLInputElement>("watermark-opacity");
+    const sizeEl = this.optEl<HTMLInputElement>("watermark-size");
+    const colorEl = this.optEl<HTMLInputElement>("watermark-color");
+    const angleEl = this.optEl<HTMLInputElement>("watermark-angle");
+
+    let opacity: number = DEFAULT_WATERMARK.opacity;
+    if (opacityEl && opacityEl.value !== "") {
+      const raw = Number(opacityEl.value);
+      const max = Number(opacityEl.max);
+      const normalized = Number.isFinite(max) && max > 1 ? raw / max : raw;
+      opacity = clampNumber(normalized, 0, 1, DEFAULT_WATERMARK.opacity);
+    }
+    const rawSize = sizeEl && sizeEl.value !== "" ? Number(sizeEl.value) : NaN;
+    const fontSize = clampNumber(rawSize, 6, 300, DEFAULT_WATERMARK.fontSize);
+    const color = colorEl?.value?.trim() || DEFAULT_WATERMARK.color;
+    const rawAngle = angleEl && angleEl.value !== "" ? Number(angleEl.value) : NaN;
+    const angle = clampNumber(rawAngle, -180, 180, DEFAULT_WATERMARK.angle);
+    return { text, opacity, fontSize, color, angle };
+  }
+
+  private applyWatermark() {
+    const next = this.readWatermarkInputs();
+    this.doc.watermark = next;
+    this.closeWatermarkPanel(false);
+    this.commit(next ? "Updated watermark" : "Cleared watermark");
+  }
+
+  private clearWatermark() {
+    const textEl = this.optEl<HTMLInputElement | HTMLTextAreaElement>("watermark-text");
+    if (textEl) textEl.value = "";
+    this.doc.watermark = null;
+    this.closeWatermarkPanel(false);
+    this.commit("Cleared watermark");
+  }
+
+  private syncWatermarkButton() {
+    const btn = this.optEl("doc-menu-watermark");
+    if (!btn) return;
+    const hasWatermark = Boolean(this.doc.watermark?.text?.trim());
+    btn.classList.toggle("active", this.watermarkOpen);
+    btn.classList.toggle("has-watermark", hasWatermark);
+  }
+
+  private bindDocMenu() {
+    const btn = this.optEl("doc-menu-btn");
+    const menu = this.optEl("doc-menu");
+    btn?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.toggleDocMenu();
+    });
+    window.addEventListener("pointerdown", (event) => {
+      if (!this.docMenuOpen) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (menu?.contains(target) || btn?.contains(target))) return;
+      this.closeDocMenu();
+    });
+    this.optEl("doc-menu-hf")?.addEventListener("click", () => {
+      this.closeDocMenu();
+      openHeaderFooterModal(this.doc.headerFooter, (next: HeaderFooterConfig | null) => {
+        this.doc.headerFooter = next ?? undefined;
+        this.commit(next ? "Updated header/footer" : "Cleared header/footer");
+      });
+    });
+    this.optEl("doc-menu-forms")?.addEventListener("click", () => {
+      this.closeDocMenu();
+      this.onRequestForms?.();
+    });
+    this.optEl("doc-menu-metadata")?.addEventListener("click", () => {
+      this.closeDocMenu();
+      openMetadataModal(this.doc.metadata, this.doc.title, (next) => {
+        this.doc.metadata = next ?? undefined;
+        this.commit(next ? "Updated metadata" : "Cleared metadata");
+      });
+    });
+    this.optEl("doc-menu-crop")?.addEventListener("click", () => {
+      this.closeDocMenu();
+      openCropModal(this.current(), this.doc.pages.length, (cropBox, scope) => {
+        if (scope === "all") {
+          for (const page of this.doc.pages) page.cropBox = cropBox;
+        } else {
+          this.current().cropBox = cropBox;
+        }
+        this.commit(cropBox ? "Updated crop margins" : "Reset crop margins");
+      });
+    });
+    this.optEl("doc-menu-ocr")?.addEventListener("click", () => {
+      this.closeDocMenu();
+      this.onRequestOcr?.();
+    });
+    this.optEl("doc-menu-redact")?.addEventListener("click", () => {
+      this.closeDocMenu();
+      this.onDownloadRedacted?.();
+    });
+  }
+
+  private toggleDocMenu(force?: boolean) {
+    const next = force ?? !this.docMenuOpen;
+    this.docMenuOpen = next;
+    const btn = this.optEl("doc-menu-btn");
+    const menu = this.optEl("doc-menu");
+    if (menu) menu.hidden = !next;
+    if (btn) btn.setAttribute("aria-expanded", String(next));
+  }
+
+  private closeDocMenu() {
+    if (!this.docMenuOpen) return;
+    this.toggleDocMenu(false);
+  }
+
+  private bindStampPicker() {
+    const picker = this.optEl("stamp-picker");
+    const stampBtn = this.root.querySelector<HTMLElement>('[data-tool="stamp"]');
+    picker?.querySelectorAll<HTMLButtonElement>(".stamp-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const preset = chip.dataset.stamp ?? "APPROVED";
+        this.placeStampPreset(preset);
+      });
+    });
+    window.addEventListener("pointerdown", (event) => {
+      if (!this.stampPickerOpen) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (picker?.contains(target) || stampBtn?.contains(target))) return;
+      this.closeStampPicker();
+      if (this.tool === "stamp") this.setTool("select");
+    });
+  }
+
+  private toggleStampPicker(force?: boolean) {
+    const next = force ?? !this.stampPickerOpen;
+    this.stampPickerOpen = next;
+    const picker = this.optEl("stamp-picker");
+    const stampBtn = this.root.querySelector<HTMLElement>('[data-tool="stamp"]');
+    if (picker) {
+      picker.hidden = !next;
+      if (next && stampBtn) {
+        const rect = stampBtn.getBoundingClientRect();
+        if (rect.width > 0) {
+          picker.style.left = `${Math.round(rect.right + 8)}px`;
+          picker.style.top = `${Math.round(Math.max(52, rect.top))}px`;
+        }
+      }
+    }
+    if (next) this.setTool("stamp");
+    else if (this.tool === "stamp") this.setTool("select");
+  }
+
+  private closeStampPicker() {
+    if (!this.stampPickerOpen) return;
+    this.stampPickerOpen = false;
+    const picker = this.optEl("stamp-picker");
+    if (picker) picker.hidden = true;
+  }
+
+  private visiblePageCenter(): Point {
+    const page = this.current();
+    const viewport = this.optEl("viewport");
+    const pageEl = this.pageNode();
+    if (viewport && pageEl) {
+      const vRect = viewport.getBoundingClientRect();
+      const pRect = pageEl.getBoundingClientRect();
+      if (pRect.width > 0 && pRect.height > 0) {
+        const cx = ((vRect.left + vRect.width / 2 - pRect.left) / pRect.width) * page.width;
+        const cy = ((vRect.top + vRect.height / 2 - pRect.top) / pRect.height) * page.height;
+        return {
+          x: Math.max(24, Math.min(page.width - 24, cx)),
+          y: Math.max(24, Math.min(page.height - 24, cy)),
+        };
+      }
+    }
+    return { x: page.width / 2, y: page.height / 2 };
+  }
+
+  private placeStampPreset(preset: string) {
+    const center = this.visiblePageCenter();
+    const page = this.current();
+    const base = defaultComponent("stamp", 0, 0);
+    const today = new Date().toISOString().slice(0, 10);
+    const styles: Record<string, Partial<Component>> = {
+      APPROVED: {
+        name: "Stamp: APPROVED",
+        text: "APPROVED",
+        color: "#15803d",
+        background: "rgba(21, 128, 61, 0.08)",
+        border: "2px solid #15803d",
+        width: 140,
+      },
+      CONFIDENTIAL: {
+        name: "Stamp: CONFIDENTIAL",
+        text: "CONFIDENTIAL",
+        color: "#b91c1c",
+        background: "rgba(185, 28, 28, 0.08)",
+        border: "2px solid #b91c1c",
+        width: 168,
+      },
+      DRAFT: {
+        name: "Stamp: DRAFT",
+        text: "DRAFT",
+        color: "#b45309",
+        background: "rgba(180, 83, 9, 0.08)",
+        border: "2px solid #b45309",
+        width: 120,
+      },
+      CHECK: {
+        name: "Stamp: ✓ APPROVED",
+        text: "✓ APPROVED",
+        color: "#15803d",
+        background: "rgba(21, 128, 61, 0.08)",
+        border: "2px solid #15803d",
+        width: 152,
+      },
+      CROSS: {
+        name: "Stamp: ✕ REJECTED",
+        text: "✕ REJECTED",
+        color: "#b91c1c",
+        background: "rgba(185, 28, 28, 0.08)",
+        border: "2px solid #b91c1c",
+        width: 152,
+      },
+      DATE: {
+        name: "Stamp: Date",
+        text: today,
+        color: "#334155",
+        background: "rgba(51, 65, 85, 0.08)",
+        border: "2px solid #334155",
+        width: 136,
+      },
+    };
+    const stamp = clampComponent(
+      {
+        ...base,
+        ...(styles[preset] ?? styles.APPROVED),
+        role: "stamp",
+        type: "text",
+      },
+      page,
+    );
+    stamp.x = snap(center.x - stamp.width / 2, true);
+    stamp.y = snap(center.y - stamp.height / 2, true);
+    const placed = clampComponent(stamp, page);
+    page.components.push(placed);
+    this.selectSingle(placed.id);
+    this.closeStampPicker();
+    this.setTool("select");
+    this.commit("Added stamp");
+  }
+
+  private startDraw(tool: "arrow" | "pen", pageIndex: number, x: number, y: number) {
+    const page = this.doc.pages[pageIndex] ?? this.current();
+    const comp: Component = {
+      ...defaultComponent(tool, x, y),
+      x,
+      y,
+      width: 12,
+      height: 12,
+      points: tool === "arrow" ? [{ x: 0, y: 0 }, { x: 0, y: 0 }] : [{ x: 0, y: 0 }],
+    };
+    page.components.push(comp);
+    this.selectSingle(comp.id);
+    this.drag = {
+      kind: "draw",
+      tool,
+      pageIndex,
+      id: comp.id,
+      rawPoints: [{ x, y }],
+      moved: false,
+    };
+    this.renderPages();
+  }
+
+  private updateDrawnComponent(drag: Extract<NonNullable<PdfEditor["drag"]>, { kind: "draw" }>) {
+    const page = this.doc.pages[drag.pageIndex] ?? this.current();
+    const index = page.components.findIndex((c) => c.id === drag.id);
+    if (index < 0) return;
+    const pts = drag.rawPoints;
+    const minX = Math.min(...pts.map((p) => p.x));
+    const minY = Math.min(...pts.map((p) => p.y));
+    const maxX = Math.max(...pts.map((p) => p.x));
+    const maxY = Math.max(...pts.map((p) => p.y));
+    const width = Math.max(12, maxX - minX);
+    const height = Math.max(12, maxY - minY);
+    const x = Math.max(0, Math.min(minX, page.width - width));
+    const y = Math.max(0, Math.min(minY, page.height - height));
+    const localPoints = pts.map((p) => ({ x: p.x - x, y: p.y - y }));
+    const updated: Component = {
+      ...page.components[index]!,
+      x,
+      y,
+      width,
+      height,
+      points: localPoints,
+      arrowhead: drag.tool === "arrow",
+    };
+    page.components[index] = updated;
+    const node = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
+    if (node) {
+      this.positionNode(node, updated);
+      this.renderVectorSvg(node, updated);
+    }
+  }
+
+  private finishDraw(drag: Extract<NonNullable<PdfEditor["drag"]>, { kind: "draw" }>) {
+    const page = this.doc.pages[drag.pageIndex] ?? this.current();
+    const index = page.components.findIndex((c) => c.id === drag.id);
+    if (index >= 0) {
+      const comp = page.components[index]!;
+      if (drag.tool === "arrow" && !drag.moved) {
+        const w = 100;
+        const h = 40;
+        const x = Math.max(0, Math.min(comp.x, page.width - w));
+        const y = Math.max(0, Math.min(comp.y - h, page.height - h));
+        page.components[index] = clampComponent(
+          {
+            ...comp,
+            x,
+            y,
+            width: w,
+            height: h,
+            arrowhead: true,
+            points: [{ x: 0, y: h }, { x: w, y: 0 }],
+          },
+          page,
+        );
+      } else if (drag.tool === "pen") {
+        let pts = comp.points ?? [];
+        if (pts.length > 120) {
+          const step = Math.ceil(pts.length / 120);
+          const sampled = pts.filter((_, i) => i === 0 || i === pts.length - 1 || i % step === 0);
+          pts = sampled;
+        } else if (pts.length === 1) {
+          pts = [{ x: 6, y: 6 }, { x: 6.5, y: 6.5 }];
+        }
+        page.components[index] = { ...comp, points: pts, arrowhead: false };
+      }
+    }
+    this.selectSingle(drag.id);
+    this.setTool("select");
+    this.commit(drag.tool === "arrow" ? "Added arrow" : "Added drawing");
+  }
+
+  private async onPaste(event: ClipboardEvent) {
+    if (this.root.hidden || this.editing) return;
+    if (document.querySelector(".dialog-backdrop")) return;
+    const target = event.target as HTMLElement | null;
+    if (isTextInputTarget(target)) return;
+    const items = [...(event.clipboardData?.items ?? [])];
+    let file: File | null = null;
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        file = item.getAsFile();
+        if (file) break;
+      }
+    }
+    if (!file) {
+      const files = [...(event.clipboardData?.files ?? [])];
+      file = files.find((f) => f.type.startsWith("image/")) ?? null;
+    }
+    if (!file) return;
+    event.preventDefault();
+    let src: string;
+    try {
+      src = await toPngDataUrl(file);
+    } catch {
+      this.status = "Could not read pasted image";
+      this.renderStatus();
+      return;
+    }
+    const page = this.current();
+    const dims = await imageSize(src);
+    let width = Math.min(240, page.width * 0.6);
+    let height = Math.min(180, page.height * 0.6);
+    if (dims && dims.width > 0 && dims.height > 0) {
+      const maxW = page.width * 0.6;
+      const maxH = page.height * 0.6;
+      const scale = Math.min(maxW / dims.width, maxH / dims.height, 1);
+      width = Math.max(16, dims.width * scale);
+      height = Math.max(16, dims.height * scale);
+    }
+    const center = this.visiblePageCenter();
+    const created: Component = clampComponent(
+      {
+        ...defaultComponent("image", 0, 0),
+        name: file.name || "Pasted image",
+        src,
+        width,
+        height,
+        x: snap(center.x - width / 2, true),
+        y: snap(center.y - height / 2, true),
+      },
+      page,
+    );
+    page.components.push(created);
+    this.selectSingle(created.id);
+    this.commit("Pasted image");
+  }
+
+  private activeWatermark(): WatermarkConfig | null {
+    const wm = this.watermarkOpen && this.watermarkDraft !== undefined ? this.watermarkDraft : this.doc.watermark;
+    if (!wm?.text?.trim()) return null;
+    return wm;
+  }
+
+  private renderWatermarkOverlays() {
+    const wm = this.activeWatermark();
+    this.root.querySelectorAll<HTMLElement>(".page").forEach((pageEl) => {
+      let overlay = pageEl.querySelector<HTMLElement>(".page-watermark");
+      if (!wm) {
+        overlay?.remove();
+        return;
+      }
+      if (!overlay) {
+        overlay = document.createElement("div");
+        overlay.className = "page-watermark";
+        overlay.setAttribute("aria-hidden", "true");
+        const textEl = document.createElement("div");
+        textEl.className = "page-watermark-text";
+        overlay.append(textEl);
+        pageEl.append(overlay);
+      }
+      const textEl = overlay.querySelector<HTMLElement>(".page-watermark-text")!;
+      const fontSize = clampNumber(wm.fontSize ?? DEFAULT_WATERMARK.fontSize, 6, 300, DEFAULT_WATERMARK.fontSize);
+      const opacity = clampNumber(wm.opacity ?? DEFAULT_WATERMARK.opacity, 0, 1, DEFAULT_WATERMARK.opacity);
+      const color = wm.color?.trim() || DEFAULT_WATERMARK.color;
+      const angle = clampNumber(wm.angle ?? DEFAULT_WATERMARK.angle, -180, 180, DEFAULT_WATERMARK.angle);
+      textEl.textContent = wm.text.trim();
+      textEl.style.fontSize = `${fontSize}px`;
+      textEl.style.opacity = String(opacity);
+      textEl.style.color = color;
+      textEl.style.transform = `rotate(${angle}deg)`;
+      textEl.style.fontWeight = "700";
+      textEl.style.fontFamily = "Helvetica, Arial, sans-serif";
+      textEl.style.lineHeight = "1.2";
+    });
   }
 
   private bindField(id: string, apply: (value: string) => void, eventName: "change" | "input" = "change") {
@@ -1462,5 +3314,18 @@ function resizeBox(origin: Component, handle: Handle, dx: number, dy: number, us
     height = origin.height - dy;
     y = origin.y + dy;
   }
-  return { ...origin, x: snap(x, useGrid), y: snap(y, useGrid), width: Math.max(4, snap(width, useGrid)), height: Math.max(4, snap(height, useGrid)) };
+  const nextW = Math.max(4, snap(width, useGrid));
+  const nextH = Math.max(4, snap(height, useGrid));
+  let points = origin.points;
+  if (points && points.length > 0) {
+    const sx = nextW / Math.max(1, origin.width);
+    const sy = nextH / Math.max(1, origin.height);
+    points = points.map((p) => ({ x: p.x * sx, y: p.y * sy }));
+  }
+  return { ...origin, x: snap(x, useGrid), y: snap(y, useGrid), width: nextW, height: nextH, ...(points ? { points } : {}) };
+}
+
+function clampNumber(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
 }

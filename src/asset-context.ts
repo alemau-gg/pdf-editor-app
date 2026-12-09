@@ -34,7 +34,7 @@ function changedStyle(before: Block, after: Block): string[] {
 function describeBlock(before: Block, after: Block): string | null {
   const parts: string[] = [];
   if (before.content !== after.content) {
-    parts.push(after.type === "text" ? `text is now ${quote(String(after.content))}` : "image replaced");
+    parts.push(after.type === "text" ? `text is now ${quote(String(after.content))}` : after.type === "qrcode" ? `QR content is now ${quote(String(after.content))}` : "image replaced");
   }
   if (differs(before.position.x, after.position.x) || differs(before.position.y, after.position.y)) {
     parts.push(`moved to (${mm(after.position.x)}, ${mm(after.position.y)}) mm`);
@@ -62,7 +62,14 @@ export function describeAssetChanges(docId: string, version: number, baseline: A
       after.set(block.name, block);
       const old = before.get(block.name);
       if (!old) {
-        const what = block.type === "text" ? `text ${quote(String(block.content))}` : "an image";
+        const what =
+          block.type === "text"
+            ? `text ${quote(String(block.content))}`
+            : block.type === "qrcode"
+              ? `QR code ${quote(String(block.content))}`
+              : block.type === "image"
+                ? "an image"
+                : `a ${block.type}`;
         lines.push(`${block.name}: added on page ${index + 1}, ${what} at (${mm(block.position.x)}, ${mm(block.position.y)}) mm, ${mm(block.width)}×${mm(block.height)} mm`);
         continue;
       }

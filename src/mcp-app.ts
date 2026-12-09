@@ -1,7 +1,10 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import type { AssetEditor } from "./asset-editor.ts";
+import { closeContextMenu } from "./context-menu.ts";
+import { openFormsModal, openOcrModal, renderRedactedDocPngs } from "./doc-dialogs.ts";
 import { type DocAction, PdfEditor } from "./editor.ts";
 import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
+import type { PdfFormFieldInfo } from "./pdf-forms.ts";
 import type { PdfDoc } from "./types.ts";
 import { docSummary, emptyDoc } from "./types.ts";
 
@@ -45,25 +48,48 @@ const KIND_LABELS: Record<string, string> = {
   highlight: "Highlight",
   whiteout: "Whiteout",
   rect: "Rectangle",
+  arrow: "Arrow",
+  pen: "Drawing",
+  stamp: "Stamp",
 };
 
-function updateSelectionLabels(selected: { role?: string; type: string } | undefined, pageIndex: number) {
-  const kind = selected ? (selected.role ?? selected.type) : "";
-  const label = selected ? (KIND_LABELS[kind] ?? kind) : `Page ${pageIndex + 1}`;
+let propsLabel = "Page 1";
+let propsSelected = false;
+
+function syncPropsToggleMeta() {
   const toggleBtn = document.getElementById("props-toggle");
   const toggleLabel = document.getElementById("props-toggle-label");
   const drawerTitle = document.getElementById("props-drawer-title");
-  if (toggleLabel) toggleLabel.textContent = label;
-  if (drawerTitle) drawerTitle.textContent = label;
+  if (toggleLabel) toggleLabel.textContent = propsLabel;
+  if (drawerTitle) drawerTitle.textContent = propsLabel;
   if (toggleBtn) {
-    toggleBtn.dataset.selected = selected ? "1" : "0";
-    const tip = selected ? `Open ${label} properties` : `Open page ${pageIndex + 1} menu`;
+    toggleBtn.dataset.selected = propsSelected ? "1" : "0";
+    const verb = propsOpen ? "Close" : "Open";
+    const tip = propsSelected ? `${verb} ${propsLabel} properties` : `${verb} ${propsLabel} inspector`;
     toggleBtn.title = tip;
     toggleBtn.setAttribute("aria-label", tip);
   }
 }
 
+function updateSelectionLabels(selected: { role?: string; type: string } | undefined, pageIndex: number) {
+  const kind = selected ? (selected.role ?? selected.type) : "";
+  propsSelected = Boolean(selected);
+  propsLabel = selected ? (KIND_LABELS[kind] ?? kind) : `Page ${pageIndex + 1}`;
+  syncPropsToggleMeta();
+}
+
 editor.onSelectionChange = updateSelectionLabels;
+editor.onOpenProps = () => {
+  if (mode === "inline" && !panelsOpen) {
+    panelsOpen = true;
+    applyLayout();
+  }
+  if (appRoot.dataset.props === "drawer") {
+    propsOpen = true;
+    if (window.innerWidth < 520) railExpanded = false;
+    syncDrawerState();
+  }
+};
 
 function syncDrawerState() {
   appRoot.dataset.railOpen = railExpanded ? "1" : "0";
@@ -78,14 +104,14 @@ function syncDrawerState() {
   }
   const propsToggle = document.getElementById("props-toggle");
   if (propsToggle) propsToggle.setAttribute("aria-expanded", String(propsOpen));
+  syncPropsToggleMeta();
   const panelsBtn = document.getElementById("panels-btn")!;
-  const pressed = mode === "pip" ? propsOpen : panelsOpen;
-  panelsBtn.setAttribute("aria-pressed", String(pressed));
-  const panelsLabel = mode === "inline" ? (panelsOpen ? "Done" : "Edit") : propsOpen ? "Hide menu" : "Show menu";
+  panelsBtn.setAttribute("aria-pressed", String(panelsOpen));
+  const panelsLabel = panelsOpen ? "Done" : "Edit";
   panelsBtn.title = panelsLabel;
   panelsBtn.setAttribute("aria-label", panelsLabel);
   const panelsText = panelsBtn.querySelector(".panels-label");
-  if (panelsText) panelsText.textContent = panelsOpen ? "Done" : "Edit";
+  if (panelsText) panelsText.textContent = panelsLabel;
 }
 
 function applyLayout() {
@@ -119,12 +145,6 @@ function applyLayout() {
   }
   designRoot.dataset.mode = mode;
   designRoot.dataset.narrow = width < 900 ? "1" : "0";
-  const label = mode === "fullscreen" ? "Leave full screen" : "Full screen";
-  for (const id of ["maximize-btn", "design-maximize-btn"]) {
-    const btn = document.getElementById(id)!;
-    btn.title = label;
-    btn.setAttribute("aria-label", label);
-  }
 }
 
 function setMode(next: Mode) {
@@ -195,6 +215,7 @@ let surface: Surface = "touchup";
 let assetEditor: Promise<AssetEditor> | undefined;
 
 function showSurface(next: Surface) {
+  closeContextMenu();
   if (next === surface) return;
   surface = next;
   appRoot.hidden = next === "design";
@@ -204,6 +225,7 @@ function showSurface(next: Surface) {
 }
 
 async function openAsset(docId: string) {
+  closeContextMenu();
   showSurface("design");
   assetEditor ??= import("./asset-editor.ts").then(({ AssetEditor }) => new AssetEditor(designRoot, { serverBase, shareChanges: shareAssetChanges, openUrl }));
   await (await assetEditor).open(docId);
@@ -223,9 +245,47 @@ function docFromToolResult(result: { content?: Array<{ type: string; text?: stri
   return null;
 }
 
+const dismissedOcrDocs = new Set<string>();
+
+function hideOcrBanner() {
+  const banner = document.getElementById("ocr-banner");
+  if (banner) banner.hidden = true;
+}
+
+async function checkScannedBanner(doc: PdfDoc) {
+  if (!doc.hasSource || !doc.id || !serverBase || dismissedOcrDocs.has(doc.id)) return;
+  try {
+    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/scanned`);
+    if (!response.ok) return;
+    const data = (await response.json()) as {
+      available: boolean;
+      languages: string[];
+      scannedPages: number[];
+    };
+    if (editor.getDoc().id !== doc.id) return;
+    if (!data.available || !data.scannedPages?.length || dismissedOcrDocs.has(doc.id)) return;
+    const banner = document.getElementById("ocr-banner");
+    const bannerText = document.getElementById("ocr-banner-text");
+    if (!banner || !bannerText) return;
+    const count = data.scannedPages.length;
+    const total = doc.pages.length;
+    bannerText.textContent =
+      count === total
+        ? total === 1
+          ? "This page appears scanned (no searchable text)."
+          : `All ${total} pages appear scanned (no searchable text).`
+        : `${count} scanned page${count === 1 ? "" : "s"} detected (${data.scannedPages.join(", ")}).`;
+    banner.hidden = false;
+  } catch {
+    /* ignore background scan check failures */
+  }
+}
+
 /** Load a doc into the editor and fetch its original PDF for rendering. */
 async function openDoc(doc: PdfDoc, status: string) {
+  closeContextMenu();
   showSurface("touchup");
+  hideOcrBanner();
   editor.setDoc(doc, status);
   if (!doc.hasSource || !doc.id) {
     await editor.setSource(null);
@@ -243,6 +303,7 @@ async function openDoc(doc: PdfDoc, status: string) {
     await editor.setSource(new Uint8Array(await response.arrayBuffer()));
     editor.status = status;
     editor.render();
+    void checkScannedBanner(doc);
   } catch (error) {
     setStatus(error instanceof Error ? error.message : "Could not load the PDF");
   }
@@ -506,10 +567,193 @@ async function compressDoc(level: "light" | "medium" | "strong") {
   shareChanges();
 }
 
+type ExtractResponse = { doc: PdfDoc; downloadUrl: string };
+
+async function extractPages(pages: number[]) {
+  if (!serverBase) throw new Error("Cannot reach the editor server");
+  if (pages.length === 0) return;
+  setStatus(`Extracting ${pages.length} page${pages.length === 1 ? "" : "s"}…`);
+  const result = await postDocAction<ExtractResponse>("extract", { pages });
+  const opened = await openUrl(result.downloadUrl);
+  const pageList = pages.join(", ");
+  setStatus(
+    opened
+      ? `Extracted page${pages.length === 1 ? "" : "s"} ${pageList} · download opened`
+      : `Extracted page${pages.length === 1 ? "" : "s"} ${pageList} · the host blocked the download, ask the chat for docId ${result.doc.id}`,
+  );
+}
+
+async function openFormsFlow() {
+  const doc = editor.getDoc();
+  if (!doc.id || !serverBase) {
+    setStatus("Save the document first to edit form fields");
+    return;
+  }
+  setStatus("Loading form fields…");
+  const res = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/forms`);
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to load forms (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    fields: PdfFormFieldInfo[];
+    formValues: Record<string, string | boolean>;
+    flattenForms: boolean;
+  };
+  editor.status = docSummary(doc);
+  editor.render();
+  openFormsModal(
+    data.fields ?? [],
+    doc.formValues ?? data.formValues ?? {},
+    Boolean(doc.flattenForms ?? data.flattenForms),
+    (values, flatten) => {
+      editor.applyDocUpdate((d) => {
+        d.formValues = values;
+        d.flattenForms = flatten;
+      }, "Updated form fields");
+    },
+    (field) => {
+      const w = field.widgets[0];
+      if (w) editor.highlightRect(w.pageIndex, w);
+    },
+  );
+}
+
+async function runOcrFlow() {
+  const doc = editor.getDoc();
+  if (!doc.id || !serverBase) {
+    setStatus("Save the document first to run OCR");
+    return;
+  }
+  setStatus("Checking OCR availability…");
+  const scanRes = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/scanned`);
+  if (!scanRes.ok) {
+    const body = (await scanRes.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `OCR check failed (${scanRes.status})`);
+  }
+  const scanData = (await scanRes.json()) as {
+    available: boolean;
+    languages: string[];
+    scannedPages: number[];
+  };
+  if (!scanData.available) {
+    setStatus("OCR is unavailable on this server (missing tesseract or pdftoppm)");
+    return;
+  }
+  editor.status = docSummary(doc);
+  editor.render();
+  openOcrModal(
+    scanData.scannedPages ?? [],
+    doc.pages.length,
+    scanData.languages ?? [],
+    async (opts) => {
+      setStatus("Running OCR…");
+      const res = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id!)}/ocr`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          doc: editor.getDoc(),
+          pages: opts.pages,
+          lang: opts.lang,
+          force: opts.force,
+        }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(body?.error ?? `OCR failed (${res.status})`);
+      }
+      const result = (await res.json()) as {
+        doc: PdfDoc;
+        pagesProcessed: number[];
+        pagesSkipped: number[];
+        totalWords: number;
+        language: string;
+      };
+      if (standalone && result.doc.id) rememberDocId(result.doc.id);
+      baseline = captureBaseline(result.doc);
+      lastContext = "";
+      hideOcrBanner();
+      await openDoc(
+        result.doc,
+        `OCR complete (${result.pagesProcessed.length} page${result.pagesProcessed.length === 1 ? "" : "s"}, ${result.totalWords} words)`,
+      );
+      shareChanges();
+    },
+  );
+}
+
+async function downloadRedactedPdf() {
+  if (!serverBase) {
+    setStatus("Cannot reach the editor server · ask the chat for the file");
+    return;
+  }
+  const doc = editor.getDoc();
+  const hasAnyWhiteout = doc.pages.some((p) => p.components.some((c) => c.role === "whiteout"));
+  setStatus(hasAnyWhiteout ? "Rasterizing redacted pages…" : "Flattening pages…");
+  const redactedPagePngs = await renderRedactedDocPngs(doc, editor.getSource(), {
+    flattenAll: !hasAnyWhiteout,
+  });
+  setStatus("Preparing PDF…");
+  const response = await fetch(`${serverBase}/api/snapshots`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ doc, redactedPagePngs, flatten: true }),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Snapshot failed (${response.status})`);
+  }
+  const { url } = (await response.json()) as { url: string };
+  if (standalone) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.rel = "noopener";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setStatus(hasAnyWhiteout ? "Downloaded redacted PDF" : "Downloaded flattened PDF");
+    return;
+  }
+  const { isError } = await app.openLink({ url });
+  setStatus(
+    isError
+      ? "Host blocked the download link · ask the chat for the file"
+      : hasAnyWhiteout
+        ? "Redacted PDF download opened in a new tab"
+        : "Flattened PDF download opened in a new tab",
+  );
+}
+
 editor.onAction = (action: DocAction) => {
   const run = action.kind === "split" ? splitDoc(action.afterPage) : action.kind === "merge" ? mergeDoc() : compressDoc(action.level);
   void run.catch((error) => setStatus(error instanceof Error ? error.message : `${action.kind} failed`));
 };
+
+editor.onRequestForms = () => {
+  void openFormsFlow().catch((error) => setStatus(error instanceof Error ? error.message : "Failed to load form fields"));
+};
+
+editor.onRequestOcr = () => {
+  void runOcrFlow().catch((error) => setStatus(error instanceof Error ? error.message : "OCR failed"));
+};
+
+editor.onDownloadRedacted = () => {
+  void downloadRedactedPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Redacted download failed"));
+};
+
+editor.onExtractPages = (pages) => {
+  void extractPages(pages).catch((error) => setStatus(error instanceof Error ? error.message : "Extract failed"));
+};
+
+document.getElementById("ocr-banner-run")?.addEventListener("click", () => {
+  void runOcrFlow().catch((error) => setStatus(error instanceof Error ? error.message : "OCR failed"));
+});
+
+document.getElementById("ocr-banner-dismiss")?.addEventListener("click", () => {
+  const id = editor.getDoc().id;
+  if (id) dismissedOcrDocs.add(id);
+  hideOcrBanner();
+});
 
 document.getElementById("save-btn")!.addEventListener("click", () => {
   void save().catch((error) => setStatus(error instanceof Error ? error.message : "Save failed"));
@@ -521,12 +765,6 @@ document.getElementById("download-btn")!.addEventListener("click", () => {
   void downloadPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Download failed"));
 });
 document.getElementById("panels-btn")!.addEventListener("click", () => {
-  if (mode === "pip") {
-    propsOpen = !propsOpen;
-    if (propsOpen && window.innerWidth < 520) railExpanded = false;
-    syncDrawerState();
-    return;
-  }
   panelsOpen = !panelsOpen;
   if (!panelsOpen) {
     railExpanded = false;
@@ -540,33 +778,28 @@ document.getElementById("rail-toggle")!.addEventListener("click", () => {
   syncDrawerState();
 });
 document.getElementById("props-toggle")!.addEventListener("click", () => {
-  propsOpen = true;
-  if (window.innerWidth < 520) railExpanded = false;
+  propsOpen = !propsOpen;
+  if (propsOpen && window.innerWidth < 520) railExpanded = false;
   syncDrawerState();
 });
 document.getElementById("props-collapse")!.addEventListener("click", () => {
   propsOpen = false;
   syncDrawerState();
 });
+document.getElementById("props-backdrop")!.addEventListener("pointerdown", (event) => {
+  if (!propsOpen) return;
+  event.preventDefault();
+  propsOpen = false;
+  syncDrawerState();
+});
 document.getElementById("viewport")!.addEventListener("pointerdown", () => {
-  if (!railExpanded) return;
+  if (!railExpanded && !propsOpen) return;
   railExpanded = false;
+  propsOpen = false;
   syncDrawerState();
 }, true);
-document.getElementById("maximize-btn")!.addEventListener("click", () => {
-  void app
-    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
-    .then((result) => setMode(result.mode))
-    .catch(() => setStatus("Host did not allow full screen"));
-});
 document.getElementById("theme-btn")!.addEventListener("click", toggleTheme);
 document.getElementById("design-theme-btn")!.addEventListener("click", toggleTheme);
-document.getElementById("design-maximize-btn")!.addEventListener("click", () => {
-  void app
-    .requestDisplayMode({ mode: mode === "fullscreen" ? "inline" : "fullscreen" })
-    .then((result) => setMode(result.mode))
-    .catch(() => document.getElementById("design-status")!.replaceChildren("Host did not allow full screen"));
-});
 // The overlay editor listens for keys on window (V, E, T, Ctrl+Z…). While the
 // Designer is up they must not reach it; pdfme itself listens on document.
 document.addEventListener("keydown", (event) => {
@@ -574,9 +807,11 @@ document.addEventListener("keydown", (event) => {
     event.stopPropagation();
     return;
   }
-  if (event.key === "Escape" && (railExpanded || propsOpen)) {
+  if (event.key === "Escape" && (railExpanded || propsOpen) && !document.querySelector(".ctx-menu")) {
     const target = event.target as HTMLElement | null;
     if (!target?.isContentEditable && !target?.matches("input, textarea, select")) {
+      event.preventDefault();
+      event.stopPropagation();
       railExpanded = false;
       propsOpen = false;
       syncDrawerState();

@@ -1,7 +1,9 @@
 /**
  * Asset document: the editable model of the design mode.
  *
- * A block is a pdfme schema (https://pdfme.com) of type "text" or "image".
+ * A block is a pdfme schema (https://pdfme.com) of type "text", "image",
+ * "rectangle", "ellipse", "line", "qrcode", "code128", "ean13", "code39",
+ * "upca", "pdf417", "table", "checkbox", "radioGroup", "date", "time", or "svg".
  * Units follow pdfme: millimetres, origin at the top-left corner of the page,
  * font sizes in points. `name` is the block id and is unique in the document.
  *
@@ -25,6 +27,8 @@ export interface BlockBase {
   height: number;
   rotate?: number;
   opacity?: number;
+  /** Optional clickable URI (http:, https:, or mailto:) exported as a PDF Link annotation. */
+  link?: string;
   /** Other pdfme schema properties pass through untouched. */
   [key: string]: unknown;
 }
@@ -49,7 +53,193 @@ export interface ImageBlock extends BlockBase {
   content: string;
 }
 
-export type Block = TextBlock | ImageBlock;
+export interface RectangleBlock extends BlockBase {
+  type: "rectangle";
+  borderWidth: number;
+  borderColor: string;
+  color: string;
+  radius?: number;
+  readOnly?: boolean;
+}
+
+export interface EllipseBlock extends BlockBase {
+  type: "ellipse";
+  borderWidth: number;
+  borderColor: string;
+  color: string;
+  radius?: number;
+  readOnly?: boolean;
+}
+
+export interface LineBlock extends BlockBase {
+  type: "line";
+  color: string;
+  readOnly?: boolean;
+}
+
+export interface QrcodeBlock extends BlockBase {
+  type: "qrcode";
+  content: string;
+  backgroundColor?: string;
+  barColor?: string;
+}
+
+export type LinearBarcodeType = "code128" | "ean13" | "code39" | "upca" | "pdf417";
+export type BarcodeType = "qrcode" | LinearBarcodeType;
+
+export interface LinearBarcodeBlock extends BlockBase {
+  type: LinearBarcodeType;
+  content: string;
+  backgroundColor?: string;
+  barColor?: string;
+  textColor?: string;
+  includetext?: boolean;
+}
+
+export type BarcodeBlock = QrcodeBlock | LinearBarcodeBlock;
+
+export interface TableBoxDimension {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export type TableCellType = "text" | "image";
+export type TableImageHeightMode = "fixed" | "auto";
+
+export interface TableCellStyle {
+  fontName?: string;
+  alignment: Alignment;
+  verticalAlignment: VerticalAlignment;
+  fontSize: number;
+  lineHeight: number;
+  characterSpacing: number;
+  fontColor: string;
+  backgroundColor: string;
+  borderColor: string;
+  borderWidth: TableBoxDimension;
+  padding: TableBoxDimension;
+}
+
+export interface TableColumnStyles {
+  alignment?: Record<number, Alignment>;
+  verticalAlignment?: Record<number, VerticalAlignment>;
+  cellType?: Record<number, TableCellType>;
+  imageHeightMode?: Record<number, TableImageHeightMode>;
+  imageHeight?: Record<number, number>;
+}
+
+export interface TableCellStylePatch {
+  fontName?: string;
+  alignment?: Alignment;
+  verticalAlignment?: VerticalAlignment;
+  fontSize?: number;
+  lineHeight?: number;
+  characterSpacing?: number;
+  fontColor?: string;
+  backgroundColor?: string;
+  borderColor?: string;
+  borderWidth?: Partial<TableBoxDimension> | number;
+  padding?: Partial<TableBoxDimension> | number;
+}
+
+export interface TableBodyStylePatch extends TableCellStylePatch {
+  alternateBackgroundColor?: string;
+}
+
+export interface TablePatch {
+  head?: string[];
+  body?: string[][];
+  showHead?: boolean;
+  repeatHead?: boolean;
+  headWidthPercentages?: number[];
+  tableStyles?: {
+    borderColor?: string;
+    borderWidth?: number;
+  };
+  headStyles?: TableCellStylePatch;
+  bodyStyles?: TableBodyStylePatch;
+  columnStyles?: TableColumnStyles;
+}
+
+export interface TableBlock extends BlockBase {
+  type: "table";
+  /** JSON-encoded string[][] of table body rows. */
+  content: string;
+  showHead: boolean;
+  repeatHead?: boolean;
+  head: string[];
+  headWidthPercentages: number[];
+  tableStyles: {
+    borderColor: string;
+    borderWidth: number;
+  };
+  headStyles: TableCellStyle;
+  bodyStyles: TableCellStyle & {
+    alternateBackgroundColor: string;
+  };
+  columnStyles: TableColumnStyles;
+}
+
+export interface CheckboxBlock extends BlockBase {
+  type: "checkbox";
+  content: "true" | "false";
+  color: string;
+}
+
+export interface RadioGroupBlock extends BlockBase {
+  type: "radioGroup";
+  content: "true" | "false";
+  group: string;
+  color: string;
+}
+
+export interface DateBlock extends BlockBase {
+  type: "date";
+  content: string;
+  format: string;
+  fontName?: string;
+  alignment: Alignment;
+  fontSize: number;
+  characterSpacing: number;
+  fontColor: string;
+  backgroundColor: string;
+  locale?: string;
+}
+
+export interface TimeBlock extends BlockBase {
+  type: "time";
+  content: string;
+  format: string;
+  fontName?: string;
+  alignment: Alignment;
+  fontSize: number;
+  characterSpacing: number;
+  fontColor: string;
+  backgroundColor: string;
+  locale?: string;
+}
+
+export interface SvgBlock extends BlockBase {
+  type: "svg";
+  content: string;
+}
+
+export type Block =
+  | TextBlock
+  | ImageBlock
+  | RectangleBlock
+  | EllipseBlock
+  | LineBlock
+  | QrcodeBlock
+  | LinearBarcodeBlock
+  | TableBlock
+  | CheckboxBlock
+  | RadioGroupBlock
+  | DateBlock
+  | TimeBlock
+  | SvgBlock;
 
 export interface AssetPage {
   /** Page size in mm. */
@@ -118,13 +308,31 @@ export interface TextStyle {
   verticalAlignment?: VerticalAlignment;
   characterSpacing?: number;
   opacity?: number;
+  borderWidth?: number;
+  borderColor?: string;
+  color?: string;
+  radius?: number;
+  backgroundColor?: string;
+  barColor?: string;
+  textColor?: string;
+  includetext?: boolean;
+  group?: string;
+  format?: string;
+  locale?: string;
+  link?: string;
 }
+
+export type BlockAlignment = "left" | "center" | "right" | "top" | "middle" | "bottom";
+export type DistributeAxis = "horizontal" | "vertical";
+export type BlockOrder = "front" | "back" | "forward" | "backward";
 
 export type AssetOp =
   | { op: "set_text"; block: string; text: string }
   /** `image` is an index into the `images` list passed with the call. */
   | { op: "set_image"; block: string; image: number }
   | { op: "set_style"; block: string; style: TextStyle }
+  | ({ op: "set_table"; block: string } & TablePatch)
+  | { op: "set_link"; block: string; link: string }
   /** Absolute position in mm (x, y) and/or a relative shift (dx, dy). */
   | { op: "move"; block: string; x?: number; y?: number; dx?: number; dy?: number }
   | { op: "resize"; block: string; width?: number; height?: number }
@@ -132,7 +340,7 @@ export type AssetOp =
       op: "add_block";
       /** 1-based page number. */
       page: number;
-      type: "text" | "image";
+      type: Block["type"];
       x: number;
       y: number;
       width: number;
@@ -141,13 +349,25 @@ export type AssetOp =
       style?: TextStyle;
       image?: number;
       name?: string;
+      group?: string;
+      format?: string;
+      link?: string;
+      table?: TablePatch;
     }
-  | { op: "delete_block"; block: string };
+  | { op: "delete_block"; block: string }
+  | { op: "add_page"; afterPage?: number; width?: number; height?: number }
+  | { op: "duplicate_page"; page: number }
+  | { op: "delete_page"; page: number }
+  | { op: "move_page"; page: number; toPage: number }
+  | { op: "align"; blocks: string[]; alignment: BlockAlignment }
+  | { op: "distribute"; blocks: string[]; axis: DistributeAxis }
+  | { op: "reorder_block"; block: string; order: BlockOrder };
 
 export interface OpResult {
   index: number;
   op: AssetOp["op"];
   block?: string;
+  page?: number;
   ok: boolean;
   /** Reason when ok is false. */
   message?: string;
