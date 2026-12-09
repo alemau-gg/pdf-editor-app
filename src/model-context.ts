@@ -1,3 +1,4 @@
+import { TOUCHUP_DEFAULT_FONT_FAMILY, normalizeTouchUpFontFamily, touchUpFontLabel } from "./touchup-fonts.ts";
 import type { Component, Page, PdfDoc } from "./types.ts";
 
 const MAX_TEXT = 160;
@@ -27,13 +28,18 @@ function describeComponent(c: Component, page: Page): string | null {
   if (c.coverFor && page.components.some((other) => other.id === c.coverFor)) return null;
   if (c.type === "text") {
     const text = c.text ?? "";
+    const normalizedFont = normalizeTouchUpFontFamily(c.fontFamily);
+    const fontSuffix =
+      normalizedFont && normalizedFont !== TOUCHUP_DEFAULT_FONT_FAMILY
+        ? ` in ${touchUpFontLabel(normalizedFont)}`
+        : "";
     if (c.replaces !== undefined) {
       if (text === c.replaces) return null;
       return text.trim()
-        ? `rewrote ${quote(c.replaces)} → ${quote(text)} ${at(c)}`
+        ? `rewrote ${quote(c.replaces)} → ${quote(text)} ${at(c)}${fontSuffix}`
         : `deleted the line ${quote(c.replaces)} ${at(c)}`;
     }
-    return `added text ${quote(text)} ${at(c)}`;
+    return `added text ${quote(text)} ${at(c)}${fontSuffix}`;
   }
   if (c.type === "barcode") {
     const fmt = c.barcodeFormat ?? "qrcode";

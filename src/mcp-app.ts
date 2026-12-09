@@ -23,7 +23,7 @@ const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : ""
 const app = new App({ name: "PDF editor", version: "0.1.0" }, {}, { autoResize: false });
 const appRoot = document.getElementById("app")!;
 const designRoot = document.getElementById("design-app")!;
-const editor = new PdfEditor(appRoot, emptyDoc());
+const editor = new PdfEditor(appRoot, emptyDoc(), { serverBase });
 if (standalone) (window as unknown as { __editor?: PdfEditor }).__editor = editor;
 
 /**

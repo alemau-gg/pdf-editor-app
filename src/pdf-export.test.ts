@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, PDFRef, PDFString, StandardFonts, decodePDFRawStream, degrees } from "pdf-lib";
+import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { docToPdf, exportPdf, hasRedactions } from "./pdf-export.ts";
 import { blankPage, defaultComponent, emptyDoc, type PdfDoc, type Rotation } from "./types.ts";
 
@@ -683,4 +684,81 @@ test("docToPdf embeds barcode components across rotations and skips invalid barc
   for (let i = 1; i < 4; i++) {
     assert.equal((pageContentText(loaded, i).match(/\bDo\b/g) ?? []).length, 1);
   }
+});
+
+async function extractTextWithPdfjs(bytes: Uint8Array): Promise<string> {
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const doc = await task.promise;
+  try {
+    const parts: string[] = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const tc = await page.getTextContent();
+      parts.push(tc.items.map((it) => ("str" in it ? it.str : "")).join(""));
+    }
+    return parts.join("\n");
+  } finally {
+    await task.destroy();
+  }
+}
+
+test("docToPdf embeds bundled regular and bold fonts with non-ASCII text while keeping Helvetica default", async () => {
+  const doc: PdfDoc = {
+    id: "fonts-doc",
+    title: "Bundled Fonts",
+    source: "agent",
+    updatedAt: "",
+    pages: [
+      {
+        ...blankPage(),
+        components: [
+          {
+            ...defaultComponent("text", 40, 40),
+            id: "t-default",
+            text: "Default Helvetica text",
+            fontSize: 12,
+            fontWeight: 400,
+          },
+          {
+            ...defaultComponent("text", 40, 90),
+            id: "t-opensans",
+            text: "OpenSans Größe 100 €",
+            fontFamily: "OpenSans",
+            fontSize: 14,
+            fontWeight: 400,
+            width: 300,
+          },
+          {
+            ...defaultComponent("text", 40, 140),
+            id: "t-playfair-bold",
+            text: "Playfair Bold äöüß€",
+            fontFamily: "Playfair Display",
+            fontSize: 16,
+            fontWeight: 700,
+            width: 300,
+          },
+        ],
+      },
+    ],
+  };
+
+  const bytes = await docToPdf(doc);
+  const loaded = await PDFDocument.load(bytes);
+  assert.equal(loaded.getPageCount(), 1);
+
+  const fontDict = loaded.getPage(0).node.Resources()?.lookupMaybe(PDFName.of("Font"), PDFDict);
+  assert.ok(fontDict);
+  const baseFonts = fontDict.keys().map((key) => {
+    const f = fontDict.lookupMaybe(key, PDFDict);
+    const bf = f?.get(PDFName.of("BaseFont"));
+    return bf instanceof PDFName ? bf.decodeText() : String(bf ?? "");
+  });
+  assert.ok(baseFonts.some((name) => name === "Helvetica"), `Expected standard Helvetica in ${baseFonts.join(", ")}`);
+  assert.ok(baseFonts.some((name) => /OpenSans/i.test(name)), `Expected embedded OpenSans in ${baseFonts.join(", ")}`);
+  assert.ok(baseFonts.some((name) => /PlayfairDisplay/i.test(name)), `Expected embedded PlayfairDisplay in ${baseFonts.join(", ")}`);
+
+  const extracted = await extractTextWithPdfjs(bytes);
+  assert.match(extracted, /Default Helvetica text/);
+  assert.match(extracted, /OpenSans Größe 100 €/);
+  assert.match(extracted, /Playfair Bold äöüß€/);
 });
