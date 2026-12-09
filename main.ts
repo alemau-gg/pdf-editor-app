@@ -13,7 +13,7 @@ import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import type { CompressLevel } from "./src/pdf-compress.ts";
 import { docToPdf, type ExportPdfOptions } from "./src/pdf-export.ts";
 import { inspectPdfForms } from "./src/pdf-forms.ts";
-import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
+import { describeIndices, parseRanges, pdfPageCount, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, MAX_PDF_BYTES } from "./src/store.ts";
 import type { PdfDoc } from "./src/types.ts";
 import { fileSlug } from "./src/types.ts";
@@ -64,6 +64,45 @@ function pruneSnapshotOptions() {
   for (const [key, entry] of snapshotOptions) {
     if (entry.expires < now) snapshotOptions.delete(key);
   }
+}
+
+
+export async function isUnmodifiedFromSource(doc: PdfDoc, source: Uint8Array | undefined): Promise<boolean> {
+  if (!source?.length) return false;
+  if (doc.watermark?.text?.trim()) return false;
+  if (doc.headerFooter) {
+    const hf = doc.headerFooter;
+    if (
+      hf.pageNumbers ||
+      hf.headerLeft?.trim() ||
+      hf.headerCenter?.trim() ||
+      hf.headerRight?.trim() ||
+      hf.footerLeft?.trim() ||
+      hf.footerCenter?.trim() ||
+      hf.footerRight?.trim()
+    ) {
+      return false;
+    }
+  }
+  if (
+    doc.metadata &&
+    (doc.metadata.title?.trim() ||
+      doc.metadata.author?.trim() ||
+      doc.metadata.subject?.trim() ||
+      doc.metadata.keywords?.trim())
+  ) {
+    return false;
+  }
+  if (doc.flattenForms) return false;
+  if (doc.formValues && Object.keys(doc.formValues).length > 0) return false;
+  for (let index = 0; index < doc.pages.length; index++) {
+    const page = doc.pages[index]!;
+    if (page.sourceIndex !== index) return false;
+    if ((page.rotation ?? 0) !== 0) return false;
+    if (page.cropBox) return false;
+    if (page.components && page.components.length > 0) return false;
+  }
+  return (await pdfPageCount(source)) === doc.pages.length;
 }
 
 export function createApp(options?: { requireEditorHtml?: boolean }): express.Express {
@@ -356,18 +395,22 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
         return;
       }
       const level = (["light", "medium", "strong"].includes(req.body?.level) ? req.body.level : "medium") as CompressLevel;
-      const result = await compressPdf(await docToPdf(doc, docStore.getSource(doc.id)), level);
-      const compressed = await docStore.createFromPdf(result.bytes, `${fileSlug(doc.title)}-compressed.pdf`, "user", `${doc.title} (compressed)`);
+      const source = docStore.getSource(doc.id);
+      const inputBytes = (await isUnmodifiedFromSource(doc, source)) ? source! : await docToPdf(doc, source);
+      const result = await compressPdf(inputBytes, level);
+      const savedEnough = result.after < result.before * 0.99;
+      const compressed = savedEnough
+        ? await docStore.createFromPdf(result.bytes, `${fileSlug(doc.title)}-compressed.pdf`, "user", `${doc.title} (compressed)`)
+        : doc;
       res.json({
         doc: compressed,
         before: result.before,
         after: result.after,
         images: result.images,
         imagesSkipped: !!result.imagesSkipped,
-        summary:
-          result.after < result.before * 0.99
-            ? `${formatBytes(result.before)} → ${formatBytes(result.after)} (${Math.round(((result.before - result.after) / result.before) * 100)}% smaller)`
-            : `Already compact (${formatBytes(result.before)}), nothing to gain`,
+        summary: savedEnough
+          ? `${formatBytes(result.before)} → ${formatBytes(result.after)} (${Math.round(((result.before - result.after) / result.before) * 100)}% smaller)`
+          : `Already compact (${formatBytes(result.before)}), nothing to gain`,
         downloadUrl: downloadLink(req, compressed),
       });
     } catch (error) {

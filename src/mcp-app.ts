@@ -2,11 +2,11 @@ import { App } from "@modelcontextprotocol/ext-apps";
 import type { AssetEditor } from "./asset-editor.ts";
 import { closeContextMenu } from "./context-menu.ts";
 import { openFormsModal, openOcrModal, renderRedactedDocPngs } from "./doc-dialogs.ts";
-import { type DocAction, PdfEditor } from "./editor.ts";
+import { type DocAction, PdfEditor, type Tool } from "./editor.ts";
 import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
 import type { PdfFormFieldInfo } from "./pdf-forms.ts";
-import type { PdfDoc } from "./types.ts";
-import { docSummary, emptyDoc } from "./types.ts";
+import type { Component, PdfDoc } from "./types.ts";
+import { emptyDoc } from "./types.ts";
 
 declare global {
   interface Window {
@@ -53,6 +53,19 @@ const KIND_LABELS: Record<string, string> = {
   stamp: "Stamp",
 };
 
+const TOOL_LABELS: Partial<Record<Tool, string>> = {
+  pen: "Pen settings",
+  arrow: "Arrow settings",
+  text: "Text settings",
+  edittext: "Edit text",
+  rect: "Rectangle settings",
+  highlight: "Highlight settings",
+  whiteout: "Whiteout settings",
+  image: "Image settings",
+  sign: "Signature",
+  stamp: "Stamp settings",
+};
+
 let propsLabel = "Page 1";
 let propsSelected = false;
 
@@ -71,10 +84,14 @@ function syncPropsToggleMeta() {
   }
 }
 
-function updateSelectionLabels(selected: { role?: string; type: string } | undefined, pageIndex: number) {
+function updateSelectionLabels(selected: Component | undefined, pageIndex: number, tool: Tool = "select") {
   const kind = selected ? (selected.role ?? selected.type) : "";
   propsSelected = Boolean(selected);
-  propsLabel = selected ? (KIND_LABELS[kind] ?? kind) : `Page ${pageIndex + 1}`;
+  propsLabel = selected
+    ? (KIND_LABELS[kind] ?? kind)
+    : tool !== "select"
+      ? (TOOL_LABELS[tool] ?? `Page ${pageIndex + 1}`)
+      : `Page ${pageIndex + 1}`;
   syncPropsToggleMeta();
 }
 
@@ -340,7 +357,7 @@ async function loadStandalone() {
   }
   if (!doc) doc = await createStandaloneDoc({});
   rememberDocId(doc.id!);
-  await openDoc(doc, `${docSummary(doc)} · drop a PDF here to open it`);
+  await openDoc(doc, doc.hasSource ? "Ready" : "Drop a PDF to open");
 }
 
 /** Standalone only: drop a PDF anywhere to open it. */
@@ -354,7 +371,7 @@ async function openDroppedPdf(file: File) {
   });
   const doc = await createStandaloneDoc({ pdfBase64: base64, fileName: file.name });
   rememberDocId(doc.id!);
-  await openDoc(doc, docSummary(doc));
+  await openDoc(doc, "Ready");
 }
 
 /** Write the doc straight to our server (no host in between). */
@@ -514,20 +531,39 @@ function readFileBase64(file: File): Promise<string> {
 type SplitResponse = { parts: Array<{ id: string; title: string; pages: string; pageCount: number; downloadUrl: string }> };
 type CompressResponse = { doc: PdfDoc; before: number; after: number; images: number; imagesSkipped: boolean; summary: string; downloadUrl: string };
 
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    requestAnimationFrame(finish);
+    window.setTimeout(finish, 50);
+  });
+}
+
 async function splitDoc(afterPage: number) {
   if (!serverBase) throw new Error("Cannot reach the editor server");
   setStatus(`Splitting after page ${afterPage}…`);
-  const { parts } = await postDocAction<SplitResponse>("split", { afterPage });
-  let opened = 0;
-  for (const part of parts) if (await openUrl(part.downloadUrl)) opened += 1;
-  const label = parts.map((part) => `pages ${part.pages}`).join(" and ");
-  setStatus(
-    opened === parts.length
-      ? `Split into ${parts.length} files (${label}) · downloads opened`
-      : `Split into ${parts.length} files (${label}) · the host blocked a download, ask the chat for the files`,
-  );
-  splitResults = parts.map((part) => ({ docId: part.id, title: part.title, pages: part.pages }));
-  shareChanges();
+  editor.setDocActionBusy("split");
+  await nextFrame();
+  try {
+    const { parts } = await postDocAction<SplitResponse>("split", { afterPage });
+    let opened = 0;
+    for (const part of parts) if (await openUrl(part.downloadUrl)) opened += 1;
+    const label = parts.map((part) => `pages ${part.pages}`).join(" and ");
+    setStatus(
+      opened === parts.length
+        ? `Split into ${parts.length} files (${label}) · downloads opened`
+        : `Split into ${parts.length} files (${label}) · the host blocked a download, ask the chat for the files`,
+    );
+    splitResults = parts.map((part) => ({ docId: part.id, title: part.title, pages: part.pages }));
+    shareChanges();
+  } finally {
+    editor.setDocActionBusy(null);
+  }
 }
 
 function pickPdf(): Promise<File | null> {
@@ -546,25 +582,38 @@ async function mergeDoc() {
   const file = await pickPdf();
   if (!file) return;
   setStatus(`Merging ${file.name}…`);
-  const merged = await postDocAction<PdfDoc>("merge", { pdfBase64: await readFileBase64(file), fileName: file.name });
-  await openDoc(merged, `Merged ${file.name} · ${docSummary(merged)}`);
-  shareChanges();
+  editor.setDocActionBusy("merge");
+  await nextFrame();
+  try {
+    const merged = await postDocAction<PdfDoc>("merge", { pdfBase64: await readFileBase64(file), fileName: file.name });
+    await openDoc(merged, `Merged ${file.name}`);
+    shareChanges();
+  } finally {
+    editor.setDocActionBusy(null);
+  }
 }
 
 async function compressDoc(level: "light" | "medium" | "strong") {
   if (!serverBase) throw new Error("Cannot reach the editor server");
+  const currentId = editor.getDoc().id;
   setStatus(`Compressing (${level})…`);
-  const result = await postDocAction<CompressResponse>("compress", { level });
-  if (result.after >= result.before * 0.99) {
-    setStatus(result.summary);
-    return;
+  editor.setDocActionBusy("compress");
+  await nextFrame();
+  try {
+    const result = await postDocAction<CompressResponse>("compress", { level });
+    if (result.after >= result.before * 0.99 || result.doc.id === currentId) {
+      setStatus(result.summary);
+      return;
+    }
+    // The compressed file is a new document (edits are now part of its pages).
+    if (standalone) rememberDocId(result.doc.id!);
+    await openDoc(result.doc, `Compressed ${result.summary}${result.imagesSkipped ? " · images not re-encoded on this server" : ""}`);
+    baseline = captureBaseline(result.doc);
+    compressedFrom = { before: result.before, after: result.after };
+    shareChanges();
+  } finally {
+    editor.setDocActionBusy(null);
   }
-  // The compressed file is a new document (edits are now part of its pages).
-  if (standalone) rememberDocId(result.doc.id!);
-  await openDoc(result.doc, `Compressed ${result.summary}${result.imagesSkipped ? " · images not re-encoded on this server" : ""}`);
-  baseline = captureBaseline(result.doc);
-  compressedFrom = { before: result.before, after: result.after };
-  shareChanges();
 }
 
 type ExtractResponse = { doc: PdfDoc; downloadUrl: string };
@@ -600,8 +649,7 @@ async function openFormsFlow() {
     formValues: Record<string, string | boolean>;
     flattenForms: boolean;
   };
-  editor.status = docSummary(doc);
-  editor.render();
+  setStatus("Ready");
   openFormsModal(
     data.fields ?? [],
     doc.formValues ?? data.formValues ?? {},
@@ -640,8 +688,7 @@ async function runOcrFlow() {
     setStatus("OCR is unavailable on this server (missing tesseract or pdftoppm)");
     return;
   }
-  editor.status = docSummary(doc);
-  editor.render();
+  setStatus("Ready");
   openOcrModal(
     scanData.scannedPages ?? [],
     doc.pages.length,
@@ -888,7 +935,7 @@ app.ontoolresult = (result) => {
   lastContext = "";
   splitResults = null;
   compressedFrom = null;
-  void openDoc(doc, docSummary(doc));
+  void openDoc(doc, "Ready");
 };
 
 // Autosave, debounced, so a closed tab or a "give me the file" in chat never

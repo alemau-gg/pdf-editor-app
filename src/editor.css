@@ -824,7 +824,67 @@ button.btn.icon[aria-pressed="true"] {
   overflow: hidden;
 }
 
+/* Legacy edit-text fallback before [data-tool] cursor overrides */
+#viewport.edit-text {
+  cursor: text;
+}
+
+/* Touch-Up tool cursors */
+#viewport[data-tool="select"] {
+  cursor: default;
+}
+
+#viewport[data-tool="select"][data-hover="component"] {
+  cursor: move;
+}
+
+#viewport[data-tool="select"][data-hover="text"] {
+  cursor: text;
+}
+
+#viewport[data-tool="text"] {
+  cursor: text;
+}
+
+#viewport[data-tool="edittext"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4%205h6M7%205v14M4%2019h6'%20fill='none'%20stroke='%23ffffff'%20stroke-width='3.2'%20stroke-linecap='round'/%3E%3Cpath%20d='M12%2019l1-3.6%205.6-5.6%202.6%202.6-5.6%205.6L12%2019z'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.4'%20stroke-linejoin='round'/%3E%3Cpath%20d='M4%205h6M7%205v14M4%2019h6'%20fill='none'%20stroke='%2318181b'%20stroke-width='1.6'%20stroke-linecap='round'/%3E%3Cpath%20d='M12%2019l1-3.6%205.6-5.6%202.6%202.6-5.6%205.6L12%2019z'%20fill='%2318181b'/%3E%3Cpath%20d='M17.2%2011.2l2.6%202.6'%20stroke='%23ffffff'%20stroke-width='1.1'/%3E%3C/svg%3E") 7 12, text;
+}
+
+#viewport[data-tool="rect"] {
+  cursor: crosshair;
+}
+
+#viewport[data-tool="image"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M8%202v12M2%208h12'%20fill='none'%20stroke='%23ffffff'%20stroke-width='3.2'%20stroke-linecap='round'/%3E%3Crect%20x='12'%20y='12'%20width='10'%20height='9'%20rx='1.5'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.6'/%3E%3Cpath%20d='M8%202v12M2%208h12'%20fill='none'%20stroke='%2318181b'%20stroke-width='1.6'%20stroke-linecap='round'/%3E%3Crect%20x='12'%20y='12'%20width='10'%20height='9'%20rx='1.5'%20fill='%23ffffff'%20stroke='%2318181b'%20stroke-width='1.4'/%3E%3Cpath%20d='M13.5%2019.2l2.4-2.6%201.8%201.8%201.3-1.4%201.8%202.2'%20fill='none'%20stroke='%2318181b'%20stroke-width='1.2'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3Ccircle%20cx='15.2'%20cy='14.7'%20r='0.9'%20fill='%2318181b'/%3E%3C/svg%3E") 8 8, crosshair;
+}
+
+#viewport[data-tool="pen"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M3%2021l2.2-6.6L16.8%202.8a1.8%201.8%200%200%201%202.5%200l1.9%201.9a1.8%201.8%200%200%201%200%202.5L9.6%2018.8%203%2021z'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.6'%20stroke-linejoin='round'/%3E%3Cpath%20d='M3%2021l2.2-6.6L16.8%202.8a1.8%201.8%200%200%201%202.5%200l1.9%201.9a1.8%201.8%200%200%201%200%202.5L9.6%2018.8%203%2021z'%20fill='%2318181b'%20stroke='%2318181b'%20stroke-width='0.6'%20stroke-linejoin='round'/%3E%3Cpath%20d='M14.4%205.2l4.4%204.4M3.8%2020.2l3.4-3.4'%20stroke='%23ffffff'%20stroke-width='1.3'%20stroke-linecap='round'/%3E%3C/svg%3E") 3 21, crosshair;
+}
+
+#viewport[data-tool="sign"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M3%2021l3.6-9.4L14%207l3%203-4.6%207.4L3%2021z'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.6'%20stroke-linejoin='round'/%3E%3Cpath%20d='M14%207l3.5-3.5%203%203L17%2010'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.6'%20stroke-linejoin='round'/%3E%3Cpath%20d='M3%2021l3.6-9.4L14%207l3%203-4.6%207.4L3%2021z'%20fill='%2318181b'/%3E%3Cpath%20d='M14%207l3.5-3.5%203%203L17%2010z'%20fill='%233f3f46'%20stroke='%2318181b'%20stroke-width='0.8'%20stroke-linejoin='round'/%3E%3Cpath%20d='M3.4%2020.6l6.2-6.2'%20stroke='%23ffffff'%20stroke-width='1.2'%20stroke-linecap='round'/%3E%3Ccircle%20cx='10.6'%20cy='13.4'%20r='1.2'%20fill='%23ffffff'/%3E%3C/svg%3E") 3 21, crosshair;
+}
+
+#viewport[data-tool="arrow"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4%204l15%2015M4%204h8M4%204v8'%20fill='none'%20stroke='%23ffffff'%20stroke-width='3.8'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3Cpath%20d='M4%204l15%2015M4%204h8M4%204v8'%20fill='none'%20stroke='%2318181b'%20stroke-width='2'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3C/svg%3E") 4 4, crosshair;
+}
+
+#viewport[data-tool="highlight"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M3%2021l4.2-.6%201.2-2.6-3.2-3.2L3%2018.6zM7.6%2017L17.4%207.2a1.6%201.6%200%200%201%202.3%200l1.1%201.1a1.6%201.6%200%200%201%200%202.3L11%2020.4z'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.6'%20stroke-linejoin='round'/%3E%3Cpath%20d='M3%2021l4.2-.6%201.2-2.6-3.2-3.2L3%2018.6z'%20fill='%23facc15'%20stroke='%2318181b'%20stroke-width='1.1'%20stroke-linejoin='round'/%3E%3Cpath%20d='M7.6%2017L17.4%207.2a1.6%201.6%200%200%201%202.3%200l1.1%201.1a1.6%201.6%200%200%201%200%202.3L11%2020.4z'%20fill='%2318181b'/%3E%3C/svg%3E") 4 20, crosshair;
+}
+
+#viewport[data-tool="whiteout"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4.5%2019.5l5.4-5.4%205.2%205.2-1.8%201.7H6.2zM9.9%2014.1l4.9-4.9a1.5%201.5%200%200%201%202.1%200l3.1%203.1a1.5%201.5%200%200%201%200%202.1l-4.9%204.9z'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.8'%20stroke-linejoin='round'/%3E%3Cpath%20d='M4.5%2019.5l5.4-5.4%205.2%205.2-1.8%201.7H6.2z'%20fill='%23ffffff'%20stroke='%2318181b'%20stroke-width='1.4'%20stroke-linejoin='round'/%3E%3Cpath%20d='M9.9%2014.1l4.9-4.9a1.5%201.5%200%200%201%202.1%200l3.1%203.1a1.5%201.5%200%200%201%200%202.1l-4.9%204.9z'%20fill='%233f3f46'%20stroke='%2318181b'%20stroke-width='1.4'%20stroke-linejoin='round'/%3E%3C/svg%3E") 5 19, crosshair;
+}
+
+#viewport[data-tool="stamp"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4%2020h16M6%2015h12v3H6zM10%2015l-.6-4.4a3%203%200%201%201%205.2%200L14%2015'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.8'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3Cpath%20d='M10%2015l-.6-4.4a3%203%200%201%201%205.2%200L14%2015z'%20fill='%2318181b'/%3E%3Crect%20x='6'%20y='15'%20width='12'%20height='3'%20rx='1'%20fill='%2318181b'/%3E%3Cpath%20d='M4%2020h16'%20stroke='%2318181b'%20stroke-width='1.8'%20stroke-linecap='round'/%3E%3C/svg%3E") 12 18, crosshair;
+}
+
 #viewport.panning,
+#viewport[data-tool].panning,
+#viewport[data-tool][data-hover].panning,
 #viewport.panning * {
   cursor: grabbing;
 }
@@ -881,15 +941,20 @@ button.btn.icon[aria-pressed="true"] {
   font-size: 14px;
 }
 
-/* Edit-text tool: outline the original line under the cursor. */
-#viewport.edit-text {
-  cursor: text;
-}
 
 .text-hover {
   position: absolute;
   border: 1px solid var(--accent);
   background: var(--accent-soft);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+/* Select mode: subtle outline when hovering an existing overlay component. */
+.el-hover {
+  position: absolute;
+  border: 1px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
   border-radius: 2px;
   pointer-events: none;
 }
@@ -1161,6 +1226,77 @@ button.btn.icon[aria-pressed="true"] {
 .prop-row .btn {
   flex: 1;
   justify-content: center;
+}
+
+/* Compact keyboard shortcut chips inside right-hand inspector buttons */
+#props .btn:has(.btn-kbd),
+.page-actions .btn:has(.btn-kbd),
+.doc-actions .btn:has(.btn-kbd),
+.props-actions .btn:has(.btn-kbd) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 8px;
+}
+
+#props .btn:has(.btn-kbd) > span,
+.page-actions .btn:has(.btn-kbd) > span,
+.doc-actions .btn:has(.btn-kbd) > span,
+.props-actions .btn:has(.btn-kbd) > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#props .btn .btn-kbd,
+.page-actions .btn .btn-kbd,
+.doc-actions .btn .btn-kbd,
+.props-actions .btn .btn-kbd {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--font);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+#props .btn.primary .btn-kbd,
+.page-actions .btn.primary .btn-kbd,
+.doc-actions .btn.primary .btn-kbd,
+.props-actions .btn.primary .btn-kbd {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--on-accent);
+}
+
+#props .btn.danger:hover .btn-kbd,
+.page-actions .btn.danger:hover .btn-kbd,
+.doc-actions .btn.danger:hover .btn-kbd,
+.props-actions .btn.danger:hover .btn-kbd {
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  color: var(--danger);
+}
+
+#props .btn:disabled .btn-kbd,
+.page-actions .btn:disabled .btn-kbd,
+.doc-actions .btn:disabled .btn-kbd,
+.props-actions .btn:disabled .btn-kbd {
+  color: var(--faint);
+  opacity: 0.7;
 }
 
 button.btn.danger:hover {
