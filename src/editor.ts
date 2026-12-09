@@ -21,6 +21,13 @@ import { openBarcodeModal, openCropModal, openHeaderFooterModal, openLinkModal, 
 import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
 import { requestSignature } from "./signature.ts";
+import {
+  TOUCHUP_DEFAULT_FONT_FAMILY,
+  TOUCHUP_FONT_FAMILIES,
+  normalizeTouchUpFontFamily,
+  parseBundledFontKey,
+  touchUpCssFontFamily,
+} from "./touchup-fonts.ts";
 import type { Component, HeaderFooterConfig, Page, PdfDoc, Point, WatermarkConfig } from "./types.ts";
 import { blankPage, clampComponent, defaultComponent, rotatedSize, uid } from "./types.ts";
 import "./editor.css";
@@ -95,6 +102,43 @@ function snap(value: number, enabled: boolean): number {
   return enabled ? Math.round(value / GRID) * GRID : value;
 }
 
+const touchUpFontsLoaded = new Map<string, Promise<void>>();
+
+function loadTouchUpFonts(base: string): Promise<void> {
+  if (
+    typeof FontFace === "undefined" ||
+    typeof document === "undefined" ||
+    !document.fonts ||
+    typeof fetch !== "function"
+  ) {
+    return Promise.resolve();
+  }
+  let pending = touchUpFontsLoaded.get(base);
+  if (!pending) {
+    pending = (async () => {
+      const response = await fetch(`${base}/api/fonts`);
+      if (!response.ok) throw new Error(`Fonts failed to load (${response.status})`);
+      const { fonts: list } = (await response.json()) as { fonts: Array<{ key: string; url: string }> };
+      await Promise.all(
+        list.map(async (font) => {
+          const parsed = parseBundledFontKey(font.key);
+          if (!parsed) return;
+          const file = await fetch(new URL(font.url, `${base}/`));
+          if (!file.ok) throw new Error(`Font ${font.key} failed to load (${file.status})`);
+          const data = await file.arrayBuffer();
+          const face = new FontFace(parsed.familyId, data, { weight: parsed.weight, style: parsed.style });
+          await face.load();
+          document.fonts.add(face);
+        }),
+      );
+    })().catch(() => {
+      touchUpFontsLoaded.delete(base);
+    });
+    touchUpFontsLoaded.set(base, pending);
+  }
+  return pending;
+}
+
 export class PdfEditor {
   doc: PdfDoc;
   pageIndex = 0;
@@ -148,8 +192,21 @@ export class PdfEditor {
   private docMenuOpen = false;
   private busyDocAction: "split" | "merge" | "compress" | null = null;
   private toolDefaults = {
-    text: { fontSize: 18, fontWeight: "normal" as "normal" | "bold", color: "#111827", textAlign: "left" as "left" | "center" | "right", opacity: 1, width: 220 },
-    edittext: { color: "#111827", fontWeight: "normal" as "normal" | "bold", opacity: 1 },
+    text: {
+      fontSize: 18,
+      fontWeight: "normal" as "normal" | "bold",
+      fontFamily: TOUCHUP_DEFAULT_FONT_FAMILY,
+      color: "#111827",
+      textAlign: "left" as "left" | "center" | "right",
+      opacity: 1,
+      width: 220,
+    },
+    edittext: {
+      fontFamily: TOUCHUP_DEFAULT_FONT_FAMILY,
+      color: "#111827",
+      fontWeight: "normal" as "normal" | "bold",
+      opacity: 1,
+    },
     image: { objectFit: "contain" as "contain" | "cover", opacity: 1, width: 220, height: 150 },
     rect: { fill: "transparent", fillEnabled: false, borderColor: "#2563eb", borderWidth: 2, borderRadius: 4, opacity: 1, width: 180, height: 110 },
     highlight: { fill: "#fef08a", opacity: 0.48, width: 210, height: 28 },
@@ -197,12 +254,23 @@ export class PdfEditor {
       }
     | null = null;
 
-  constructor(private readonly root: HTMLElement, doc: PdfDoc) {
+  constructor(private readonly root: HTMLElement, doc: PdfDoc, options?: { serverBase?: string }) {
     this.doc = structuredClone(doc);
     this.committed = structuredClone(doc);
     this.bind();
     this.fit();
     this.render();
+    if (options?.serverBase) {
+      void this.loadFonts(options.serverBase);
+    }
+  }
+
+  private async loadFonts(base: string) {
+    await loadTouchUpFonts(base);
+    if (this.editing || this.drag) return;
+    if (this.doc.pages.some((p) => p.components.some((c) => c.type === "text"))) {
+      this.render();
+    }
   }
 
   setDoc(doc: PdfDoc, status = "Loaded") {
@@ -1225,6 +1293,7 @@ export class PdfEditor {
       const d = this.toolDefaults.text;
       created.fontSize = d.fontSize;
       created.fontWeight = d.fontWeight === "bold" ? 700 : 400;
+      created.fontFamily = d.fontFamily;
       created.color = d.color;
       created.textAlign = d.textAlign;
       created.opacity = d.opacity;
@@ -1290,6 +1359,7 @@ export class PdfEditor {
       text: item.text,
       fontSize: item.fontSize,
       fontWeight: item.bold || d.fontWeight === "bold" ? 700 : 400,
+      fontFamily: d.fontFamily,
       color: d.color,
       opacity: d.opacity,
       lineHeight: Math.min(1.6, Math.max(1, item.height / item.fontSize)),
@@ -2322,7 +2392,7 @@ export class PdfEditor {
       text.textContent = component.text ?? "";
       text.style.fontSize = `${component.fontSize ?? 12}px`;
       text.style.fontWeight = String(component.fontWeight ?? 400);
-      text.style.fontFamily = component.fontFamily ?? "Helvetica, Arial, sans-serif";
+      text.style.fontFamily = touchUpCssFontFamily(component.fontFamily);
       text.style.color = component.color ?? "#111111";
       text.style.textAlign = component.textAlign ?? "left";
       text.style.lineHeight = String(component.lineHeight ?? 1.25);
@@ -2864,6 +2934,32 @@ export class PdfEditor {
       return { field, setActive };
     };
 
+    const makeSelectField = (
+      id: string,
+      label: string,
+      options: readonly { value: string; label: string }[],
+      current: string,
+      onChange: (value: string) => void,
+    ) => {
+      const field = document.createElement("div");
+      field.className = "field";
+      const lbl = document.createElement("label");
+      lbl.htmlFor = id;
+      lbl.textContent = label;
+      const select = document.createElement("select");
+      select.id = id;
+      for (const opt of options) {
+        const option = document.createElement("option");
+        option.value = opt.value;
+        option.textContent = opt.label;
+        if (opt.value === current) option.selected = true;
+        select.appendChild(option);
+      }
+      select.addEventListener("change", () => onChange(select.value));
+      field.append(lbl, select);
+      return field;
+    };
+
     const makeGrid = (...children: HTMLElement[]) => {
       const grid = document.createElement("div");
       grid.className = "xywh";
@@ -2977,6 +3073,16 @@ export class PdfEditor {
 
     if (tool === "text") {
       const d = this.toolDefaults.text;
+      const fontOptions = TOUCHUP_FONT_FAMILIES.map((f) => ({ value: f.id, label: f.label }));
+      append(
+        makeSelectField(
+          "td-text-font",
+          "Font",
+          fontOptions,
+          normalizeTouchUpFontFamily(d.fontFamily) ?? TOUCHUP_DEFAULT_FONT_FAMILY,
+          (val) => (d.fontFamily = val),
+        ),
+      );
       append(makeNumberField("td-text-size", "Font size", d.fontSize, 8, 72, 1, (n) => (d.fontSize = n)));
       append(
         makeSegmentedField<"normal" | "bold">(
@@ -3009,6 +3115,16 @@ export class PdfEditor {
 
     if (tool === "edittext") {
       const d = this.toolDefaults.edittext;
+      const fontOptions = TOUCHUP_FONT_FAMILIES.map((f) => ({ value: f.id, label: f.label }));
+      append(
+        makeSelectField(
+          "td-et-font",
+          "Font",
+          fontOptions,
+          normalizeTouchUpFontFamily(d.fontFamily) ?? TOUCHUP_DEFAULT_FONT_FAMILY,
+          (val) => (d.fontFamily = val),
+        ),
+      );
       append(makeColorField("td-et-color", "Color", d.color, null, (c) => (d.color = c)).field);
       append(
         makeSegmentedField<"normal" | "bold">(
@@ -3566,6 +3682,7 @@ export class PdfEditor {
     const barcodeFmt: BarcodeFormat = selected.barcodeFormat ?? "qrcode";
     const barcodeIs1d = isLinearBarcodeFormat(barcodeFmt);
     const barcodeBgTransparent = selected.background === "transparent";
+    const selectedFontId = normalizeTouchUpFontFamily(selected.fontFamily) ?? TOUCHUP_DEFAULT_FONT_FAMILY;
     props.innerHTML = `
       <h2>${escape(kind)}</h2>
       <div class="xywh">
@@ -3580,6 +3697,11 @@ export class PdfEditor {
         selected.type === "text"
           ? `
         <div class="field"><label>Text</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>
+        <div class="field"><label for="prop-font">Font</label>
+          <select id="prop-font">
+            ${TOUCHUP_FONT_FAMILIES.map((f) => `<option value="${escape(f.id)}" ${f.id === selectedFontId ? "selected" : ""}>${escape(f.label)}</option>`).join("")}
+          </select>
+        </div>
         <div class="xywh">
           ${numField("Size", "prop-size", selected.fontSize ?? 12, 0.5)}
           <div class="field"><label>Weight</label>
@@ -3597,7 +3719,7 @@ export class PdfEditor {
             <option value="right" ${selected.textAlign === "right" ? "selected" : ""}>Right</option>
           </select>
         </div>
-        <p class="hint">Exported in Helvetica (regular/bold), the closest font a PDF always has.</p>`
+        <p class="hint">Helvetica uses built-in PDF fonts; all other fonts are embedded into the exported PDF.</p>`
           : ""
       }
       ${
@@ -3694,6 +3816,7 @@ export class PdfEditor {
       },
       "input",
     );
+    this.bindField("prop-font", (value) => this.mutateSelected({ fontFamily: value }));
     this.bindField("prop-weight", (value) => this.mutateSelected({ fontWeight: Number(value) }));
     if (selected.type === "barcode") {
       const updateLiveBarcodeNode = () => {
@@ -3935,7 +4058,13 @@ export class PdfEditor {
       "prop-h": String(Math.round(selected.height)),
       "prop-name": selected.name,
       "prop-text": selected.text,
+      "prop-font":
+        selected.type === "text"
+          ? (normalizeTouchUpFontFamily(selected.fontFamily) ?? TOUCHUP_DEFAULT_FONT_FAMILY)
+          : undefined,
       "prop-size": selected.fontSize != null ? String(Math.round(selected.fontSize * 2) / 2) : undefined,
+      "prop-weight":
+        selected.type === "text" ? ((selected.fontWeight ?? 400) >= 600 ? "700" : "400") : undefined,
       "prop-barcode-value": selected.type === "barcode" ? (selected.barcodeValue ?? "") : undefined,
       "prop-barcode-format": selected.type === "barcode" ? (selected.barcodeFormat ?? "qrcode") : undefined,
     };
@@ -4153,18 +4282,18 @@ export class PdfEditor {
         const item = items[i]!;
         const lower = item.text.toLowerCase();
         const weight = item.bold ? 700 : 400;
-        const totalW = this.measureTextWidth(item.text, item.fontSize, weight, "Helvetica, Arial, sans-serif");
+        const totalW = this.measureTextWidth(item.text, item.fontSize, weight, TOUCHUP_DEFAULT_FONT_FAMILY);
         let from = 0;
         while (from <= lower.length - needle.length) {
           const pos = lower.indexOf(needle, from);
           if (pos < 0) break;
           const startFrac =
             totalW > 0
-              ? this.measureTextWidth(item.text.slice(0, pos), item.fontSize, weight, "Helvetica, Arial, sans-serif") / totalW
+              ? this.measureTextWidth(item.text.slice(0, pos), item.fontSize, weight, TOUCHUP_DEFAULT_FONT_FAMILY) / totalW
               : pos / Math.max(1, item.text.length);
           const endFrac =
             totalW > 0
-              ? this.measureTextWidth(item.text.slice(0, pos + needle.length), item.fontSize, weight, "Helvetica, Arial, sans-serif") / totalW
+              ? this.measureTextWidth(item.text.slice(0, pos + needle.length), item.fontSize, weight, TOUCHUP_DEFAULT_FONT_FAMILY) / totalW
               : (pos + needle.length) / Math.max(1, item.text.length);
           pageMatches.push({
             pageIndex,
@@ -4183,7 +4312,7 @@ export class PdfEditor {
         if (!text) continue;
         const fontSize = component.fontSize ?? 12;
         const fontWeight = component.fontWeight ?? 400;
-        const fontFamily = component.fontFamily ?? "Helvetica, Arial, sans-serif";
+        const fontFamily = touchUpCssFontFamily(component.fontFamily);
         const lineHeight = (component.lineHeight ?? 1.25) * fontSize;
         const pad = component.padding ?? 0;
         const maxWidth = Math.max(1, component.width - 2 * pad);
@@ -4229,7 +4358,7 @@ export class PdfEditor {
     return this.textMeasureCtx;
   }
 
-  private measureTextWidth(text: string, fontSize: number, fontWeight = 400, fontFamily = "Helvetica, Arial, sans-serif"): number {
+  private measureTextWidth(text: string, fontSize: number, fontWeight = 400, fontFamily = TOUCHUP_DEFAULT_FONT_FAMILY): number {
     const ctx = this.measureCtx();
     if (!ctx) return text.length * fontSize * 0.55;
     ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
@@ -4833,7 +4962,7 @@ export class PdfEditor {
       textEl.style.color = color;
       textEl.style.transform = `rotate(${angle}deg)`;
       textEl.style.fontWeight = "700";
-      textEl.style.fontFamily = "Helvetica, Arial, sans-serif";
+      textEl.style.fontFamily = TOUCHUP_DEFAULT_FONT_FAMILY;
       textEl.style.lineHeight = "1.2";
     });
   }

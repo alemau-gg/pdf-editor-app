@@ -18,8 +18,11 @@ import {
   rgb,
   setLineJoin,
 } from "pdf-lib";
+import * as fontkitNs from "fontkit";
+import { getFontRegistry } from "./asset/fonts.ts";
 import { renderBarcodePngBytes, validateBarcodeValue } from "./barcode.ts";
 import { applyFormEdits, safeRemoveField } from "./pdf-forms.ts";
+import { resolveTouchUpPdfFont } from "./touchup-fonts.ts";
 import type {
   Component,
   HeaderFooterConfig,
@@ -530,17 +533,104 @@ class DisplaySpace {
   }
 }
 
+type PdfLibFontkit = Parameters<PDFDocument["registerFontkit"]>[0];
+
+function createPdfLibFontkit(): PdfLibFontkit {
+  const fkModule = fontkitNs as {
+    create?: typeof fontkitNs.create;
+    default?: { create: typeof fontkitNs.create };
+  };
+  const createFn = fkModule.create ?? fkModule.default?.create;
+  if (!createFn) {
+    throw new Error("fontkit.create is unavailable");
+  }
+  const fontkitAdapter = {
+    create(buffer: Uint8Array, postscriptName?: string) {
+      const nodeBuf = Buffer.isBuffer(buffer)
+        ? buffer
+        : Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      const parsed = createFn(nodeBuf, postscriptName);
+      const font = "unitsPerEm" in parsed ? parsed : parsed.fonts[0];
+      if (!font) {
+        throw new Error("Failed to parse font bytes with fontkit");
+      }
+      const origCreateSubset = font.createSubset.bind(font);
+      const wrappedFont = Object.create(font) as fontkitNs.Font & {
+        createSubset: () => fontkitNs.Subset & {
+          encodeStream: () => {
+            on(event: string, listener: (arg?: unknown) => void): unknown;
+          };
+        };
+      };
+      wrappedFont.createSubset = () => {
+        const subset = origCreateSubset();
+        const wrappedSubset = Object.create(subset) as fontkitNs.Subset & {
+          encodeStream: () => {
+            on(event: string, listener: (arg?: unknown) => void): unknown;
+          };
+        };
+        wrappedSubset.encodeStream = () => {
+          const listeners = new Map<string, Array<(arg?: unknown) => void>>();
+          const stream = {
+            on(event: string, listener: (arg?: unknown) => void) {
+              let list = listeners.get(event);
+              if (!list) {
+                list = [];
+                listeners.set(event, list);
+              }
+              list.push(listener);
+              return stream;
+            },
+          };
+          queueMicrotask(() => {
+            try {
+              const encoded = subset.encode();
+              for (const fn of listeners.get("data") ?? []) fn(encoded);
+              for (const fn of listeners.get("end") ?? []) fn();
+            } catch (err) {
+              for (const fn of listeners.get("error") ?? []) fn(err);
+            }
+          });
+          return stream;
+        };
+        return wrappedSubset;
+      };
+      return wrappedFont;
+    },
+  };
+  return fontkitAdapter as unknown as PdfLibFontkit;
+}
+
 class FontCache {
-  private regular?: PDFFont;
-  private bold?: PDFFont;
+  private readonly fonts = new Map<string, PDFFont>();
+  private fontkitRegistered = false;
+
   constructor(private readonly doc: PDFDocument) {}
-  async get(weight: number): Promise<PDFFont> {
-    if (weight >= 600) {
-      this.bold ??= await this.doc.embedFont(StandardFonts.HelveticaBold);
-      return this.bold;
+
+  async get(weight: number, fontFamily?: string): Promise<PDFFont> {
+    const resolved = resolveTouchUpPdfFont(fontFamily, weight);
+    if (resolved.kind === "standard") {
+      const cacheKey = `standard:${resolved.standardFont}`;
+      let cached = this.fonts.get(cacheKey);
+      if (!cached) {
+        cached = await this.doc.embedFont(StandardFonts[resolved.standardFont]);
+        this.fonts.set(cacheKey, cached);
+      }
+      return cached;
     }
-    this.regular ??= await this.doc.embedFont(StandardFonts.Helvetica);
-    return this.regular;
+
+    const cacheKey = `bundled:${resolved.fontKey}`;
+    let cached = this.fonts.get(cacheKey);
+    if (!cached) {
+      if (!this.fontkitRegistered) {
+        this.doc.registerFontkit(createPdfLibFontkit());
+        this.fontkitRegistered = true;
+      }
+      const bytes = getFontRegistry().bytes(resolved.fontKey);
+      cached = await this.doc.embedFont(bytes, { subset: true });
+      this.fonts.set(cacheKey, cached);
+    }
+    return cached;
   }
 }
 
@@ -837,7 +927,7 @@ async function drawComponent(
   }
 
   const size = component.fontSize ?? 12;
-  const font = await fonts.get(component.fontWeight ?? 400);
+  const font = await fonts.get(component.fontWeight ?? 400, component.fontFamily);
   const lineHeight = (component.lineHeight ?? 1.25) * size;
   const pad = component.padding ?? 0;
   const color = parseColor(component.color ?? "#111111") ?? { r: 0.07, g: 0.07, b: 0.07, a: 1 };
