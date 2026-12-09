@@ -56,3 +56,37 @@ test("annotations are summarised without image data", () => {
   assert.match(out, /added text "Approved" at \(50, 60\)/);
   assert.doesNotMatch(out, /base64/);
 });
+
+test("barcode components are described with format, value, position, and size", () => {
+  const edited = doc([
+    page(0, [
+      {
+        ...base,
+        id: "qr1",
+        type: "barcode",
+        name: "Barcode",
+        x: 40,
+        y: 50,
+        width: 100,
+        height: 100,
+        barcodeFormat: "qrcode",
+        barcodeValue: "https://langdock.com",
+      },
+      {
+        ...base,
+        id: "bc1",
+        type: "barcode",
+        name: "Barcode",
+        x: 20,
+        y: 30,
+        width: 180,
+        height: 72,
+        barcodeFormat: "code128",
+        barcodeValue: "INV-001",
+      },
+    ]),
+  ]);
+  const out = describeChanges(edited, captureBaseline(edited));
+  assert.match(out, /added a QR code "https:\/\/langdock\.com" at \(40, 50\), 100×100/);
+  assert.match(out, /added a code128 barcode "INV-001" at \(20, 30\), 180×72/);
+});

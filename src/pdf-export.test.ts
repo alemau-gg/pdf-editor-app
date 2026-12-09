@@ -570,3 +570,117 @@ test("hasRedactions and docToPdf true redaction replace source content with rast
   const s1 = pageContentText(loaded, 1);
   assert.equal((s1.match(/\bTj\b/g) ?? []).length, 3);
 });
+
+test("docToPdf embeds barcode components across rotations and skips invalid barcode payloads gracefully", async () => {
+  const source = await makeSourcePdf([0, 90, 180, 270]);
+  const doc: PdfDoc = {
+    title: "Barcodes",
+    source: "user",
+    updatedAt: new Date().toISOString(),
+    pages: [
+      {
+        id: "p0",
+        name: "P0",
+        sourceIndex: 0,
+        width: 600,
+        height: 400,
+        rotation: 0,
+        background: "#ffffff",
+        components: [
+          {
+            ...defaultComponent("barcode", 40, 40),
+            barcodeFormat: "qrcode",
+            barcodeValue: "https://langdock.com",
+            background: "#ffffff",
+            border: "1px solid #cbd5e1",
+          },
+          {
+            ...defaultComponent("barcode", 180, 40),
+            width: 180,
+            height: 72,
+            barcodeFormat: "code128",
+            barcodeValue: "INV-1001",
+            background: "transparent",
+            includeText: false,
+          },
+          {
+            ...defaultComponent("barcode", 40, 200),
+            barcodeFormat: "ean13",
+            barcodeValue: "not-valid-ean13",
+            background: "transparent",
+          },
+        ],
+      },
+      {
+        id: "p90",
+        name: "P90",
+        sourceIndex: 1,
+        width: 400,
+        height: 600,
+        rotation: 0,
+        background: "#ffffff",
+        components: [defaultComponent("barcode", 50, 50)],
+      },
+      {
+        id: "p180",
+        name: "P180",
+        sourceIndex: 2,
+        width: 600,
+        height: 400,
+        rotation: 0,
+        background: "#ffffff",
+        components: [
+          {
+            ...defaultComponent("barcode", 50, 50),
+            width: 180,
+            height: 72,
+            barcodeFormat: "pdf417",
+            barcodeValue: "PDF417 payload",
+          },
+        ],
+      },
+      {
+        id: "p270",
+        name: "P270",
+        sourceIndex: 3,
+        width: 400,
+        height: 600,
+        rotation: 0,
+        background: "#ffffff",
+        components: [
+          {
+            ...defaultComponent("barcode", 50, 50),
+            width: 180,
+            height: 72,
+            barcodeFormat: "upca",
+            barcodeValue: "036000291452",
+          },
+        ],
+      },
+    ],
+  };
+
+  const origWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  let bytes: Uint8Array;
+  try {
+    bytes = await docToPdf(doc, source);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /Skipping invalid barcode component/);
+
+  const loaded = await PDFDocument.load(bytes);
+  assert.equal(loaded.getPageCount(), 4);
+  // Page 0 has 2 valid barcodes (1 invalid skipped)
+  assert.equal((pageContentText(loaded, 0).match(/\bDo\b/g) ?? []).length, 2);
+  // Pages 1..3 each have 1 valid barcode
+  for (let i = 1; i < 4; i++) {
+    assert.equal((pageContentText(loaded, i).match(/\bDo\b/g) ?? []).length, 1);
+  }
+});

@@ -3,7 +3,9 @@ import { barcodes, checkbox, date, ellipse, image, line, radioGroup, rectangle, 
 import { Designer } from "@pdfme/ui";
 import { canonical, describeAssetChanges } from "./asset-context.ts";
 import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
-import type { AssetDoc, AssetPage, Block, BlockAlignment, DistributeAxis, LinearBarcodeType } from "./asset/types.ts";
+import type { AssetDoc, AssetPage, BarcodeBlock, BarcodeType, Block, BlockAlignment, DistributeAxis } from "./asset/types.ts";
+import { validateBarcodeContent } from "./asset/validate.ts";
+import { openBarcodeModal, type BarcodeDialogFormat } from "./doc-dialogs.ts";
 import { toPngDataUrl } from "./pdf-render.ts";
 
 /** What the editor needs from the page around it (MCP host or standalone). */
@@ -28,6 +30,16 @@ const GONE_MESSAGE = "This asset is no longer on the server. Download is unavail
 const MAX_SVG_BYTES = 5 * 1024 * 1024;
 const SVG_START_RE = /^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg(?:\s|>|\/)/i;
 const SVG_SCRIPT_RE = /<script\b/i;
+const BARCODE_TYPES = new Set<BarcodeType>(["qrcode", "code128", "ean13", "code39", "upca", "pdf417"]);
+const BARCODE_1D_TYPES = new Set<BarcodeType>(["code128", "ean13", "code39", "upca"]);
+
+function isBarcodeType(type: Block["type"]): type is BarcodeType {
+  return BARCODE_TYPES.has(type as BarcodeType);
+}
+
+function is1dBarcodeType(type: BarcodeType): boolean {
+  return BARCODE_1D_TYPES.has(type);
+}
 
 /** The server's `{ error }` text, or the status text when the body is not JSON (e.g. a proxy's 413 page). */
 async function errorText(response: Response): Promise<string> {
@@ -278,6 +290,12 @@ export class AssetEditor {
   private readonly statusEl: HTMLElement;
   private readonly sizeObserver: ResizeObserver;
   private zoomObserver: MutationObserver | undefined;
+  private barcodeSidebarCard: HTMLElement | undefined;
+  private barcodeSidebarTextarea: HTMLTextAreaElement | undefined;
+  private barcodeSidebarError: HTMLElement | undefined;
+  private barcodeSidebarApplyBtn: HTMLButtonElement | undefined;
+  private barcodeSidebarSyncRaf: number | undefined;
+  private barcodeSidebarTarget: { pageIndex: number; name: string; type: BarcodeType; content: string } | undefined;
   private sidebarOpen = false;
   private rightSidebarWidth = 360;
   private lastStageWidth = 0;
@@ -304,7 +322,7 @@ export class AssetEditor {
     this.optEl("design-add-rect")?.addEventListener("click", () => this.addRectangle());
     this.optEl("design-add-ellipse")?.addEventListener("click", () => this.addEllipse());
     this.optEl("design-add-line")?.addEventListener("click", () => this.addLine());
-    this.optEl("design-add-qrcode")?.addEventListener("click", () => this.addQrcode());
+    this.optEl("design-add-barcode")?.addEventListener("click", () => void this.addBarcodeWithModal("qrcode"));
     this.optEl("design-page-prev")?.addEventListener("click", () => this.goToPage(-1));
     this.optEl("design-page-next")?.addEventListener("click", () => this.goToPage(1));
     this.optEl("design-page-add")?.addEventListener("click", () => void this.mutatePage("add"));
@@ -324,6 +342,7 @@ export class AssetEditor {
     this.syncZoomControls();
 
     this.stage.addEventListener("contextmenu", (event) => this.onContextMenu(event));
+    this.stage.addEventListener("dblclick", (event) => this.onStageDoubleClick(event), true);
     this.el<HTMLInputElement>("design-image-file").addEventListener("change", (event) => {
       const input = event.target as HTMLInputElement;
       const file = input.files?.[0];
@@ -382,6 +401,11 @@ export class AssetEditor {
     this.closeInsertMenu();
     this.closeSvgModal();
     this.closeLinkModal();
+    if (this.barcodeSidebarSyncRaf !== undefined) {
+      window.cancelAnimationFrame(this.barcodeSidebarSyncRaf);
+      this.barcodeSidebarSyncRaf = undefined;
+    }
+    this.removeBarcodeSidebarCard();
     this.zoomObserver?.disconnect();
     this.zoomObserver = undefined;
     this.fontKeys.clear();
@@ -488,8 +512,15 @@ export class AssetEditor {
         this.currentPage = currentPage;
         this.syncPageControls();
       });
+      this.designer.onChangeSelection(() => this.scheduleBarcodeSidebarSync());
       this.zoomObserver?.disconnect();
-      this.zoomObserver = new MutationObserver(() => this.syncZoomControls());
+      this.zoomObserver = new MutationObserver((records) => {
+        if (this.barcodeSidebarCard && records.every((r) => this.barcodeSidebarCard!.contains(r.target))) {
+          return;
+        }
+        this.syncZoomControls();
+        this.scheduleBarcodeSidebarSync();
+      });
       this.zoomObserver.observe(this.stage, {
         childList: true,
         subtree: true,
@@ -636,6 +667,7 @@ export class AssetEditor {
         selected.length === list.length &&
         list.every((item) => selected.some((s) => s.name === item.name && s.pageIndex === item.pageIndex))
       ) {
+        this.scheduleBarcodeSidebarSync();
         return;
       }
       if (list.length === 1) {
@@ -951,7 +983,7 @@ export class AssetEditor {
   }
 
   private async checkVersion() {
-    if (!this.designer || this.checking || document.hidden || this.isEditing()) return;
+    if (!this.designer || this.checking || document.hidden || this.isEditing() || this.isModalOpen()) return;
     this.checking = true;
     const docId = this.docId;
     try {
@@ -991,7 +1023,7 @@ export class AssetEditor {
       }
     }
     // The user started typing while we fetched: their save will meet the 409 instead.
-    if (docId !== this.docId || !this.designer || this.hasUnsaved() || this.isEditing() || doc.version <= this.version) return;
+    if (docId !== this.docId || !this.designer || this.hasUnsaved() || this.isEditing() || this.isModalOpen() || doc.version <= this.version) return;
     if (nextBackground) this.background = nextBackground;
     this.take(doc);
   }
@@ -1275,7 +1307,11 @@ export class AssetEditor {
   private isModalOpen(): boolean {
     const svgModal = this.optEl("design-svg-modal");
     const linkModal = this.optEl("design-link-modal");
-    return Boolean((svgModal && !svgModal.hidden) || (linkModal && !linkModal.hidden));
+    return Boolean(
+      (svgModal && !svgModal.hidden) ||
+        (linkModal && !linkModal.hidden) ||
+        document.querySelector(".dialog-backdrop"),
+    );
   }
 
   private setBlockLink(pageIndex: number, name: string, link: string) {
@@ -1383,14 +1419,12 @@ export class AssetEditor {
         this.addTime(at);
         break;
       case "qrcode":
-        this.addQrcode(at);
-        break;
       case "code128":
       case "ean13":
       case "code39":
       case "upca":
       case "pdf417":
-        this.addLinearBarcode(type, at);
+        void this.addBarcodeWithModal(type, at);
         break;
     }
   }
@@ -1598,38 +1632,313 @@ export class AssetEditor {
     );
   }
 
-  private addQrcode(at?: { x: number; y: number; pageIndex: number }) {
-    this.addBlock(
-      (name, position) =>
-        ({
-          ...structuredClone(barcodes.qrcode.propPanel.defaultSchema),
-          name,
-          type: "qrcode",
-          content: "https://langdock.com",
-          position,
-          width: 30,
-          height: 30,
-          backgroundColor: "#ffffff",
-          barColor: "#000000",
-          rotate: 0,
-          opacity: 1,
-        }) as Block,
-      at,
-    );
+  private async addBarcodeWithModal(
+    initialFormat: BarcodeDialogFormat = "qrcode",
+    at?: { x: number; y: number; pageIndex: number },
+  ): Promise<void> {
+    if (!this.designer || !this.docId || this.isModalOpen()) return;
+    closeContextMenu();
+    this.closeInsertMenu();
+    const docId = this.docId;
+    const result = await openBarcodeModal({
+      title: "Insert QR Code / Barcode",
+      initialFormat,
+      showColors: true,
+      confirmLabel: "Insert",
+    });
+    if (!result || !this.designer || this.docId !== docId) return;
+    const schema = barcodes[result.format];
+    const base = structuredClone(schema.propPanel.defaultSchema) as Record<string, unknown>;
+    const is1d = is1dBarcodeType(result.format);
+    this.addBlock((name, position) => {
+      const block: Record<string, unknown> = {
+        ...base,
+        name,
+        type: result.format,
+        content: result.value,
+        position,
+        width: result.format === "qrcode" ? 30 : typeof base.width === "number" ? base.width : 40,
+        height: result.format === "qrcode" ? 30 : typeof base.height === "number" ? base.height : 20,
+        barColor: result.barColor,
+        backgroundColor: result.backgroundColor,
+        rotate: typeof base.rotate === "number" ? base.rotate : 0,
+        opacity: typeof base.opacity === "number" ? base.opacity : 1,
+      };
+      if (is1d) {
+        block.includetext = result.includeText;
+        block.textColor = result.barColor;
+      } else {
+        delete block.includetext;
+        delete block.textColor;
+      }
+      return block as Block;
+    }, at);
   }
 
-  private addLinearBarcode(type: LinearBarcodeType, at?: { x: number; y: number; pageIndex: number }) {
-    const schema = barcodes[type];
-    this.addBlock(
-      (name, position) =>
-        ({
-          ...structuredClone(schema.propPanel.defaultSchema),
-          name,
-          type,
-          position,
-        }) as Block,
-      at,
-    );
+  private async editBarcodeBlock(
+    pageIndex: number,
+    blockName: string,
+    overrideInitialValue?: string,
+  ): Promise<void> {
+    if (!this.designer || !this.docId || this.isModalOpen()) return;
+    closeContextMenu();
+    this.closeInsertMenu();
+    const docId = this.docId;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    const block = page?.blocks.find((item) => item.name === blockName);
+    if (!page || !block || !isBarcodeType(block.type)) return;
+    const bc = block as BarcodeBlock;
+    const is1d = is1dBarcodeType(bc.type);
+    const result = await openBarcodeModal({
+      title: "Edit QR / Barcode",
+      initialFormat: bc.type,
+      initialValue: overrideInitialValue ?? bc.content,
+      initialBarColor: typeof bc.barColor === "string" && bc.barColor ? bc.barColor : "#111111",
+      initialBackgroundColor:
+        typeof bc.backgroundColor === "string" && bc.backgroundColor ? bc.backgroundColor : "#ffffff",
+      initialIncludeText: is1d ? bc.includetext !== false : false,
+      lockFormat: true,
+      showColors: true,
+      confirmLabel: "Apply",
+    });
+    if (!result || !this.designer || this.docId !== docId) return;
+    const nextPages = this.pagesOf(this.designer.getTemplate());
+    const targetPage = nextPages[pageIndex];
+    const index = targetPage?.blocks.findIndex((item) => item.name === blockName) ?? -1;
+    if (!targetPage || index < 0) return;
+    const existing = targetPage.blocks[index]!;
+    if (!isBarcodeType(existing.type)) return;
+    const existingIs1d = is1dBarcodeType(existing.type);
+    const nextBlock: Record<string, unknown> = {
+      ...existing,
+      content: result.value,
+      barColor: result.barColor,
+      backgroundColor: result.backgroundColor,
+    };
+    if (existingIs1d) {
+      nextBlock.includetext = result.includeText;
+      nextBlock.textColor = result.barColor;
+    } else {
+      delete nextBlock.includetext;
+      delete nextBlock.textColor;
+    }
+    const blocks = [...targetPage.blocks];
+    blocks[index] = nextBlock as Block;
+    nextPages[pageIndex] = { ...targetPage, blocks };
+    this.syncLinksFromPages(nextPages);
+    this.local = nextPages;
+    this.record();
+    this.show(nextPages, pageIndex);
+    this.selectAfterUpdate(blockName, pageIndex);
+    this.changed();
+    this.scheduleBarcodeSidebarSync();
+  }
+
+  private updateBarcodeContent(pageIndex: number, blockName: string, content: string) {
+    if (!this.designer) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    const index = page?.blocks.findIndex((item) => item.name === blockName) ?? -1;
+    if (!page || index < 0) return;
+    const existing = page.blocks[index]!;
+    if (!isBarcodeType(existing.type) || existing.content === content) return;
+    const nextBlock = { ...existing, content } as Block;
+    const blocks = [...page.blocks];
+    blocks[index] = nextBlock;
+    pages[pageIndex] = { ...page, blocks };
+    this.syncLinksFromPages(pages);
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(blockName, pageIndex);
+    this.changed();
+    this.scheduleBarcodeSidebarSync();
+  }
+
+  private scheduleBarcodeSidebarSync() {
+    if (this.barcodeSidebarSyncRaf !== undefined) return;
+    this.barcodeSidebarSyncRaf = window.requestAnimationFrame(() => {
+      this.barcodeSidebarSyncRaf = undefined;
+      this.syncBarcodeSidebarCard();
+    });
+  }
+
+  private removeBarcodeSidebarCard() {
+    this.barcodeSidebarCard?.remove();
+    this.barcodeSidebarCard = undefined;
+    this.barcodeSidebarTextarea = undefined;
+    this.barcodeSidebarError = undefined;
+    this.barcodeSidebarApplyBtn = undefined;
+    this.barcodeSidebarTarget = undefined;
+  }
+
+  private ensureBarcodeSidebarCard() {
+    if (this.barcodeSidebarCard) return;
+
+    const card = document.createElement("div");
+    card.id = "design-barcode-sidebar-card";
+    card.style.margin = "0 0 12px";
+    card.style.padding = "10px";
+    card.style.border = "1px solid var(--line-strong)";
+    card.style.borderRadius = "var(--radius-sm)";
+    card.style.background = "var(--panel-2)";
+    card.style.display = "flex";
+    card.style.flexDirection = "column";
+    card.style.gap = "8px";
+
+    const header = document.createElement("div");
+    header.style.display = "flex";
+    header.style.alignItems = "center";
+    header.style.justifyContent = "space-between";
+    header.style.gap = "8px";
+
+    const title = document.createElement("span");
+    title.textContent = "QR / Barcode Value";
+    title.style.fontSize = "12px";
+    title.style.fontWeight = "600";
+    title.style.color = "var(--text)";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn ghost";
+    editBtn.textContent = "Edit / Preview…";
+    editBtn.style.height = "24px";
+    editBtn.style.padding = "0 8px";
+    editBtn.style.fontSize = "11.5px";
+
+    header.append(title, editBtn);
+
+    const textarea = document.createElement("textarea");
+    textarea.rows = 2;
+    textarea.style.width = "100%";
+    textarea.style.boxSizing = "border-box";
+    textarea.style.padding = "6px 8px";
+    textarea.style.border = "1px solid var(--line-strong)";
+    textarea.style.borderRadius = "var(--radius-sm)";
+    textarea.style.background = "var(--bg)";
+    textarea.style.color = "var(--text)";
+    textarea.style.fontSize = "12.5px";
+    textarea.style.lineHeight = "1.4";
+    textarea.style.resize = "vertical";
+
+    const errorEl = document.createElement("p");
+    errorEl.style.margin = "0";
+    errorEl.style.fontSize = "11.5px";
+    errorEl.style.color = "var(--danger)";
+    errorEl.hidden = true;
+
+    const actions = document.createElement("div");
+    actions.style.display = "flex";
+    actions.style.alignItems = "center";
+    actions.style.justifyContent = "flex-end";
+    actions.style.gap = "6px";
+
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.className = "btn primary";
+    applyBtn.textContent = "Apply";
+    applyBtn.style.height = "26px";
+    applyBtn.style.padding = "0 10px";
+    applyBtn.style.fontSize = "12px";
+    applyBtn.disabled = true;
+
+    actions.append(applyBtn);
+    card.append(header, textarea, errorEl, actions);
+
+    const commit = () => {
+      const target = this.barcodeSidebarTarget;
+      if (!target || !this.designer) return;
+      const check = validateBarcodeContent(target.type, textarea.value);
+      if (!check.ok || check.content === target.content) return;
+      this.updateBarcodeContent(target.pageIndex, target.name, check.content);
+    };
+
+    textarea.addEventListener("input", () => this.refreshBarcodeSidebarState());
+    textarea.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        commit();
+      }
+    });
+    applyBtn.addEventListener("click", commit);
+    editBtn.addEventListener("click", () => {
+      const target = this.barcodeSidebarTarget;
+      if (!target) return;
+      const draft = textarea.value;
+      void this.editBarcodeBlock(target.pageIndex, target.name, draft ? draft : undefined);
+    });
+
+    this.barcodeSidebarCard = card;
+    this.barcodeSidebarTextarea = textarea;
+    this.barcodeSidebarError = errorEl;
+    this.barcodeSidebarApplyBtn = applyBtn;
+  }
+
+  private refreshBarcodeSidebarState() {
+    const target = this.barcodeSidebarTarget;
+    const textarea = this.barcodeSidebarTextarea;
+    const errorEl = this.barcodeSidebarError;
+    const applyBtn = this.barcodeSidebarApplyBtn;
+    if (!textarea || !errorEl || !applyBtn) return;
+    if (!target) {
+      errorEl.textContent = "";
+      errorEl.hidden = true;
+      applyBtn.disabled = true;
+      return;
+    }
+    const check = validateBarcodeContent(target.type, textarea.value);
+    if (!check.ok) {
+      errorEl.textContent = check.message;
+      errorEl.hidden = false;
+      applyBtn.disabled = true;
+      return;
+    }
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+    applyBtn.disabled = check.content === target.content;
+  }
+
+  private syncBarcodeSidebarCard() {
+    if (!this.designer) {
+      this.removeBarcodeSidebarCard();
+      return;
+    }
+    const selected = this.selectedBlocks();
+    if (selected.length !== 1 || !isBarcodeType(selected[0]!.block.type)) {
+      this.removeBarcodeSidebarCard();
+      return;
+    }
+    const detailView = this.stage.querySelector<HTMLElement>(".pdfme-designer-detail-view");
+    const sidebarBody = detailView?.children[1];
+    if (!(sidebarBody instanceof HTMLElement)) {
+      this.removeBarcodeSidebarCard();
+      return;
+    }
+
+    const { pageIndex } = selected[0]!;
+    const bc = selected[0]!.block as BarcodeBlock;
+    const prev = this.barcodeSidebarTarget;
+    const sameTarget = Boolean(prev && prev.pageIndex === pageIndex && prev.name === bc.name);
+
+    this.ensureBarcodeSidebarCard();
+    this.barcodeSidebarTarget = {
+      pageIndex,
+      name: bc.name,
+      type: bc.type,
+      content: bc.content,
+    };
+
+    const textarea = this.barcodeSidebarTextarea!;
+    if (!sameTarget || (document.activeElement !== textarea && prev!.content !== bc.content)) {
+      textarea.value = bc.content;
+    }
+    this.refreshBarcodeSidebarState();
+
+    if (this.barcodeSidebarCard!.parentElement !== sidebarBody) {
+      sidebarBody.prepend(this.barcodeSidebarCard!);
+    }
   }
 
   // ---- page controls ----
@@ -1877,6 +2186,7 @@ export class AssetEditor {
     if (name !== undefined && pageIndex !== undefined) {
       this.designer.selectSchemas(name, { pageIndex, scroll: false });
     }
+    this.scheduleBarcodeSidebarSync();
   }
 
   private copyBlock(pageIndex: number, name: string) {
@@ -2175,7 +2485,7 @@ export class AssetEditor {
     this.changed();
   }
 
-  private resolveCanvasHit(event: MouseEvent): {
+  private resolveCanvasHit(event: MouseEvent, allowCanvasInput = false): {
     pageIndex: number;
     mmX?: number;
     mmY?: number;
@@ -2184,7 +2494,6 @@ export class AssetEditor {
   } | null {
     if (!this.designer) return null;
     const target = event.target as HTMLElement | null;
-    if (isTextInputTarget(target) || isTextInputTarget(document.activeElement)) return null;
     if (
       target?.closest(
         ".pdfme-ui-control-bar, .pdfme-designer-delete-button, .ant-popover, .ant-modal, .ant-select-dropdown, .ant-dropdown, .ctx-menu",
@@ -2194,6 +2503,13 @@ export class AssetEditor {
     }
     const canvas = target?.closest(".pdfme-designer-canvas");
     if (!canvas) return null;
+    if (!allowCanvasInput) {
+      if (isTextInputTarget(target) || isTextInputTarget(document.activeElement)) return null;
+    } else {
+      if (isTextInputTarget(target) && !canvas.contains(target)) return null;
+      const active = document.activeElement;
+      if (isTextInputTarget(active) && !canvas.contains(active)) return null;
+    }
     const paperRoot = Array.from(canvas.children).find(
       (node): node is HTMLElement =>
         node instanceof HTMLElement &&
@@ -2235,6 +2551,19 @@ export class AssetEditor {
       return { pageIndex, mmX, mmY, blockIndex: -1 };
     }
     return { pageIndex: this.designer.getPageCursor(), blockIndex: -1 };
+  }
+
+  private onStageDoubleClick(event: MouseEvent) {
+    if (!this.designer || this.isModalOpen()) return;
+    const hit = this.resolveCanvasHit(event, true);
+    if (!hit?.block || !isBarcodeType(hit.block.type)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && this.stage.contains(active) && isTextInputTarget(active)) {
+      active.blur();
+    }
+    void this.editBarcodeBlock(hit.pageIndex, hit.block.name);
   }
 
   private onContextMenu(event: MouseEvent) {
@@ -2295,11 +2624,19 @@ export class AssetEditor {
       const hasLink = Boolean(
         (typeof block.link === "string" && block.link.trim()) || this.linkByBlockName.get(block.name),
       );
-      const items: ContextMenuItem[] = [
-        { kind: "label", text: `${kind} · ${block.name}` },
+      const items: ContextMenuItem[] = [{ kind: "label", text: `${kind} · ${block.name}` }];
+      if (isBarcodeType(block.type)) {
+        items.push({
+          kind: "item",
+          id: "edit-barcode",
+          label: "Edit QR / Barcode value…",
+          action: () => void this.editBarcodeBlock(hit.pageIndex, block.name),
+        });
+      }
+      items.push(
         { kind: "item", id: "copy", label: "Copy", shortcut: `${mod}C`, action: () => this.copyBlock(hit.pageIndex, block.name) },
         { kind: "item", id: "duplicate", label: "Duplicate", shortcut: `${mod}D`, action: () => this.duplicateBlock(hit.pageIndex, block.name) },
-      ];
+      );
       if (this.clipboard) {
         items.push({
           kind: "item",

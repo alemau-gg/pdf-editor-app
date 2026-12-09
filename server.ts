@@ -19,6 +19,13 @@ import type { AssetDoc, AssetOp } from "./src/asset/types.ts";
 import { base64DecodedLength, validateLinkUrl } from "./src/asset/validate.ts";
 
 export { MAX_OP_IMAGE_BYTES, MAX_OP_IMAGES_PER_CALL, MAX_OP_IMAGES_TOTAL_BYTES };
+import {
+  BARCODE_DEFAULT_SIZES,
+  BARCODE_DEFAULT_VALUES,
+  BARCODE_FORMATS,
+  validateBarcodeValue,
+  type BarcodeFormat,
+} from "./src/barcode.ts";
 import { isOcrAvailable, ocrPdf } from "./src/ocr.ts";
 import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import { docToPdf } from "./src/pdf-export.ts";
@@ -380,7 +387,7 @@ const pdfEditOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("add_component"),
     page: z.number().int().describe("1-based page number."),
-    type: z.enum(["text", "image", "rect", "arrow", "pen", "highlight", "whiteout", "stamp"]),
+    type: z.enum(["text", "image", "rect", "arrow", "pen", "barcode", "highlight", "whiteout", "stamp"]),
     x: z.number().describe("Left coordinate in displayed page pt."),
     y: z.number().describe("Top coordinate in displayed page pt."),
     width: z.number().positive().optional(),
@@ -407,6 +414,9 @@ const pdfEditOpSchema = z.discriminatedUnion("op", [
     y2: z.number().optional(),
     strokeWidth: z.number().positive().optional(),
     arrowhead: z.boolean().optional(),
+    barcodeFormat: z.enum(BARCODE_FORMATS).optional().describe("Barcode format when type is 'barcode' (default 'qrcode')."),
+    barcodeValue: z.string().optional().describe("Payload to encode when type is 'barcode' (defaults to a format sample)."),
+    includeText: z.boolean().optional().describe("Show human-readable text below 1D barcodes (default true)."),
     link: z.string().optional().describe("Optional clickable URI (http:, https:, or mailto:)."),
   }),
   z.object({
@@ -436,6 +446,9 @@ const pdfEditOpSchema = z.discriminatedUnion("op", [
     y2: z.number().optional(),
     strokeWidth: z.number().positive().optional(),
     arrowhead: z.boolean().optional(),
+    barcodeFormat: z.enum(BARCODE_FORMATS).optional().describe("Updated barcode format (barcode components only)."),
+    barcodeValue: z.string().optional().describe("Updated barcode payload (barcode components only)."),
+    includeText: z.boolean().optional().describe("Show human-readable text below 1D barcodes (barcode components only)."),
     link: z.string().optional().describe("Clickable URI (http:, https:, or mailto:) or empty string to remove."),
   }),
   z.object({
@@ -1270,7 +1283,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       title: "Apply edits to a touch-up PDF document",
       description: [
-        "Apply one or more touch-up edits to a document opened in touch-up mode: watermarks, metadata, headers/footers/page numbers, AcroForm values & flattening, page rotate/crop/delete/move/add, and annotation/signature/whiteout/highlight/stamp/arrow/pen/link components.",
+        "Apply one or more touch-up edits to a document opened in touch-up mode: watermarks, metadata, headers/footers/page numbers, AcroForm values & flattening, page rotate/crop/delete/move/add, and annotation/signature/whiteout/highlight/stamp/arrow/pen/barcode/QR/link components.",
         "Requires a touch-up `docId` (from open_pdf_editor, ocr_pdf, merge_pdfs, or touch-up fallback of open_asset_editor). For design-mode assets, use apply_asset_edits instead.",
       ].join(" "),
       inputSchema: {
@@ -1508,7 +1521,40 @@ export function createServer(baseUrl = ""): McpServer {
                 imgDataUrl = decoded.dataUrl;
               }
 
+              let barcodeChecked: { format: BarcodeFormat; value: string } | undefined;
+              if (op.type === "barcode") {
+                const format: BarcodeFormat = op.barcodeFormat ?? "qrcode";
+                const rawValue = op.barcodeValue ?? BARCODE_DEFAULT_VALUES[format];
+                const check = validateBarcodeValue(format, rawValue);
+                if (!check.ok) {
+                  results.push({ index, op: op.op, page: op.page, ok: false, message: check.message });
+                  break;
+                }
+                barcodeChecked = { format, value: check.content };
+              } else if (
+                op.barcodeFormat !== undefined ||
+                op.barcodeValue !== undefined ||
+                op.includeText !== undefined
+              ) {
+                results.push({
+                  index,
+                  op: op.op,
+                  page: op.page,
+                  ok: false,
+                  message: `barcodeFormat/barcodeValue/includeText are only valid when type is "barcode" (got "${op.type}").`,
+                });
+                break;
+              }
+
               const comp = defaultComponent(op.type as ComponentType | "highlight" | "whiteout" | "stamp", op.x, op.y);
+              if (barcodeChecked) {
+                comp.barcodeFormat = barcodeChecked.format;
+                comp.barcodeValue = barcodeChecked.value;
+                const defSize = BARCODE_DEFAULT_SIZES[barcodeChecked.format];
+                if (op.width === undefined) comp.width = defSize.width;
+                if (op.height === undefined) comp.height = defSize.height;
+                if (op.includeText !== undefined) comp.includeText = op.includeText;
+              }
               if (op.width !== undefined) comp.width = op.width;
               if (op.height !== undefined) comp.height = op.height;
               if (op.name !== undefined) comp.name = op.name;
@@ -1570,8 +1616,42 @@ export function createServer(baseUrl = ""): McpServer {
                 imgDataUrl = decoded.dataUrl;
               }
 
+              const hasBarcodeEdit =
+                op.barcodeFormat !== undefined ||
+                op.barcodeValue !== undefined ||
+                op.includeText !== undefined;
+              if (hasBarcodeEdit && found.component.type !== "barcode") {
+                results.push({
+                  index,
+                  op: op.op,
+                  id: op.id,
+                  ok: false,
+                  message: `Component "${op.id}" has type "${found.component.type}", not "barcode".`,
+                });
+                break;
+              }
+              let nextBarcode: { format: BarcodeFormat; value: string } | undefined;
+              if (
+                found.component.type === "barcode" &&
+                (op.barcodeFormat !== undefined || op.barcodeValue !== undefined)
+              ) {
+                const nextFormat: BarcodeFormat = op.barcodeFormat ?? found.component.barcodeFormat ?? "qrcode";
+                const nextValue = op.barcodeValue ?? found.component.barcodeValue ?? "";
+                const check = validateBarcodeValue(nextFormat, nextValue);
+                if (!check.ok) {
+                  results.push({ index, op: op.op, id: op.id, ok: false, message: check.message });
+                  break;
+                }
+                nextBarcode = { format: nextFormat, value: check.content };
+              }
+
               const targetPage = nextDoc.pages[found.pageIndex]!;
               const updated: Component = { ...found.component };
+              if (nextBarcode) {
+                updated.barcodeFormat = nextBarcode.format;
+                updated.barcodeValue = nextBarcode.value;
+              }
+              if (op.includeText !== undefined) updated.includeText = op.includeText;
               if (op.x !== undefined) updated.x = op.x;
               if (op.y !== undefined) updated.y = op.y;
               if (op.width !== undefined) updated.width = op.width;
