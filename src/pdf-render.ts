@@ -35,7 +35,7 @@ export type TextItem = {
   bold: boolean;
 };
 
-export type PageBitmap = { url: string; width: number; height: number; scale: number };
+export type PageBitmap = { url: string; width: number; height: number; scale: number; canvas: HTMLCanvasElement };
 
 /** Longest canvas side we render; Safari caps canvases around 4096². */
 const MAX_SIDE = 4096;
@@ -125,7 +125,7 @@ export class PdfSource {
     await page.render({ canvasContext: context, canvas, viewport }).promise;
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
     if (!blob) throw new Error("Could not encode the page bitmap");
-    return { url: URL.createObjectURL(blob), width: base.width, height: base.height, scale };
+    return { url: URL.createObjectURL(blob), width: base.width, height: base.height, scale, canvas };
   }
 
   /** Text runs of a page, merged into lines, in display coordinates. */

@@ -8,6 +8,14 @@ import {
   type BarcodeFormat,
 } from "./barcode.ts";
 import { cssColorToHex } from "./color.ts";
+import {
+  closeActiveColorPopover,
+  createColorControl,
+  extractDocumentColors,
+  hasOpenColorPopoverInside,
+  rgbToHex,
+  type ColorControl,
+} from "./color-picker.ts";
 import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
 import { openBarcodeModal, openCropModal, openHeaderFooterModal, openLinkModal, openMetadataModal } from "./doc-dialogs.ts";
 import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
@@ -132,6 +140,9 @@ export class PdfEditor {
   private textMeasureCtx: CanvasRenderingContext2D | null = null;
   private watermarkOpen = false;
   private watermarkDraft: WatermarkConfig | null | undefined = undefined;
+  private watermarkColorControl: ColorControl | null = null;
+  private eyedropper: { apply: (hex: string) => void; pill: HTMLElement } | null = null;
+  private lastPropsCtx = "";
   private stampPickerOpen = false;
   private barcodeModalOpen = false;
   private docMenuOpen = false;
@@ -196,6 +207,8 @@ export class PdfEditor {
 
   setDoc(doc: PdfDoc, status = "Loaded") {
     closeContextMenu();
+    closeActiveColorPopover(false);
+    this.cancelEyedropper();
     this.finishTextEdit();
     this.drag = null;
     this.el("viewport").classList.remove("panning");
@@ -402,6 +415,8 @@ export class PdfEditor {
   }
 
   private setTool(tool: Tool) {
+    closeActiveColorPopover(false);
+    this.cancelEyedropper();
     this.finishTextEdit();
     this.clearHoverState();
     if (tool !== "stamp") this.closeStampPicker();
@@ -618,6 +633,23 @@ export class PdfEditor {
   }
 
   private onPointerDown(event: PointerEvent) {
+    if (this.eyedropper) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.button === 0) {
+        const sample = this.samplePageColorAt(event.clientX, event.clientY);
+        if (sample) {
+          const apply = this.eyedropper.apply;
+          this.cancelEyedropper(`Picked ${sample.hex}`);
+          apply(sample.hex);
+        } else {
+          this.cancelEyedropper("Eyedropper canceled");
+        }
+      } else {
+        this.cancelEyedropper("Eyedropper canceled");
+      }
+      return;
+    }
     if (event.button === 2) {
       if (this.editing && !(event.target as HTMLElement).closest(".el.editing")) this.finishTextEdit();
       return;
@@ -798,6 +830,10 @@ export class PdfEditor {
 
   /** Outline the component or original PDF text line under the cursor. */
   private onHover(event: PointerEvent) {
+    if (this.eyedropper) {
+      this.clearHoverState();
+      return;
+    }
     if (this.drag || this.editing) {
       this.clearHoverState();
       return;
@@ -864,6 +900,10 @@ export class PdfEditor {
   }
 
   private onPointerMove(event: PointerEvent) {
+    if (this.eyedropper) {
+      this.updateEyedropperPill(event.clientX, event.clientY);
+      return;
+    }
     if (!this.drag) return;
     if (this.drag.kind === "pan") {
       this.panX = event.clientX - this.drag.startX;
@@ -1003,7 +1043,7 @@ export class PdfEditor {
   }
 
   private onDoubleClick(event: MouseEvent) {
-    if (this.editing) return;
+    if (this.eyedropper || this.editing) return;
     const point = this.clientToPage(event);
     this.focusPage(point.pageIndex);
     const hit = this.hit(point.x, point.y);
@@ -1477,6 +1517,11 @@ export class PdfEditor {
   }
 
   private async onContextMenu(event: MouseEvent) {
+    if (this.eyedropper) {
+      event.preventDefault();
+      this.cancelEyedropper("Eyedropper canceled");
+      return;
+    }
     const target = event.target as HTMLElement | null;
     if (isTextInputTarget(target) || (this.editing && target?.closest(".el.editing"))) return;
     event.preventDefault();
@@ -1775,6 +1820,12 @@ export class PdfEditor {
       }
       return;
     }
+    if (this.eyedropper && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.cancelEyedropper("Eyedropper canceled");
+      return;
+    }
     const target = event.target as HTMLElement | null;
     const inField = isTextInputTarget(target);
     if (this.editing || inField) {
@@ -1984,6 +2035,8 @@ export class PdfEditor {
   }
 
   private undo() {
+    closeActiveColorPopover(false);
+    this.cancelEyedropper();
     this.finishTextEdit();
     const previous = this.history.pop();
     if (!previous) return;
@@ -1998,6 +2051,8 @@ export class PdfEditor {
   }
 
   private redo() {
+    closeActiveColorPopover(false);
+    this.cancelEyedropper();
     const next = this.future.pop();
     if (!next) return;
     this.history.push(this.committed);
@@ -2084,24 +2139,38 @@ export class PdfEditor {
     return cached;
   }
 
+  private createPageCanvas(bitmap: PageBitmap): HTMLCanvasElement {
+    const canvas = document.createElement("canvas");
+    canvas.className = "page-bg";
+    this.drawPageCanvas(canvas, bitmap);
+    return canvas;
+  }
+
+  private drawPageCanvas(canvas: HTMLCanvasElement, bitmap: PageBitmap) {
+    if (canvas.dataset.bitmapUrl === bitmap.url) return;
+    canvas.width = bitmap.canvas.width;
+    canvas.height = bitmap.canvas.height;
+    canvas.dataset.bitmapUrl = bitmap.url;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bitmap.canvas, 0, 0);
+    }
+  }
+
   /** Swap in a sharper (or first) bitmap without rebuilding every layer. */
   private paintPageBitmap(index: number, page: Page) {
     const node = this.pageNode(index);
     if (!node) return;
     const bitmap = this.source?.cached(page.sourceIndex, page.rotation);
     if (!bitmap) return;
-    const shown = node.querySelector<HTMLImageElement>(".page-bg");
+    const shown = node.querySelector<HTMLCanvasElement>("canvas.page-bg");
     if (shown) {
-      if (shown.src !== bitmap.url) shown.src = bitmap.url;
+      this.drawPageCanvas(shown, bitmap);
       return;
     }
     node.querySelector(".page-loading")?.remove();
-    const img = document.createElement("img");
-    img.className = "page-bg";
-    img.src = bitmap.url;
-    img.alt = "";
-    img.draggable = false;
-    node.prepend(img);
+    node.prepend(this.createPageCanvas(bitmap));
   }
 
   /** After a zoom settles, fetch sharper bitmaps for pages near the viewport. */
@@ -2114,8 +2183,8 @@ export class PdfEditor {
         const page = this.doc.pages[i]!;
         const bitmap = this.bitmapFor(page, i);
         if (!bitmap) continue;
-        const shown = this.pageNode(i)?.querySelector<HTMLImageElement>(".page-bg");
-        if (shown && shown.src !== bitmap.url) shown.src = bitmap.url;
+        const shown = this.pageNode(i)?.querySelector<HTMLCanvasElement>("canvas.page-bg");
+        if (shown) this.drawPageCanvas(shown, bitmap);
       }
     }, 180);
   }
@@ -2151,12 +2220,7 @@ export class PdfEditor {
         const children: HTMLElement[] = [];
         const bitmap = this.bitmapFor(page, index);
         if (bitmap) {
-          const img = document.createElement("img");
-          img.className = "page-bg";
-          img.src = bitmap.url;
-          img.alt = "";
-          img.draggable = false;
-          children.push(img);
+          children.push(this.createPageCanvas(bitmap));
         } else if (page.sourceIndex >= 0) {
           const loading = document.createElement("div");
           loading.className = "page-loading";
@@ -2632,10 +2696,24 @@ export class PdfEditor {
       lbl.textContent = label;
       field.appendChild(lbl);
 
-      const input = document.createElement("input");
-      input.id = id;
-      input.type = "color";
-      input.value = cssColorToHex(current);
+      let rowRef: HTMLElement | null = null;
+      const control = createColorControl({
+        id,
+        value: current,
+        ariaLabel: label,
+        compact: Boolean(swatches && swatches.length > 0),
+        swatches: swatches ?? undefined,
+        getDocumentColors: () => extractDocumentColors(this.doc),
+        onEyedropper: (apply) => this.startEyedropper(apply),
+        onInput: (hex) => {
+          if (rowRef) syncSwatchUI(rowRef, hex);
+          onChange(hex);
+        },
+        onChange: (hex) => {
+          if (rowRef) syncSwatchUI(rowRef, hex);
+          onChange(hex);
+        },
+      });
 
       if (swatches && swatches.length > 0) {
         const wrap = document.createElement("div");
@@ -2648,6 +2726,7 @@ export class PdfEditor {
         row.className = "sig-inks";
         row.setAttribute("role", "radiogroup");
         row.setAttribute("aria-label", `${label} presets`);
+        rowRef = row;
 
         for (const color of swatches) {
           const btn = document.createElement("button");
@@ -2659,7 +2738,7 @@ export class PdfEditor {
           btn.setAttribute("aria-label", color);
           btn.setAttribute("role", "radio");
           btn.addEventListener("click", () => {
-            input.value = cssColorToHex(color);
+            control.setValue(color);
             syncSwatchUI(row, color);
             onChange(color);
           });
@@ -2667,22 +2746,13 @@ export class PdfEditor {
         }
         syncSwatchUI(row, current);
 
-        input.style.width = "32px";
-        input.style.height = "26px";
-        input.style.flexShrink = "0";
-        input.addEventListener("input", () => {
-          syncSwatchUI(row, input.value);
-          onChange(input.value);
-        });
-
-        wrap.append(row, input);
+        wrap.append(row, control.element);
         field.appendChild(wrap);
       } else {
-        input.addEventListener("input", () => onChange(input.value));
-        field.appendChild(input);
+        field.appendChild(control.element);
       }
 
-      return { field, input };
+      return { field, control };
     };
 
     const makeOpacityField = (current: number, onChange: (opacity: number) => void) => {
@@ -2839,7 +2909,7 @@ export class PdfEditor {
     if (tool === "rect") {
       const d = this.toolDefaults.rect;
       const fillColorHex = d.fill === "transparent" ? "#ffffff" : cssColorToHex(d.fill);
-      let fillInputRef: HTMLInputElement | null = null;
+      let fillColorRef: ColorControl | null = null;
       const fillToggle = makeSegmentedField<"transparent" | "filled">(
         "Fill",
         [
@@ -2850,7 +2920,7 @@ export class PdfEditor {
         (val) => {
           d.fillEnabled = val === "filled";
           if (d.fillEnabled && d.fill === "transparent") {
-            d.fill = fillInputRef?.value || "#ffffff";
+            d.fill = fillColorRef?.getValue() || "#ffffff";
           }
         },
       );
@@ -2860,7 +2930,7 @@ export class PdfEditor {
         d.fillEnabled = true;
         fillToggle.setActive("filled");
       });
-      fillInputRef = fillColor.input;
+      fillColorRef = fillColor.control;
       append(fillColor.field);
       append(makeColorField("td-rect-border-color", "Border color", d.borderColor, null, (c) => (d.borderColor = c)).field);
       append(
@@ -3117,10 +3187,6 @@ export class PdfEditor {
       const bgLbl = document.createElement("label");
       bgLbl.htmlFor = "def-barcode-bg";
       bgLbl.textContent = "Background";
-      const bgInput = document.createElement("input");
-      bgInput.id = "def-barcode-bg";
-      bgInput.type = "color";
-      bgInput.value = d.background === "transparent" ? "#ffffff" : cssColorToHex(d.background);
       const bgTransLbl = document.createElement("label");
       bgTransLbl.className = "modal-check";
       const bgTransCb = document.createElement("input");
@@ -3128,15 +3194,26 @@ export class PdfEditor {
       bgTransCb.type = "checkbox";
       bgTransCb.checked = d.background === "transparent";
       bgTransLbl.append(bgTransCb, document.createTextNode("Transparent"));
-      bgField.append(bgLbl, bgInput, bgTransLbl);
+      const bgControl = createColorControl({
+        id: "def-barcode-bg",
+        value: d.background === "transparent" ? "#ffffff" : cssColorToHex(d.background),
+        ariaLabel: "Barcode background color",
+        getDocumentColors: () => extractDocumentColors(this.doc),
+        onEyedropper: (apply) => this.startEyedropper(apply),
+        onInput: (hex) => {
+          bgTransCb.checked = false;
+          d.background = hex;
+        },
+        onChange: (hex) => {
+          bgTransCb.checked = false;
+          d.background = hex;
+        },
+      });
+      bgField.append(bgLbl, bgControl.element, bgTransLbl);
       append(bgField);
 
-      bgInput.addEventListener("input", () => {
-        bgTransCb.checked = false;
-        d.background = bgInput.value;
-      });
       bgTransCb.addEventListener("change", () => {
-        d.background = bgTransCb.checked ? "transparent" : bgInput.value || "#ffffff";
+        d.background = bgTransCb.checked ? "transparent" : bgControl.getValue() || "#ffffff";
       });
 
       const incField = document.createElement("div");
@@ -3209,12 +3286,163 @@ export class PdfEditor {
     }
   }
 
+  private startEyedropper(apply: (hex: string) => void) {
+    this.cancelEyedropper();
+    closeContextMenu();
+    this.finishTextEdit();
+    this.clearHoverState();
+    const pill = document.createElement("div");
+    pill.className = "eyedropper-pill";
+    pill.hidden = true;
+    const swatch = document.createElement("span");
+    swatch.className = "eyedropper-pill-swatch";
+    const text = document.createElement("span");
+    text.className = "eyedropper-pill-text";
+    text.textContent = "Click page to pick";
+    pill.append(swatch, text);
+    document.body.appendChild(pill);
+    this.eyedropper = { apply, pill };
+    this.el("viewport").dataset.eyedropper = "1";
+    this.status = "Eyedropper: click page to pick color (Esc to cancel)";
+    this.renderStatus();
+  }
+
+  private cancelEyedropper(statusMsg?: string) {
+    if (!this.eyedropper) return;
+    this.eyedropper.pill.remove();
+    this.eyedropper = null;
+    delete this.el("viewport").dataset.eyedropper;
+    if (statusMsg) {
+      this.status = statusMsg;
+      this.renderStatus();
+    }
+  }
+
+  private samplePageColorAt(clientX: number, clientY: number): { pageIndex: number; hex: string } | null {
+    for (let i = 0; i < this.doc.pages.length; i++) {
+      const pageEl = this.pageNode(i);
+      if (!pageEl) continue;
+      const rect = pageEl.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) continue;
+      if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) continue;
+      const bgCanvas = pageEl.querySelector<HTMLCanvasElement>("canvas.page-bg");
+      if (bgCanvas && bgCanvas.width > 0 && bgCanvas.height > 0) {
+        const px = Math.max(0, Math.min(bgCanvas.width - 1, Math.floor(((clientX - rect.left) / rect.width) * bgCanvas.width)));
+        const py = Math.max(0, Math.min(bgCanvas.height - 1, Math.floor(((clientY - rect.top) / rect.height) * bgCanvas.height)));
+        const ctx = bgCanvas.getContext("2d", { willReadFrequently: true });
+        if (ctx) {
+          const data = ctx.getImageData(px, py, 1, 1).data;
+          if (data[3]! > 0) {
+            return { pageIndex: i, hex: rgbToHex(data[0]!, data[1]!, data[2]!) };
+          }
+        }
+      }
+      return { pageIndex: i, hex: cssColorToHex(this.doc.pages[i]!.background || "#ffffff") };
+    }
+    return null;
+  }
+
+  private updateEyedropperPill(clientX: number, clientY: number) {
+    if (!this.eyedropper) return;
+    const { pill } = this.eyedropper;
+    const sample = this.samplePageColorAt(clientX, clientY);
+    const swatch = pill.querySelector<HTMLElement>(".eyedropper-pill-swatch");
+    const text = pill.querySelector<HTMLElement>(".eyedropper-pill-text");
+    if (sample) {
+      if (swatch) {
+        swatch.style.backgroundColor = sample.hex;
+        swatch.hidden = false;
+      }
+      if (text) text.textContent = sample.hex;
+    } else {
+      if (swatch) swatch.hidden = true;
+      if (text) text.textContent = "Click page to pick";
+    }
+    pill.hidden = false;
+    const margin = 8;
+    const rect = pill.getBoundingClientRect();
+    const w = rect.width || 110;
+    const h = rect.height || 28;
+    const x = Math.max(margin, Math.min(window.innerWidth - w - margin, clientX + 16));
+    const y = Math.max(margin, Math.min(window.innerHeight - h - margin, clientY + 16));
+    pill.style.left = `${Math.round(x)}px`;
+    pill.style.top = `${Math.round(y)}px`;
+  }
+
+  private previewSelected(patch: Partial<Component>) {
+    const page = this.current();
+    const index = page.components.findIndex((component) => component.id === this.selectedId);
+    if (index < 0) return;
+    const updated = clampComponent({ ...page.components[index]!, ...patch }, page);
+    page.components[index] = updated;
+    const el = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
+    if (!el) return;
+    if (patch.background !== undefined) {
+      el.style.background = updated.background ?? "";
+    }
+    if (updated.type === "text" && patch.color !== undefined) {
+      const textEl = el.querySelector<HTMLElement>(".text");
+      if (textEl) textEl.style.color = updated.color ?? "#111111";
+    } else if (updated.type === "arrow" || updated.type === "pen") {
+      this.renderVectorSvg(el, updated);
+    } else if (updated.type === "barcode") {
+      this.renderBarcodeContent(el, updated);
+    }
+  }
+
+  private commitSelectedColor(patch: Partial<Component>, label: string) {
+    const page = this.current();
+    const index = page.components.findIndex((component) => component.id === this.selectedId);
+    if (index < 0) return;
+    const updated = clampComponent({ ...page.components[index]!, ...patch }, page);
+    page.components[index] = updated;
+    if (hasOpenColorPopoverInside(this.optEl("props"))) {
+      this.commit(label, false);
+      this.renderPages();
+      this.renderOverlay();
+      this.renderLayers();
+      this.renderThumbs();
+      this.renderStatus();
+    } else {
+      this.commit(label, true);
+    }
+  }
+
+  private previewPageBackground(hex: string) {
+    this.current().background = hex;
+    const pageEl = this.pageNode(this.pageIndex);
+    if (pageEl) pageEl.style.background = hex;
+  }
+
+  private commitPageBackground(hex: string) {
+    this.current().background = hex;
+    const pageEl = this.pageNode(this.pageIndex);
+    if (pageEl) pageEl.style.background = hex;
+    if (hasOpenColorPopoverInside(this.optEl("props"))) {
+      this.commit("Page background", false);
+      this.renderPages();
+      this.renderOverlay();
+      this.renderLayers();
+      this.renderThumbs();
+      this.renderStatus();
+    } else {
+      this.commit("Page background", true);
+    }
+  }
+
   private renderProps() {
     const props = this.el("props");
     const selectedList = this.selectedComponents();
     const selected = selectedList.length === 1 ? selectedList[0] : this.selected();
     this.onSelectionChange?.(selected, this.pageIndex, this.tool);
-    if (props.contains(document.activeElement) && document.activeElement?.matches("input, textarea, select")) {
+    const propsCtx = `${this.pageIndex}:${selectedList.map((c) => c.id).sort().join(",")}:${this.tool}:${selected?.type ?? ""}:${selected?.role ?? ""}:${this.current().sourceIndex}`;
+    if (propsCtx !== this.lastPropsCtx) {
+      if (hasOpenColorPopoverInside(props)) closeActiveColorPopover(false);
+      this.lastPropsCtx = propsCtx;
+    } else if (
+      hasOpenColorPopoverInside(props) ||
+      (props.contains(document.activeElement) && document.activeElement?.matches("input, textarea, select"))
+    ) {
       if (selected) this.syncPropValues(selected);
       this.applyDocActionBusy();
       return;
@@ -3267,7 +3495,7 @@ export class PdfEditor {
         <h2>Page ${this.pageIndex + 1}</h2>
         <div class="field"><label>Name</label><input id="page-name" value="${escape(page.name)}" /></div>
         <div class="field"><label>Size</label><div class="readout">${pageSizeLabel(page)}${page.sourceIndex >= 0 ? "" : " · blank"}</div></div>
-        ${page.sourceIndex < 0 ? `<div class="field"><label>Background</label><input id="page-bg" type="color" value="${cssColorToHex(page.background)}" /></div>` : ""}
+        ${page.sourceIndex < 0 ? `<div class="field"><label for="page-bg">Background</label><div id="page-bg-slot"></div></div>` : ""}
         <div class="prop-row">
           <button class="btn" id="page-rot-l" type="button" title="Rotate counter-clockwise (${altLabel("[")})"><span>⟲ Rotate</span></button>
           <button class="btn" id="page-rot-r" type="button" title="Rotate clockwise (${altLabel("]")})"><span>Rotate ⟳</span></button>
@@ -3301,14 +3529,19 @@ export class PdfEditor {
         this.current().name = value;
         this.commit("Renamed page");
       });
-      this.bindField(
-        "page-bg",
-        (value) => {
-          this.current().background = value;
-          this.commit("Page background");
-        },
-        "input",
-      );
+      const pageBgSlot = props.querySelector<HTMLElement>("#page-bg-slot");
+      if (pageBgSlot) {
+        const pageBgCtrl = createColorControl({
+          id: "page-bg",
+          value: page.background,
+          ariaLabel: "Page background color",
+          getDocumentColors: () => extractDocumentColors(this.doc),
+          onEyedropper: (apply) => this.startEyedropper(apply),
+          onInput: (hex) => this.previewPageBackground(hex),
+          onChange: (hex) => this.commitPageBackground(hex),
+        });
+        pageBgSlot.replaceWith(pageBgCtrl.element);
+      }
       this.bindField("doc-name", (value) => {
         this.doc.title = value;
         this.commit("Renamed document");
@@ -3356,7 +3589,7 @@ export class PdfEditor {
             </select>
           </div>
         </div>
-        <div class="field"><label>Color</label><input id="prop-color" type="color" value="${cssColorToHex(selected.color ?? "#111111")}" /></div>
+        <div class="field"><label for="prop-color">Color</label><div id="prop-color-slot"></div></div>
         <div class="field"><label>Align</label>
           <select id="prop-align">
             <option value="left" ${selected.textAlign === "left" ? "selected" : ""}>Left</option>
@@ -3390,7 +3623,7 @@ export class PdfEditor {
       ${
         selected.type === "rect"
           ? `
-        <div class="field"><label>Fill</label><input id="prop-bg" type="color" value="${cssColorToHex(selected.background ?? "#ffffff")}" /></div>
+        <div class="field"><label for="prop-bg">Fill</label><div id="prop-bg-slot"></div></div>
         ${selected.role ? "" : numField("Radius", "prop-radius", selected.borderRadius ?? 0)}`
           : ""
       }
@@ -3398,7 +3631,7 @@ export class PdfEditor {
         selected.type === "arrow" || selected.type === "pen"
           ? `
         <div class="xywh">
-          <div class="field"><label>Color</label><input id="prop-stroke-color" type="color" value="${cssColorToHex(selected.color ?? (selected.type === "arrow" ? "#dc2626" : "#111111"))}" /></div>
+          <div class="field"><label for="prop-stroke-color">Color</label><div id="prop-stroke-color-slot"></div></div>
           ${numField("Stroke", "prop-stroke-width", selected.strokeWidth ?? (selected.type === "arrow" ? 2.5 : 2), 0.5)}
         </div>
         ${
@@ -3425,8 +3658,8 @@ export class PdfEditor {
           <button class="btn" id="prop-barcode-modal" type="button">Edit in preview…</button>
         </div>
         <div class="xywh">
-          <div class="field"><label>Bar color</label><input id="prop-color" type="color" value="${cssColorToHex(selected.color ?? "#111111")}" /></div>
-          <div class="field"><label>Background</label><input id="prop-bg" type="color" value="${cssColorToHex(barcodeBgTransparent ? "#ffffff" : (selected.background ?? "#ffffff"))}" /></div>
+          <div class="field"><label for="prop-color">Bar color</label><div id="prop-color-slot"></div></div>
+          <div class="field"><label for="prop-bg">Background</label><div id="prop-bg-slot"></div></div>
         </div>
         <label class="modal-check"><input id="prop-bg-transparent" type="checkbox" ${barcodeBgTransparent ? "checked" : ""} /> Transparent background</label>
         <label class="modal-check" id="prop-barcode-text-wrap" style="${barcodeIs1d ? "" : "opacity:0.55"}"><input id="prop-barcode-include-text" type="checkbox" ${(selected.includeText ?? true) ? "checked" : ""} ${barcodeIs1d ? "" : "disabled"} /> Show human-readable text</label>`
@@ -3473,7 +3706,6 @@ export class PdfEditor {
       const fmtEl = props.querySelector<HTMLSelectElement>("#prop-barcode-format");
       const valEl = props.querySelector<HTMLInputElement>("#prop-barcode-value");
       const errEl = props.querySelector<HTMLElement>("#prop-barcode-error");
-      const bgEl = props.querySelector<HTMLInputElement>("#prop-bg");
       const bgTransEl = props.querySelector<HTMLInputElement>("#prop-bg-transparent");
       const incEl = props.querySelector<HTMLInputElement>("#prop-barcode-include-text");
       const incWrap = props.querySelector<HTMLElement>("#prop-barcode-text-wrap");
@@ -3524,27 +3756,47 @@ export class PdfEditor {
         if (cur && cur.type === "barcode") void this.editBarcodeModal(cur);
       });
 
-      this.bindField(
-        "prop-color",
-        (value) => {
-          this.mutateSelected({ color: value }, "Bar color", false);
-          updateLiveBarcodeNode();
-        },
-        "input",
-      );
+      const propColorSlot = props.querySelector<HTMLElement>("#prop-color-slot");
+      if (propColorSlot) {
+        const barColorCtrl = createColorControl({
+          id: "prop-color",
+          value: selected.color ?? "#111111",
+          ariaLabel: "Bar color",
+          getDocumentColors: () => extractDocumentColors(this.doc),
+          onEyedropper: (apply) => this.startEyedropper(apply),
+          onInput: (hex) => {
+            this.previewSelected({ color: hex });
+            this.renderStatus();
+          },
+          onChange: (hex) => this.commitSelectedColor({ color: hex }, "Bar color"),
+        });
+        propColorSlot.replaceWith(barColorCtrl.element);
+      }
 
-      this.bindField(
-        "prop-bg",
-        (value) => {
-          if (bgTransEl) bgTransEl.checked = false;
-          this.mutateSelected({ background: value }, "Background color", false);
-          updateLiveBarcodeNode();
-        },
-        "input",
-      );
+      const propBgSlot = props.querySelector<HTMLElement>("#prop-bg-slot");
+      let propBgCtrl: ColorControl | null = null;
+      if (propBgSlot) {
+        propBgCtrl = createColorControl({
+          id: "prop-bg",
+          value: barcodeBgTransparent ? "#ffffff" : (selected.background ?? "#ffffff"),
+          ariaLabel: "Background color",
+          getDocumentColors: () => extractDocumentColors(this.doc),
+          onEyedropper: (apply) => this.startEyedropper(apply),
+          onInput: (hex) => {
+            if (bgTransEl) bgTransEl.checked = false;
+            this.previewSelected({ background: hex });
+            this.renderStatus();
+          },
+          onChange: (hex) => {
+            if (bgTransEl) bgTransEl.checked = false;
+            this.commitSelectedColor({ background: hex }, "Background color");
+          },
+        });
+        propBgSlot.replaceWith(propBgCtrl.element);
+      }
 
       bgTransEl?.addEventListener("change", () => {
-        const nextBg = bgTransEl.checked ? "transparent" : (bgEl?.value || "#ffffff");
+        const nextBg = bgTransEl.checked ? "transparent" : (propBgCtrl?.getValue() || "#ffffff");
         this.mutateSelected({ background: nextBg }, "Background");
       });
 
@@ -3552,8 +3804,32 @@ export class PdfEditor {
         this.mutateSelected({ includeText: incEl.checked }, "Barcode text");
       });
     } else {
-      this.bindField("prop-color", (value) => this.mutateSelected({ color: value }), "input");
-      this.bindField("prop-bg", (value) => this.mutateSelected({ background: value }), "input");
+      const propColorSlot = props.querySelector<HTMLElement>("#prop-color-slot");
+      if (propColorSlot && selected.type === "text") {
+        const ctrl = createColorControl({
+          id: "prop-color",
+          value: selected.color ?? "#111111",
+          ariaLabel: "Text color",
+          getDocumentColors: () => extractDocumentColors(this.doc),
+          onEyedropper: (apply) => this.startEyedropper(apply),
+          onInput: (hex) => this.previewSelected({ color: hex }),
+          onChange: (hex) => this.commitSelectedColor({ color: hex }, "Text color"),
+        });
+        propColorSlot.replaceWith(ctrl.element);
+      }
+      const propBgSlot = props.querySelector<HTMLElement>("#prop-bg-slot");
+      if (propBgSlot && selected.type === "rect") {
+        const ctrl = createColorControl({
+          id: "prop-bg",
+          value: selected.background ?? "#ffffff",
+          ariaLabel: "Fill color",
+          getDocumentColors: () => extractDocumentColors(this.doc),
+          onEyedropper: (apply) => this.startEyedropper(apply),
+          onInput: (hex) => this.previewSelected({ background: hex }),
+          onChange: (hex) => this.commitSelectedColor({ background: hex }, "Fill color"),
+        });
+        propBgSlot.replaceWith(ctrl.element);
+      }
     }
     this.bindField("prop-align", (value) => this.mutateSelected({ textAlign: value as Component["textAlign"] }));
     this.bindField("prop-fit", (value) => this.mutateSelected({ objectFit: value as Component["objectFit"] }));
@@ -3564,7 +3840,19 @@ export class PdfEditor {
     props.querySelector("#prop-resign")?.addEventListener("click", () => {
       void this.placeSignature(selected.x, selected.y, selected.id);
     });
-    this.bindField("prop-stroke-color", (value) => this.mutateSelected({ color: value }, "Stroke color"), "input");
+    const strokeColorSlot = props.querySelector<HTMLElement>("#prop-stroke-color-slot");
+    if (strokeColorSlot && (selected.type === "arrow" || selected.type === "pen")) {
+      const ctrl = createColorControl({
+        id: "prop-stroke-color",
+        value: selected.color ?? (selected.type === "arrow" ? "#dc2626" : "#111111"),
+        ariaLabel: "Stroke color",
+        getDocumentColors: () => extractDocumentColors(this.doc),
+        onEyedropper: (apply) => this.startEyedropper(apply),
+        onInput: (hex) => this.previewSelected({ color: hex }),
+        onChange: (hex) => this.commitSelectedColor({ color: hex }, "Stroke color"),
+      });
+      strokeColorSlot.replaceWith(ctrl.element);
+    }
     this.bindField("prop-stroke-width", (value) => this.mutateSelected({ strokeWidth: clampNumber(Number(value), 0.5, 24, 2) }, "Stroke width"));
     const arrowHeadEl = props.querySelector<HTMLInputElement>("#prop-arrowhead");
     arrowHeadEl?.addEventListener("change", () => this.mutateSelected({ arrowhead: arrowHeadEl.checked }, "Arrowhead"));
@@ -3976,7 +4264,21 @@ export class PdfEditor {
       else this.openWatermarkPanel();
     });
     const panel = this.optEl("watermark-panel");
-    const fieldIds = ["watermark-text", "watermark-opacity", "watermark-size", "watermark-color", "watermark-angle"];
+    const colorSlot = this.optEl("watermark-color-slot");
+    if (colorSlot) {
+      this.watermarkColorControl = createColorControl({
+        id: "watermark-color",
+        value: DEFAULT_WATERMARK.color,
+        ariaLabel: "Watermark color",
+        compact: true,
+        getDocumentColors: () => extractDocumentColors(this.doc),
+        onEyedropper: (apply) => this.startEyedropper(apply),
+        onInput: () => this.onWatermarkInput(),
+        onChange: () => this.onWatermarkInput(),
+      });
+      colorSlot.replaceWith(this.watermarkColorControl.element);
+    }
+    const fieldIds = ["watermark-text", "watermark-opacity", "watermark-size", "watermark-angle"];
     for (const id of fieldIds) {
       const field = this.optEl(id);
       if (!field) continue;
@@ -3996,9 +4298,10 @@ export class PdfEditor {
     this.optEl("watermark-apply")?.addEventListener("click", () => this.applyWatermark());
     this.optEl("watermark-clear")?.addEventListener("click", () => this.clearWatermark());
     window.addEventListener("pointerdown", (event) => {
-      if (!this.watermarkOpen) return;
+      if (!this.watermarkOpen || this.eyedropper) return;
       const target = event.target as HTMLElement | null;
       if (!target) return;
+      if (target.closest(".color-popover") || target.closest(".eyedropper-pill")) return;
       const panelEl = this.optEl("watermark-panel");
       const btnEl = this.optEl("doc-menu-watermark");
       if (panelEl?.contains(target) || btnEl?.contains(target)) return;
@@ -4013,7 +4316,6 @@ export class PdfEditor {
     const textEl = this.optEl<HTMLInputElement | HTMLTextAreaElement>("watermark-text");
     const opacityEl = this.optEl<HTMLInputElement>("watermark-opacity");
     const sizeEl = this.optEl<HTMLInputElement>("watermark-size");
-    const colorEl = this.optEl<HTMLInputElement>("watermark-color");
     const angleEl = this.optEl<HTMLInputElement>("watermark-angle");
 
     if (textEl) textEl.value = wm?.text ?? "";
@@ -4023,7 +4325,7 @@ export class PdfEditor {
       opacityEl.value = String(Number.isFinite(max) && max > 1 ? Math.round(op * max) : op);
     }
     if (sizeEl) sizeEl.value = String(clampNumber(wm?.fontSize ?? DEFAULT_WATERMARK.fontSize, 6, 300, DEFAULT_WATERMARK.fontSize));
-    if (colorEl) colorEl.value = cssColorToHex(wm?.color ?? DEFAULT_WATERMARK.color);
+    this.watermarkColorControl?.setValue(cssColorToHex(wm?.color ?? DEFAULT_WATERMARK.color));
     if (angleEl) angleEl.value = String(clampNumber(wm?.angle ?? DEFAULT_WATERMARK.angle, -180, 180, DEFAULT_WATERMARK.angle));
 
     this.watermarkDraft = wm ? { ...wm } : null;
@@ -4040,6 +4342,9 @@ export class PdfEditor {
   }
 
   private closeWatermarkPanel(restorePreview: boolean) {
+    if (hasOpenColorPopoverInside(this.optEl("watermark-panel"))) {
+      closeActiveColorPopover(false);
+    }
     this.watermarkOpen = false;
     this.watermarkDraft = undefined;
     const panel = this.optEl("watermark-panel");
@@ -4063,7 +4368,6 @@ export class PdfEditor {
 
     const opacityEl = this.optEl<HTMLInputElement>("watermark-opacity");
     const sizeEl = this.optEl<HTMLInputElement>("watermark-size");
-    const colorEl = this.optEl<HTMLInputElement>("watermark-color");
     const angleEl = this.optEl<HTMLInputElement>("watermark-angle");
 
     let opacity: number = DEFAULT_WATERMARK.opacity;
@@ -4075,7 +4379,7 @@ export class PdfEditor {
     }
     const rawSize = sizeEl && sizeEl.value !== "" ? Number(sizeEl.value) : NaN;
     const fontSize = clampNumber(rawSize, 6, 300, DEFAULT_WATERMARK.fontSize);
-    const color = colorEl?.value?.trim() || DEFAULT_WATERMARK.color;
+    const color = this.watermarkColorControl?.getValue()?.trim() || DEFAULT_WATERMARK.color;
     const rawAngle = angleEl && angleEl.value !== "" ? Number(angleEl.value) : NaN;
     const angle = clampNumber(rawAngle, -180, 180, DEFAULT_WATERMARK.angle);
     return { text, opacity, fontSize, color, angle };

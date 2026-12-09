@@ -17,6 +17,7 @@ import type { PdfFormFieldInfo } from "./pdf-forms.ts";
 import type { PdfSource } from "./pdf-render.ts";
 import bwipjs from "bwip-js/browser";
 import { validateBarcodeContent } from "./asset/validate.ts";
+import { closeActiveColorPopover, createColorControl, hasOpenColorPopover } from "./color-picker.ts";
 
 const CLOSE_ICON_SVG =
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>`;
@@ -68,6 +69,7 @@ function createModal(title: string, wide = false, onClose?: () => void): ModalHa
   let closed = false;
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
+      if (hasOpenColorPopover()) return;
       event.preventDefault();
       event.stopPropagation();
       close();
@@ -77,6 +79,7 @@ function createModal(title: string, wide = false, onClose?: () => void): ModalHa
   const close = () => {
     if (closed) return;
     closed = true;
+    closeActiveColorPopover(false);
     document.removeEventListener("keydown", onKeyDown, true);
     backdrop.remove();
     onClose?.();
@@ -137,7 +140,7 @@ export function openHeaderFooterModal(
   fontSize.max = "36";
   fontSize.step = "1";
 
-  const color = makeInput("color", cfg.color ?? "#64748b");
+  const color = createColorControl({ value: cfg.color ?? "#64748b", ariaLabel: "Header and footer color" });
 
   const headerGrid = document.createElement("div");
   headerGrid.className = "modal-form-grid cols-3";
@@ -164,7 +167,7 @@ export function openHeaderFooterModal(
   optsGrid.append(
     makeField("Start page", startPage),
     makeField("Font size (pt)", fontSize),
-    makeField("Color", color),
+    makeField("Color", color.element),
   );
 
   const hint = document.createElement("p");
@@ -223,7 +226,7 @@ export function openHeaderFooterModal(
       pageNumbers: pn,
       startPage: sp,
       fontSize: fs,
-      color: color.value || "#64748b",
+      color: color.getValue() || "#64748b",
     });
     modal.close();
   });
@@ -890,8 +893,18 @@ export function openBarcodeModal(opts?: BarcodeDialogOptions): Promise<BarcodeDi
     const showColors = opts?.showColors !== false;
     const fixedBarColor = normalizeHexColor(opts?.initialBarColor, "#111111");
     const fixedBgColor = normalizeHexColor(opts?.initialBackgroundColor, "#ffffff");
-    const barColorInput = makeInput("color", fixedBarColor);
-    const bgColorInput = makeInput("color", fixedBgColor);
+    const barColorPicker = createColorControl({
+      value: fixedBarColor,
+      ariaLabel: "Bar color",
+      onInput: () => updatePreview(),
+      onChange: () => updatePreview(),
+    });
+    const bgColorPicker = createColorControl({
+      value: fixedBgColor,
+      ariaLabel: "Background color",
+      onInput: () => updatePreview(),
+      onChange: () => updatePreview(),
+    });
 
     const includeTextCb = document.createElement("input");
     includeTextCb.type = "checkbox";
@@ -933,8 +946,8 @@ export function openBarcodeModal(opts?: BarcodeDialogOptions): Promise<BarcodeDi
       colorGrid.className = "modal-form-grid cols-2";
       colorGrid.style.marginTop = "10px";
       colorGrid.append(
-        makeField("Bar color", barColorInput),
-        makeField("Background", bgColorInput),
+        makeField("Bar color", barColorPicker.element),
+        makeField("Background", bgColorPicker.element),
       );
       modal.body.append(colorGrid);
     }
@@ -960,8 +973,8 @@ export function openBarcodeModal(opts?: BarcodeDialogOptions): Promise<BarcodeDi
     confirmBtn.textContent = opts?.confirmLabel ?? "Insert";
 
     const currentColors = () => ({
-      barColor: showColors ? barColorInput.value || "#111111" : fixedBarColor,
-      backgroundColor: showColors ? bgColorInput.value || "#ffffff" : fixedBgColor,
+      barColor: showColors ? barColorPicker.getValue() || "#111111" : fixedBarColor,
+      backgroundColor: showColors ? bgColorPicker.getValue() || "#ffffff" : fixedBgColor,
     });
 
     const updatePreview = () => {
@@ -1044,8 +1057,7 @@ export function openBarcodeModal(opts?: BarcodeDialogOptions): Promise<BarcodeDi
       }
     });
 
-    barColorInput.addEventListener("input", updatePreview);
-    bgColorInput.addEventListener("input", updatePreview);
+
     includeTextCb.addEventListener("change", updatePreview);
     confirmBtn.addEventListener("click", submit);
 
