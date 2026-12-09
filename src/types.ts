@@ -6,7 +6,9 @@
  * original PDF is kept untouched; edits are layers drawn on top at export.
  */
 
-export type ComponentType = "text" | "image" | "rect" | "arrow" | "pen";
+import { BARCODE_DEFAULT_SIZES, BARCODE_DEFAULT_VALUES, type BarcodeFormat } from "./barcode.ts";
+
+export type ComponentType = "text" | "image" | "rect" | "arrow" | "pen" | "barcode";
 export type ComponentRole = "whiteout" | "highlight" | "signature" | "stamp";
 export type TextAlign = "left" | "center" | "right";
 export type ObjectFit = "cover" | "contain" | "fill";
@@ -62,6 +64,12 @@ export type Component = {
   arrowhead?: boolean;
   /** Optional clickable URI (http:, https:, or mailto:) exported as a PDF Link annotation. */
   link?: string;
+  /** Barcode format for "barcode" components. */
+  barcodeFormat?: BarcodeFormat;
+  /** Encoded payload for "barcode" components. */
+  barcodeValue?: string;
+  /** Show human-readable text below 1D barcodes (default true). */
+  includeText?: boolean;
 };
 
 export type CropBox = {
@@ -221,6 +229,20 @@ export function defaultComponent(
       color: "#111111",
       strokeWidth: 2,
       points: [],
+    };
+  }
+  if (type === "barcode") {
+    return {
+      ...base,
+      type: "barcode",
+      name: "Barcode",
+      width: BARCODE_DEFAULT_SIZES.qrcode.width,
+      height: BARCODE_DEFAULT_SIZES.qrcode.height,
+      color: "#111111",
+      background: "#ffffff",
+      barcodeFormat: "qrcode",
+      barcodeValue: BARCODE_DEFAULT_VALUES.qrcode,
+      includeText: true,
     };
   }
   if (type === "highlight") {

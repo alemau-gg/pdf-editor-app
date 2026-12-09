@@ -18,6 +18,7 @@ import {
   rgb,
   setLineJoin,
 } from "pdf-lib";
+import { renderBarcodePngBytes, validateBarcodeValue } from "./barcode.ts";
 import { applyFormEdits, safeRemoveField } from "./pdf-forms.ts";
 import type {
   Component,
@@ -754,6 +755,52 @@ async function drawComponent(
 
   if (component.type === "pen") {
     drawPen(page, component, space);
+    return;
+  }
+
+  if (component.type === "barcode") {
+    if (component.background || component.border) {
+      drawBox(page, component, space);
+    }
+    if (component.opacity <= 0) return;
+
+    const format = component.barcodeFormat ?? "qrcode";
+    const value = component.barcodeValue ?? "";
+    const check = validateBarcodeValue(format, value);
+    if (!check.ok) {
+      console.warn(`Skipping invalid barcode component "${component.id}": ${check.message}`);
+      return;
+    }
+
+    let pngBytes: Uint8Array;
+    try {
+      pngBytes = await renderBarcodePngBytes({
+        format,
+        value: check.content,
+        barColor: component.color,
+        backgroundColor: component.background,
+        includeText: component.includeText,
+      });
+    } catch (err) {
+      console.warn(`Failed to render barcode component "${component.id}":`, err);
+      return;
+    }
+
+    const image = await doc.embedPng(pngBytes);
+    const scale = Math.min(width / image.width, height / image.height);
+    const dw = image.width * scale;
+    const dh = image.height * scale;
+    const dx = x + (width - dw) / 2;
+    const dy = y + (height - dh) / 2;
+    const anchor = space.anchor(dx, dy, dw, dh);
+    page.drawImage(image, {
+      x: anchor.x,
+      y: anchor.y,
+      width: dw,
+      height: dh,
+      rotate,
+      opacity: component.opacity,
+    });
     return;
   }
 

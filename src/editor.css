@@ -241,7 +241,7 @@ button.btn.ghost:hover {
 
 #app {
   --rail-w: 176px;
-  --props-w: 224px;
+  --props-w: 260px;
 }
 
 .workspace {
@@ -665,7 +665,7 @@ button.btn.ghost:hover {
   right: 0;
   top: 0;
   bottom: 0;
-  width: min(252px, calc(100% - 48px));
+  width: min(260px, calc(100% - 48px));
   z-index: 25;
   border-left: 1px solid var(--line-strong);
   box-shadow: var(--shadow);
@@ -880,6 +880,10 @@ button.btn.icon[aria-pressed="true"] {
 
 #viewport[data-tool="stamp"] {
   cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4%2020h16M6%2015h12v3H6zM10%2015l-.6-4.4a3%203%200%201%201%205.2%200L14%2015'%20fill='none'%20stroke='%23ffffff'%20stroke-width='2.8'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3Cpath%20d='M10%2015l-.6-4.4a3%203%200%201%201%205.2%200L14%2015z'%20fill='%2318181b'/%3E%3Crect%20x='6'%20y='15'%20width='12'%20height='3'%20rx='1'%20fill='%2318181b'/%3E%3Cpath%20d='M4%2020h16'%20stroke='%2318181b'%20stroke-width='1.8'%20stroke-linecap='round'/%3E%3C/svg%3E") 12 18, crosshair;
+}
+
+#viewport[data-tool="barcode"] {
+  cursor: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M7%202v10M2%207h10'%20fill='none'%20stroke='%23ffffff'%20stroke-width='3.2'%20stroke-linecap='round'/%3E%3Crect%20x='11'%20y='11'%20width='11'%20height='11'%20rx='1.5'%20fill='%23ffffff'%20stroke='%23ffffff'%20stroke-width='2'/%3E%3Cpath%20d='M7%202v10M2%207h10'%20fill='none'%20stroke='%2318181b'%20stroke-width='1.6'%20stroke-linecap='round'/%3E%3Crect%20x='11.5'%20y='11.5'%20width='10'%20height='10'%20rx='1'%20fill='%23ffffff'%20stroke='%2318181b'%20stroke-width='1.2'/%3E%3Crect%20x='13'%20y='13'%20width='3'%20height='3'%20fill='%2318181b'/%3E%3Crect%20x='17.5'%20y='13'%20width='2.5'%20height='2.5'%20fill='%2318181b'/%3E%3Crect%20x='13'%20y='17.5'%20width='2.5'%20height='2.5'%20fill='%2318181b'/%3E%3Crect%20x='17'%20y='17'%20width='3'%20height='3'%20fill='%2318181b'/%3E%3C/svg%3E") 7 7, crosshair;
 }
 
 #viewport.panning,
@@ -1223,80 +1227,21 @@ button.btn.icon[aria-pressed="true"] {
   margin-bottom: 8px;
 }
 
-.prop-row .btn {
+.prop-row input,
+.prop-row select {
   flex: 1;
-  justify-content: center;
+  min-width: 0;
 }
 
-/* Compact keyboard shortcut chips inside right-hand inspector buttons */
-#props .btn:has(.btn-kbd),
-.page-actions .btn:has(.btn-kbd),
-.doc-actions .btn:has(.btn-kbd),
-.props-actions .btn:has(.btn-kbd) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+.prop-row .btn {
+  flex: 1;
   min-width: 0;
+  justify-content: center;
   padding: 0 8px;
 }
 
-#props .btn:has(.btn-kbd) > span,
-.page-actions .btn:has(.btn-kbd) > span,
-.doc-actions .btn:has(.btn-kbd) > span,
-.props-actions .btn:has(.btn-kbd) > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-#props .btn .btn-kbd,
-.page-actions .btn .btn-kbd,
-.doc-actions .btn .btn-kbd,
-.props-actions .btn .btn-kbd {
-  flex-shrink: 0;
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 18px;
-  min-width: 18px;
-  padding: 0 4px;
-  border: 1px solid var(--line-strong);
-  border-radius: 4px;
-  background: var(--bg);
-  color: var(--muted);
-  font-family: var(--font);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
-}
-
-#props .btn.primary .btn-kbd,
-.page-actions .btn.primary .btn-kbd,
-.doc-actions .btn.primary .btn-kbd,
-.props-actions .btn.primary .btn-kbd {
-  border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(255, 255, 255, 0.14);
-  color: var(--on-accent);
-}
-
-#props .btn.danger:hover .btn-kbd,
-.page-actions .btn.danger:hover .btn-kbd,
-.doc-actions .btn.danger:hover .btn-kbd,
-.props-actions .btn.danger:hover .btn-kbd {
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
-  color: var(--danger);
-}
-
-#props .btn:disabled .btn-kbd,
-.page-actions .btn:disabled .btn-kbd,
-.doc-actions .btn:disabled .btn-kbd,
-.props-actions .btn:disabled .btn-kbd {
-  color: var(--faint);
-  opacity: 0.7;
+.prop-row:has(input, select) .btn {
+  flex: 0 0 auto;
 }
 
 button.btn.danger:hover {
@@ -1615,6 +1560,42 @@ button.btn.danger:hover {
   height: 100%;
   overflow: visible;
   pointer-events: none;
+}
+
+.el[data-type="barcode"],
+.component[data-type="barcode"] {
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.comp-barcode {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.comp-barcode svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.comp-barcode-error {
+  padding: 4px 6px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg));
+  border: 1px dashed var(--danger);
+  border-radius: 4px;
+  text-align: center;
+  word-break: break-word;
 }
 
 .el[data-has-link="1"]::after {

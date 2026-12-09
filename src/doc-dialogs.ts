@@ -15,6 +15,8 @@ import type {
 } from "./types.ts";
 import type { PdfFormFieldInfo } from "./pdf-forms.ts";
 import type { PdfSource } from "./pdf-render.ts";
+import bwipjs from "bwip-js/browser";
+import { validateBarcodeContent } from "./asset/validate.ts";
 
 const CLOSE_ICON_SVG =
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>`;
@@ -27,7 +29,7 @@ type ModalHandle = {
   close: () => void;
 };
 
-function createModal(title: string, wide = false): ModalHandle {
+function createModal(title: string, wide = false, onClose?: () => void): ModalHandle {
   const backdrop = document.createElement("div");
   backdrop.className = "dialog-backdrop";
 
@@ -77,6 +79,7 @@ function createModal(title: string, wide = false): ModalHandle {
     closed = true;
     document.removeEventListener("keydown", onKeyDown, true);
     backdrop.remove();
+    onClose?.();
   };
 
   closeBtn.addEventListener("click", close);
@@ -772,6 +775,291 @@ export function openOcrModal(
   requestAnimationFrame(() => langSelect.focus());
 }
 
+export type BarcodeDialogFormat = "qrcode" | "code128" | "ean13" | "code39" | "upca" | "pdf417";
+
+export interface BarcodeDialogOptions {
+  title?: string;
+  initialFormat?: BarcodeDialogFormat;
+  initialValue?: string;
+  initialBarColor?: string;
+  initialBackgroundColor?: string;
+  initialIncludeText?: boolean;
+  lockFormat?: boolean;
+  showColors?: boolean;
+  confirmLabel?: string;
+}
+
+export interface BarcodeDialogResult {
+  format: BarcodeDialogFormat;
+  value: string;
+  barColor: string;
+  backgroundColor: string;
+  includeText: boolean;
+}
+
+const BARCODE_FORMAT_OPTIONS: ReadonlyArray<{ value: BarcodeDialogFormat; label: string }> = [
+  { value: "qrcode", label: "QR Code" },
+  { value: "code128", label: "Code 128" },
+  { value: "ean13", label: "EAN-13" },
+  { value: "code39", label: "Code 39" },
+  { value: "upca", label: "UPC-A" },
+  { value: "pdf417", label: "PDF417" },
+];
+
+const BARCODE_DEFAULTS: Record<BarcodeDialogFormat, string> = {
+  qrcode: "https://langdock.com",
+  code128: "LANGDOCK-01",
+  ean13: "5901234123457",
+  code39: "ABC-123",
+  upca: "036000291452",
+  pdf417: "Langdock PDF Editor",
+};
+
+const BARCODE_1D_FORMATS = new Set<BarcodeDialogFormat>(["code128", "ean13", "code39", "upca"]);
+
+function normalizeHexColor(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const [, r, g, b] = trimmed;
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return fallback;
+}
+
+function renderBarcodeSvgString(
+  format: BarcodeDialogFormat,
+  value: string,
+  opts: { barColor?: string; backgroundColor?: string; includeText?: boolean } = {},
+): string {
+  const is1d = BARCODE_1D_FORMATS.has(format);
+  const barcolor = normalizeHexColor(opts.barColor, "#111111");
+  const bg =
+    opts.backgroundColor && opts.backgroundColor !== "transparent"
+      ? normalizeHexColor(opts.backgroundColor, "")
+      : "";
+  const svg = bwipjs.toSVG({
+    bcid: format,
+    text: value,
+    barcolor,
+    ...(bg ? { backgroundcolor: bg } : {}),
+    ...(is1d && opts.includeText ? { includetext: true, textxalign: "center" as const, textcolor: barcolor } : {}),
+  });
+  return svg.replace(
+    /<svg\b([^>]*?)viewBox="0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"([^>]*)>/i,
+    (full: string, before: string, w: string, h: string, after: string) =>
+      /\bwidth=/.test(full) ? full : `<svg${before}viewBox="0 0 ${w} ${h}" width="${w}" height="${h}"${after}>`,
+  );
+}
+
+export function openBarcodeModal(opts?: BarcodeDialogOptions): Promise<BarcodeDialogResult | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = (result: BarcodeDialogResult | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const modal = createModal(opts?.title ?? "Insert QR Code / Barcode", false, () => settle(null));
+    const initialFormat: BarcodeDialogFormat = opts?.initialFormat ?? "qrcode";
+    const initialValue =
+      opts?.initialValue !== undefined ? opts.initialValue : BARCODE_DEFAULTS[initialFormat];
+    let currentFormat: BarcodeDialogFormat = initialFormat;
+    let customValue =
+      opts?.initialValue !== undefined && opts.initialValue !== BARCODE_DEFAULTS[initialFormat];
+
+    const formatSelect = document.createElement("select");
+    for (const optDef of BARCODE_FORMAT_OPTIONS) {
+      const opt = document.createElement("option");
+      opt.value = optDef.value;
+      opt.textContent = optDef.label;
+      formatSelect.append(opt);
+    }
+    formatSelect.value = initialFormat;
+    if (opts?.lockFormat) {
+      formatSelect.disabled = true;
+    }
+
+    const valueInput = document.createElement("textarea");
+    valueInput.rows = 2;
+    valueInput.value = initialValue;
+    valueInput.placeholder = BARCODE_DEFAULTS[initialFormat];
+
+    const showColors = opts?.showColors !== false;
+    const fixedBarColor = normalizeHexColor(opts?.initialBarColor, "#111111");
+    const fixedBgColor = normalizeHexColor(opts?.initialBackgroundColor, "#ffffff");
+    const barColorInput = makeInput("color", fixedBarColor);
+    const bgColorInput = makeInput("color", fixedBgColor);
+
+    const includeTextCb = document.createElement("input");
+    includeTextCb.type = "checkbox";
+    includeTextCb.checked = opts?.initialIncludeText ?? true;
+    const includeTextWrap = document.createElement("label");
+    includeTextWrap.className = "modal-check";
+    includeTextWrap.append(
+      includeTextCb,
+      document.createTextNode("Show human-readable text"),
+    );
+
+    const previewBox = document.createElement("div");
+    previewBox.style.display = "flex";
+    previewBox.style.alignItems = "center";
+    previewBox.style.justifyContent = "center";
+    previewBox.style.minHeight = "96px";
+    previewBox.style.maxHeight = "144px";
+    previewBox.style.padding = "12px";
+    previewBox.style.marginTop = "10px";
+    previewBox.style.borderRadius = "var(--radius-sm)";
+    previewBox.style.border = "1px solid var(--line-strong)";
+    previewBox.style.background = "#ffffff";
+    previewBox.style.overflow = "hidden";
+
+    const errorEl = document.createElement("p");
+    errorEl.className = "modal-error";
+    errorEl.hidden = true;
+
+    const formGrid = document.createElement("div");
+    formGrid.className = "modal-form-grid";
+    formGrid.append(
+      makeField("Format", formatSelect),
+      makeField("Content", valueInput),
+    );
+    modal.body.append(formGrid);
+
+    if (showColors) {
+      const colorGrid = document.createElement("div");
+      colorGrid.className = "modal-form-grid cols-2";
+      colorGrid.style.marginTop = "10px";
+      colorGrid.append(
+        makeField("Bar color", barColorInput),
+        makeField("Background", bgColorInput),
+      );
+      modal.body.append(colorGrid);
+    }
+
+    modal.body.append(includeTextWrap, previewBox, errorEl);
+
+    const spacer = document.createElement("span");
+    const actions = document.createElement("div");
+    actions.className = "dialog-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn ghost";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", () => {
+      settle(null);
+      modal.close();
+    });
+
+    const confirmBtn = document.createElement("button");
+    confirmBtn.type = "button";
+    confirmBtn.className = "btn primary";
+    confirmBtn.textContent = opts?.confirmLabel ?? "Insert";
+
+    const currentColors = () => ({
+      barColor: showColors ? barColorInput.value || "#111111" : fixedBarColor,
+      backgroundColor: showColors ? bgColorInput.value || "#ffffff" : fixedBgColor,
+    });
+
+    const updatePreview = () => {
+      const fmt = formatSelect.value as BarcodeDialogFormat;
+      const is1d = BARCODE_1D_FORMATS.has(fmt);
+      includeTextWrap.hidden = !is1d;
+      includeTextCb.disabled = !is1d;
+
+      const { barColor, backgroundColor } = currentColors();
+      previewBox.style.background = backgroundColor;
+
+      const check = validateBarcodeContent(fmt, valueInput.value);
+      if (!check.ok) {
+        errorEl.textContent = check.message;
+        errorEl.hidden = false;
+        confirmBtn.disabled = true;
+        previewBox.replaceChildren();
+        return;
+      }
+
+      try {
+        const svg = renderBarcodeSvgString(fmt, check.content, {
+          barColor,
+          backgroundColor,
+          includeText: is1d && includeTextCb.checked,
+        });
+        previewBox.innerHTML = svg;
+        const svgEl = previewBox.querySelector("svg");
+        if (svgEl) {
+          svgEl.style.maxWidth = "100%";
+          svgEl.style.maxHeight = "120px";
+          svgEl.style.width = "auto";
+          svgEl.style.height = "auto";
+          svgEl.style.display = "block";
+        }
+        errorEl.hidden = true;
+        confirmBtn.disabled = false;
+      } catch (err) {
+        errorEl.textContent = err instanceof Error ? err.message : "Could not render barcode.";
+        errorEl.hidden = false;
+        confirmBtn.disabled = true;
+        previewBox.replaceChildren();
+      }
+    };
+
+    const submit = () => {
+      if (confirmBtn.disabled) return;
+      const fmt = formatSelect.value as BarcodeDialogFormat;
+      const is1d = BARCODE_1D_FORMATS.has(fmt);
+      const { barColor, backgroundColor } = currentColors();
+      settle({
+        format: fmt,
+        value: valueInput.value,
+        barColor,
+        backgroundColor,
+        includeText: is1d ? includeTextCb.checked : false,
+      });
+      modal.close();
+    };
+
+    formatSelect.addEventListener("change", () => {
+      const nextFormat = formatSelect.value as BarcodeDialogFormat;
+      if (!customValue || valueInput.value === BARCODE_DEFAULTS[currentFormat]) {
+        valueInput.value = BARCODE_DEFAULTS[nextFormat];
+        customValue = false;
+      }
+      currentFormat = nextFormat;
+      valueInput.placeholder = BARCODE_DEFAULTS[nextFormat];
+      updatePreview();
+    });
+
+    valueInput.addEventListener("input", () => {
+      customValue = valueInput.value !== BARCODE_DEFAULTS[currentFormat];
+      updatePreview();
+    });
+    valueInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        submit();
+      }
+    });
+
+    barColorInput.addEventListener("input", updatePreview);
+    bgColorInput.addEventListener("input", updatePreview);
+    includeTextCb.addEventListener("change", updatePreview);
+    confirmBtn.addEventListener("click", submit);
+
+    actions.append(cancelBtn, confirmBtn);
+    modal.foot.append(spacer, actions);
+
+    updatePreview();
+    requestAnimationFrame(() => {
+      valueInput.focus();
+      valueInput.select();
+    });
+  });
+}
+
 /* ==== Client-side redaction & flattening PNG rasterizer ==== */
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -1000,6 +1288,53 @@ async function drawComponent(ctx: CanvasRenderingContext2D, c: Component): Promi
           ctx.lineTo(c.x + pts[i]!.x, c.y + pts[i]!.y);
         }
         ctx.stroke();
+      }
+    }
+  } else if ((c as { type: string }).type === "barcode") {
+    const bc = c as unknown as {
+      type: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      barcodeFormat?: BarcodeDialogFormat;
+      format?: BarcodeDialogFormat;
+      barcodeValue?: string;
+      text?: string;
+      value?: string;
+      content?: string;
+      barColor?: string;
+      color?: string;
+      backgroundColor?: string;
+      background?: string;
+      includeText?: boolean;
+      includetext?: boolean;
+    };
+    const format: BarcodeDialogFormat = bc.barcodeFormat ?? bc.format ?? "qrcode";
+    const value = bc.barcodeValue ?? bc.text ?? bc.value ?? bc.content ?? "";
+    const bg = bc.backgroundColor ?? bc.background;
+    if (bg && bg !== "transparent") {
+      ctx.fillStyle = bg;
+      ctx.fillRect(bc.x, bc.y, bc.width, bc.height);
+    }
+    if (value) {
+      try {
+        const svg = renderBarcodeSvgString(format, value, {
+          barColor: bc.barColor ?? bc.color ?? "#111111",
+          backgroundColor: bg,
+          includeText: (bc.includeText ?? bc.includetext) !== false,
+        });
+        const img = await loadImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
+        const iw = img.naturalWidth || bc.width;
+        const ih = img.naturalHeight || bc.height;
+        const scale = Math.min(bc.width / iw, bc.height / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        const dx = bc.x + (bc.width - dw) / 2;
+        const dy = bc.y + (bc.height - dh) / 2;
+        ctx.drawImage(img, dx, dy, dw, dh);
+      } catch {
+        // Skip invalid barcode
       }
     }
   }

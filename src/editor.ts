@@ -1,6 +1,15 @@
+import {
+  BARCODE_DEFAULT_SIZES,
+  BARCODE_DEFAULT_VALUES,
+  BARCODE_FORMAT_LABELS,
+  BARCODE_FORMATS,
+  renderBarcodeSvg,
+  validateBarcodeValue,
+  type BarcodeFormat,
+} from "./barcode.ts";
 import { cssColorToHex } from "./color.ts";
 import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
-import { openCropModal, openHeaderFooterModal, openLinkModal, openMetadataModal } from "./doc-dialogs.ts";
+import { openBarcodeModal, openCropModal, openHeaderFooterModal, openLinkModal, openMetadataModal } from "./doc-dialogs.ts";
 import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
 import { requestSignature } from "./signature.ts";
@@ -19,7 +28,8 @@ export type Tool =
   | "sign"
   | "arrow"
   | "pen"
-  | "stamp";
+  | "stamp"
+  | "barcode";
 type Handle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
 
 /** Document-level actions the editor delegates to whoever owns the server connection. */
@@ -46,7 +56,12 @@ const TOOL_KEYS: Record<string, Tool> = {
   a: "arrow",
   p: "pen",
   m: "stamp",
+  b: "barcode",
 };
+const BARCODE_1D_FORMATS = new Set<BarcodeFormat>(["code128", "ean13", "code39", "upca"]);
+function isLinearBarcodeFormat(format: BarcodeFormat): boolean {
+  return BARCODE_1D_FORMATS.has(format);
+}
 const DEFAULT_WATERMARK = {
   opacity: 0.18,
   fontSize: 48,
@@ -118,6 +133,7 @@ export class PdfEditor {
   private watermarkOpen = false;
   private watermarkDraft: WatermarkConfig | null | undefined = undefined;
   private stampPickerOpen = false;
+  private barcodeModalOpen = false;
   private docMenuOpen = false;
   private busyDocAction: "split" | "merge" | "compress" | null = null;
   private toolDefaults = {
@@ -130,6 +146,13 @@ export class PdfEditor {
     arrow: { color: "#dc2626", strokeWidth: 3, arrowhead: true, opacity: 1 },
     pen: { color: "#111827", strokeWidth: 2.5, opacity: 1 },
     stamp: { preset: "APPROVED", color: "#16a34a", opacity: 0.92 },
+    barcode: {
+      format: "qrcode" as BarcodeFormat,
+      value: BARCODE_DEFAULT_VALUES.qrcode,
+      color: "#111111",
+      background: "#ffffff",
+      includeText: true,
+    },
   };
   private drag:
     | {
@@ -399,6 +422,7 @@ export class PdfEditor {
       arrow: "Drag on the page to draw an arrow",
       pen: "Drag on the page to draw freehand",
       stamp: "Choose a stamp preset",
+      barcode: "Click the page to insert a QR code or barcode",
     };
     this.status = hints[tool];
     if (tool === "edittext") void this.ensureTextItems();
@@ -646,6 +670,10 @@ export class PdfEditor {
       this.toggleStampPicker(true);
       return;
     }
+    if (this.tool === "barcode") {
+      void this.insertBarcodeAt(point.x, point.y, point.pageIndex);
+      return;
+    }
     if (this.tool !== "select") {
       this.placeComponent(this.tool, point.x, point.y);
       return;
@@ -656,14 +684,26 @@ export class PdfEditor {
     const isDouble = !!hit && !!this.lastClick && this.lastClick.id === hit.id && now - this.lastClick.at < 450;
     this.lastClick = hit ? { id: hit.id, at: now } : null;
 
-    if (hit && isDouble && hit.type === "text" && !event.shiftKey) {
-      this.selectSingle(hit.id);
-      this.lastClick = null;
-      event.preventDefault();
-      this.startTextEdit();
-      this.renderLayers();
-      this.renderProps();
-      return;
+    if (hit && isDouble && !event.shiftKey) {
+      if (hit.type === "text") {
+        this.selectSingle(hit.id);
+        this.lastClick = null;
+        event.preventDefault();
+        this.startTextEdit();
+        this.renderLayers();
+        this.renderProps();
+        return;
+      }
+      if (hit.type === "barcode") {
+        this.selectSingle(hit.id);
+        this.lastClick = null;
+        event.preventDefault();
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+        void this.editBarcodeModal(hit);
+        return;
+      }
     }
 
     const prevKey = [...this.selectedIds].sort().join(",");
@@ -970,6 +1010,12 @@ export class PdfEditor {
     if (hit?.type === "text") {
       this.selectSingle(hit.id);
       this.startTextEdit();
+    } else if (hit?.type === "barcode") {
+      this.selectSingle(hit.id);
+      this.renderOverlay();
+      this.renderLayers();
+      this.renderProps();
+      void this.editBarcodeModal(hit);
     }
   }
 
@@ -1023,8 +1069,113 @@ export class PdfEditor {
     this.commit("Signed");
   }
 
+  private barcodeUpdatePatch(component: Component, next: Partial<Component>): Partial<Component> {
+    const prevFormat: BarcodeFormat = component.barcodeFormat ?? "qrcode";
+    const nextFormat: BarcodeFormat = next.barcodeFormat ?? prevFormat;
+    const wasSquare = prevFormat === "qrcode";
+    const isSquare = nextFormat === "qrcode";
+    if (wasSquare === isSquare) return next;
+    const prevDef = BARCODE_DEFAULT_SIZES[prevFormat];
+    const nextDef = BARCODE_DEFAULT_SIZES[nextFormat];
+    const scale = prevDef.width > 0 ? component.width / prevDef.width : 1;
+    const nextWidth = Math.max(24, Math.round(nextDef.width * scale));
+    const nextHeight = Math.max(24, Math.round(nextDef.height * scale));
+    const nextX = snap(component.x + (component.width - nextWidth) / 2, true);
+    const nextY = snap(component.y + (component.height - nextHeight) / 2, true);
+    return {
+      ...next,
+      x: nextX,
+      y: nextY,
+      width: nextWidth,
+      height: nextHeight,
+    };
+  }
+
+  private async insertBarcodeAt(x: number, y: number, pageIndex = this.pageIndex) {
+    if (this.barcodeModalOpen) return;
+    this.barcodeModalOpen = true;
+    try {
+      const d = this.toolDefaults.barcode;
+      const result = await openBarcodeModal({
+        title: "Insert QR Code / Barcode",
+        initialFormat: d.format,
+        initialValue: d.value,
+        initialBarColor: d.color,
+        initialBackgroundColor: d.background,
+        initialIncludeText: d.includeText,
+        confirmLabel: "Insert",
+      });
+      if (!result) {
+        this.status = "QR / Barcode cancelled";
+        this.renderStatus();
+        return;
+      }
+      this.toolDefaults.barcode = {
+        format: result.format,
+        value: result.value,
+        color: result.barColor,
+        background: result.backgroundColor,
+        includeText: result.includeText,
+      };
+      const page = this.doc.pages[pageIndex] ?? this.current();
+      const idx = this.doc.pages.indexOf(page);
+      if (idx >= 0) this.pageIndex = idx;
+      const size = BARCODE_DEFAULT_SIZES[result.format];
+      const created: Component = {
+        ...defaultComponent("barcode", 0, 0),
+        name: `${BARCODE_FORMAT_LABELS[result.format]}: ${result.value.slice(0, 20)}`,
+        width: size.width,
+        height: size.height,
+        color: result.barColor,
+        background: result.backgroundColor,
+        barcodeFormat: result.format,
+        barcodeValue: result.value,
+        includeText: result.includeText,
+      };
+      created.x = snap(x - created.width / 2, true);
+      created.y = snap(y - created.height / 2, true);
+      const clamped = clampComponent(created, page);
+      page.components.push(clamped);
+      this.selectSingle(clamped.id);
+      this.tool = "select";
+      this.commit(`Added ${BARCODE_FORMAT_LABELS[result.format]}`);
+    } finally {
+      this.barcodeModalOpen = false;
+    }
+  }
+
+  private async editBarcodeModal(component: Component) {
+    if (this.barcodeModalOpen || component.type !== "barcode") return;
+    this.barcodeModalOpen = true;
+    try {
+      const prevFormat: BarcodeFormat = component.barcodeFormat ?? "qrcode";
+      const result = await openBarcodeModal({
+        title: "Edit QR Code / Barcode",
+        initialFormat: prevFormat,
+        initialValue: component.barcodeValue ?? BARCODE_DEFAULT_VALUES[prevFormat],
+        initialBarColor: component.color ?? "#111111",
+        initialBackgroundColor: component.background ?? "#ffffff",
+        initialIncludeText: component.includeText ?? true,
+        confirmLabel: "Apply",
+      });
+      if (!result) return;
+      const patch = this.barcodeUpdatePatch(component, {
+        barcodeFormat: result.format,
+        barcodeValue: result.value,
+        color: result.barColor,
+        background: result.backgroundColor,
+        includeText: result.includeText,
+        name: `${BARCODE_FORMAT_LABELS[result.format]}: ${result.value.slice(0, 20)}`,
+      });
+      this.selectSingle(component.id);
+      this.mutateSelected(patch, `Updated ${BARCODE_FORMAT_LABELS[result.format]}`);
+    } finally {
+      this.barcodeModalOpen = false;
+    }
+  }
+
   private placeComponent(
-    type: Exclude<Tool, "select" | "edittext" | "sign" | "arrow" | "pen" | "stamp">,
+    type: Exclude<Tool, "select" | "edittext" | "sign" | "arrow" | "pen" | "stamp" | "barcode">,
     x: number,
     y: number,
     pickImage = true,
@@ -1375,10 +1526,12 @@ export class PdfEditor {
       const isTop = index >= page.components.length - 1;
       const isBottom = index <= 0;
       const kind = hit.role ?? hit.type;
-      const kindLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
+      const kindLabel = hit.type === "barcode" ? "QR / Barcode" : kind.charAt(0).toUpperCase() + kind.slice(1);
       const items: ContextMenuItem[] = [{ kind: "label", text: kindLabel }];
       if (hit.type === "text") {
         items.push({ kind: "item", id: "edit-text", label: "Edit text", primary: true, shortcut: "Enter", action: () => this.startTextEdit() });
+      } else if (hit.type === "barcode") {
+        items.push({ kind: "item", id: "edit-barcode", label: "Edit QR / Barcode…", primary: true, action: () => void this.editBarcodeModal(hit) });
       } else if (hit.type === "image" && hit.role === "signature") {
         items.push({ kind: "item", id: "replace-signature", label: "Replace signature…", primary: true, action: () => void this.placeSignature(hit.x, hit.y, hit.id) });
       } else if (hit.type === "image") {
@@ -1511,6 +1664,7 @@ export class PdfEditor {
       { kind: "item", id: "add-text", label: "Add text here", action: () => this.placeComponent("text", point.x, point.y) },
       { kind: "item", id: "add-image", label: "Add image here…", action: () => this.placeComponent("image", point.x, point.y) },
       { kind: "item", id: "add-sign", label: "Add signature here…", action: () => void this.placeSignature(point.x, point.y) },
+      { kind: "item", id: "add-barcode", label: "Add QR / Barcode here…", action: () => void this.insertBarcodeAt(point.x, point.y, point.pageIndex) },
       { kind: "item", id: "add-highlight", label: "Add highlight here", action: () => this.placeComponent("highlight", point.x, point.y) },
       { kind: "item", id: "add-whiteout", label: "Add whiteout here", action: () => this.placeComponent("whiteout", point.x, point.y) },
       { kind: "item", id: "add-rect", label: "Add rectangle here", action: () => this.placeComponent("rect", point.x, point.y) },
@@ -1610,6 +1764,7 @@ export class PdfEditor {
 
   private onKey(event: KeyboardEvent) {
     if (this.root.hidden) return;
+    if (this.barcodeModalOpen || document.querySelector(".dialog-backdrop")) return;
     if (event.code === "Space") this.spaceDown = true;
     const meta = event.metaKey || event.ctrlKey;
     if (meta && !event.altKey && event.key.toLowerCase() === "f") {
@@ -1740,6 +1895,12 @@ export class PdfEditor {
     if (event.key === "Enter" && this.selected()?.type === "text") {
       event.preventDefault();
       this.startTextEdit();
+      return;
+    }
+    if (event.key === "Enter" && this.selected()?.type === "barcode") {
+      event.preventDefault();
+      const sel = this.selected();
+      if (sel) void this.editBarcodeModal(sel);
       return;
     }
     if (event.key === "Delete" || event.key === "Backspace") {
@@ -2118,8 +2279,59 @@ export class PdfEditor {
       }
     } else if (component.type === "arrow" || component.type === "pen") {
       this.renderVectorSvg(el, component);
+    } else if (component.type === "barcode") {
+      this.renderBarcodeContent(el, component);
     }
     return el;
+  }
+
+  private renderBarcodeContent(el: HTMLElement, component: Component) {
+    let wrap = el.querySelector<HTMLElement>(".comp-barcode");
+    if (!wrap) {
+      wrap = document.createElement("div");
+      wrap.className = "comp-barcode";
+      el.replaceChildren(wrap);
+    }
+    const bg = component.background;
+    if (bg && bg !== "transparent") {
+      el.style.background = bg;
+      wrap.style.background = bg;
+    } else {
+      el.style.background = "transparent";
+      wrap.style.background = "transparent";
+    }
+    const format: BarcodeFormat = component.barcodeFormat ?? "qrcode";
+    const value = component.barcodeValue ?? "";
+    const check = validateBarcodeValue(format, value);
+    if (!check.ok) {
+      const fallback = document.createElement("div");
+      fallback.className = "comp-barcode-error";
+      fallback.textContent = check.message;
+      wrap.replaceChildren(fallback);
+      return;
+    }
+    try {
+      const svgMarkup = renderBarcodeSvg({
+        format,
+        value: check.content,
+        barColor: component.color ?? "#111111",
+        backgroundColor: bg,
+        includeText: component.includeText ?? true,
+      });
+      wrap.innerHTML = svgMarkup;
+      const svgEl = wrap.querySelector("svg");
+      if (svgEl) {
+        svgEl.style.width = "100%";
+        svgEl.style.height = "100%";
+        svgEl.style.display = "block";
+        svgEl.style.pointerEvents = "none";
+      }
+    } catch (err) {
+      const fallback = document.createElement("div");
+      fallback.className = "comp-barcode-error";
+      fallback.textContent = err instanceof Error ? err.message : "Invalid barcode";
+      wrap.replaceChildren(fallback);
+    }
   }
 
   private renderVectorSvg(el: HTMLElement, component: Component) {
@@ -2382,6 +2594,7 @@ export class PdfEditor {
       image: "Image",
       stamp: "Stamp",
       sign: "Signature",
+      barcode: "QR / Barcode",
     };
 
     props.innerHTML = `<h2>${titles[tool]}</h2>`;
@@ -2855,6 +3068,144 @@ export class PdfEditor {
       });
       row.appendChild(btn);
       append(row);
+      return;
+    }
+
+    if (tool === "barcode") {
+      const d = this.toolDefaults.barcode;
+
+      const fmtField = document.createElement("div");
+      fmtField.className = "field";
+      const fmtLbl = document.createElement("label");
+      fmtLbl.htmlFor = "def-barcode-format";
+      fmtLbl.textContent = "Format";
+      const fmtSelect = document.createElement("select");
+      fmtSelect.id = "def-barcode-format";
+      for (const fmt of BARCODE_FORMATS) {
+        const opt = document.createElement("option");
+        opt.value = fmt;
+        opt.textContent = BARCODE_FORMAT_LABELS[fmt];
+        if (fmt === d.format) opt.selected = true;
+        fmtSelect.appendChild(opt);
+      }
+      fmtField.append(fmtLbl, fmtSelect);
+      append(fmtField);
+
+      const valField = document.createElement("div");
+      valField.className = "field";
+      const valLbl = document.createElement("label");
+      valLbl.htmlFor = "def-barcode-value";
+      valLbl.textContent = "Default value";
+      const valInput = document.createElement("input");
+      valInput.id = "def-barcode-value";
+      valInput.type = "text";
+      valInput.value = d.value;
+      valInput.placeholder = BARCODE_DEFAULT_VALUES[d.format];
+      const valErr = document.createElement("p");
+      valErr.className = "modal-error";
+      valErr.hidden = true;
+      valField.append(valLbl, valInput, valErr);
+      append(valField);
+
+      const barColor = makeColorField("def-barcode-color", "Bar color", d.color, null, (c) => {
+        d.color = c;
+      });
+      append(barColor.field);
+
+      const bgField = document.createElement("div");
+      bgField.className = "field";
+      const bgLbl = document.createElement("label");
+      bgLbl.htmlFor = "def-barcode-bg";
+      bgLbl.textContent = "Background";
+      const bgInput = document.createElement("input");
+      bgInput.id = "def-barcode-bg";
+      bgInput.type = "color";
+      bgInput.value = d.background === "transparent" ? "#ffffff" : cssColorToHex(d.background);
+      const bgTransLbl = document.createElement("label");
+      bgTransLbl.className = "modal-check";
+      const bgTransCb = document.createElement("input");
+      bgTransCb.id = "def-barcode-bg-transparent";
+      bgTransCb.type = "checkbox";
+      bgTransCb.checked = d.background === "transparent";
+      bgTransLbl.append(bgTransCb, document.createTextNode("Transparent"));
+      bgField.append(bgLbl, bgInput, bgTransLbl);
+      append(bgField);
+
+      bgInput.addEventListener("input", () => {
+        bgTransCb.checked = false;
+        d.background = bgInput.value;
+      });
+      bgTransCb.addEventListener("change", () => {
+        d.background = bgTransCb.checked ? "transparent" : bgInput.value || "#ffffff";
+      });
+
+      const incField = document.createElement("div");
+      incField.className = "field";
+      const incLbl = document.createElement("label");
+      incLbl.className = "modal-check";
+      incLbl.style.marginTop = "0";
+      const incCb = document.createElement("input");
+      incCb.id = "def-barcode-include-text";
+      incCb.type = "checkbox";
+      incCb.checked = d.includeText;
+      const syncIncludeTextUI = (fmt: BarcodeFormat) => {
+        const is1d = isLinearBarcodeFormat(fmt);
+        incCb.disabled = !is1d;
+        incLbl.style.opacity = is1d ? "" : "0.55";
+      };
+      syncIncludeTextUI(d.format);
+      incCb.addEventListener("change", () => {
+        d.includeText = incCb.checked;
+      });
+      incLbl.append(incCb, document.createTextNode("Show human-readable text"));
+      incField.appendChild(incLbl);
+      append(incField);
+
+      const syncValCheck = (fmt: BarcodeFormat, raw: string) => {
+        const check = validateBarcodeValue(fmt, raw);
+        if (check.ok) {
+          valErr.hidden = true;
+          d.value = raw;
+        } else {
+          valErr.textContent = check.message;
+          valErr.hidden = false;
+        }
+      };
+
+      fmtSelect.addEventListener("change", () => {
+        const prevFmt = d.format;
+        const nextFmt = fmtSelect.value as BarcodeFormat;
+        d.format = nextFmt;
+        valInput.placeholder = BARCODE_DEFAULT_VALUES[nextFmt];
+        if (valInput.value === BARCODE_DEFAULT_VALUES[prevFmt] || !validateBarcodeValue(nextFmt, valInput.value).ok) {
+          valInput.value = BARCODE_DEFAULT_VALUES[nextFmt];
+          d.value = valInput.value;
+          valErr.hidden = true;
+        } else {
+          syncValCheck(nextFmt, valInput.value);
+        }
+        syncIncludeTextUI(nextFmt);
+      });
+
+      valInput.addEventListener("input", () => {
+        syncValCheck(d.format, valInput.value);
+      });
+
+      const row = document.createElement("div");
+      row.className = "prop-row";
+      row.style.padding = "0 6px";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn primary";
+      btn.id = "def-barcode-insert";
+      btn.textContent = "Insert QR / Barcode…";
+      btn.addEventListener("click", () => {
+        const center = this.visiblePageCenter();
+        void this.insertBarcodeAt(center.x, center.y, this.pageIndex);
+      });
+      row.appendChild(btn);
+      append(row);
+      append(makeHint("Click the page to place a QR code or barcode."));
     }
   }
 
@@ -2892,7 +3243,7 @@ export class PdfEditor {
             : ""
         }
         <div class="prop-row">
-          <button class="btn danger" id="multi-delete" type="button"><span>Delete ${selectedList.length} selected</span><kbd class="btn-kbd">${IS_MAC ? "⌫" : "Del"}</kbd></button>
+          <button class="btn danger" id="multi-delete" type="button" title="Delete selected (${IS_MAC ? "⌫" : "Del"})"><span>Delete ${selectedList.length} selected</span></button>
         </div>
       `;
       props.querySelector("#multi-align-l")?.addEventListener("click", () => this.alignSelected("left"));
@@ -2918,24 +3269,24 @@ export class PdfEditor {
         <div class="field"><label>Size</label><div class="readout">${pageSizeLabel(page)}${page.sourceIndex >= 0 ? "" : " · blank"}</div></div>
         ${page.sourceIndex < 0 ? `<div class="field"><label>Background</label><input id="page-bg" type="color" value="${cssColorToHex(page.background)}" /></div>` : ""}
         <div class="prop-row">
-          <button class="btn" id="page-rot-l" type="button" title="Rotate counter-clockwise"><span>⟲ Rotate</span><kbd class="btn-kbd">${altLabel("[")}</kbd></button>
-          <button class="btn" id="page-rot-r" type="button" title="Rotate clockwise"><span>Rotate ⟳</span><kbd class="btn-kbd">${altLabel("]")}</kbd></button>
+          <button class="btn" id="page-rot-l" type="button" title="Rotate counter-clockwise (${altLabel("[")})"><span>⟲ Rotate</span></button>
+          <button class="btn" id="page-rot-r" type="button" title="Rotate clockwise (${altLabel("]")})"><span>Rotate ⟳</span></button>
         </div>
         <div class="prop-row">
-          <button class="btn" id="page-up" type="button" ${this.pageIndex === 0 ? "disabled" : ""}><span>Move up</span><kbd class="btn-kbd">${altLabel("↑")}</kbd></button>
-          <button class="btn" id="page-down" type="button" ${this.pageIndex === this.doc.pages.length - 1 ? "disabled" : ""}><span>Move down</span><kbd class="btn-kbd">${altLabel("↓")}</kbd></button>
+          <button class="btn" id="page-up" type="button" title="Move page up (${altLabel("↑")})" ${this.pageIndex === 0 ? "disabled" : ""}><span>Move up</span></button>
+          <button class="btn" id="page-down" type="button" title="Move page down (${altLabel("↓")})" ${this.pageIndex === this.doc.pages.length - 1 ? "disabled" : ""}><span>Move down</span></button>
         </div>
         <div class="prop-row">
-          <button class="btn" id="page-dup" type="button"><span>Duplicate</span><kbd class="btn-kbd">${altLabel("D")}</kbd></button>
-          <button class="btn danger" id="page-del" type="button" ${this.doc.pages.length <= 1 ? "disabled" : ""}><span>Delete page</span><kbd class="btn-kbd">${altLabel(IS_MAC ? "⌫" : "Del")}</kbd></button>
+          <button class="btn" id="page-dup" type="button" title="Duplicate page (${altLabel("D")})"><span>Duplicate</span></button>
+          <button class="btn danger" id="page-del" type="button" title="Delete page (${altLabel(IS_MAC ? "⌫" : "Del")})" ${this.doc.pages.length <= 1 ? "disabled" : ""}><span>Delete page</span></button>
         </div>
         <div class="field"><label>Document title</label><input id="doc-name" value="${escape(this.doc.title)}" /></div>
         <h2 class="props-sub">Document</h2>
         <div class="prop-row">
-          <button class="btn" id="doc-split" type="button" title="Two files: pages 1-${this.pageIndex + 1} and the rest" ${this.pageIndex >= this.doc.pages.length - 1 ? "disabled" : ""}><span>Split after this page</span><kbd class="btn-kbd">${altLabel("S")}</kbd></button>
+          <button class="btn" id="doc-split" type="button" title="Two files: pages 1-${this.pageIndex + 1} and the rest (${altLabel("S")})" ${this.pageIndex >= this.doc.pages.length - 1 ? "disabled" : ""}><span>Split after this page</span></button>
         </div>
         <div class="prop-row">
-          <button class="btn" id="doc-merge" type="button" title="Append the pages of another PDF"><span>Merge PDF…</span><kbd class="btn-kbd">${altLabel("M")}</kbd></button>
+          <button class="btn" id="doc-merge" type="button" title="Append the pages of another PDF (${altLabel("M")})"><span>Merge PDF…</span></button>
         </div>
         <div class="prop-row">
           <select id="doc-compress-level" aria-label="Compression level">
@@ -2943,7 +3294,7 @@ export class PdfEditor {
             <option value="medium" selected>Medium</option>
             <option value="strong">Strong</option>
           </select>
-          <button class="btn" id="doc-compress" type="button" title="Smaller file: images are downsampled and re-encoded"><span>Compress</span><kbd class="btn-kbd">${altLabel("K")}</kbd></button>
+          <button class="btn" id="doc-compress" type="button" title="Smaller file: images are downsampled and re-encoded (${altLabel("K")})"><span>Compress</span></button>
         </div>
       `;
       this.bindField("page-name", (value) => {
@@ -2978,7 +3329,10 @@ export class PdfEditor {
       return;
     }
 
-    const kind = selected.role ?? selected.type;
+    const kind = selected.type === "barcode" ? "QR / Barcode" : (selected.role ?? selected.type);
+    const barcodeFmt: BarcodeFormat = selected.barcodeFormat ?? "qrcode";
+    const barcodeIs1d = isLinearBarcodeFormat(barcodeFmt);
+    const barcodeBgTransparent = selected.background === "transparent";
     props.innerHTML = `
       <h2>${escape(kind)}</h2>
       <div class="xywh">
@@ -3054,6 +3408,30 @@ export class PdfEditor {
         }`
           : ""
       }
+      ${
+        selected.type === "barcode"
+          ? `
+        <div class="field"><label>Format</label>
+          <select id="prop-barcode-format">
+            ${BARCODE_FORMATS.map((fmt) => `<option value="${fmt}" ${fmt === barcodeFmt ? "selected" : ""}>${escape(BARCODE_FORMAT_LABELS[fmt])}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label>Value</label>
+          <input id="prop-barcode-value" type="text" value="${escape(selected.barcodeValue ?? "")}" />
+          <p class="modal-error" id="prop-barcode-error" hidden></p>
+        </div>
+        <div class="prop-row">
+          <button class="btn" id="prop-barcode-modal" type="button">Edit in preview…</button>
+        </div>
+        <div class="xywh">
+          <div class="field"><label>Bar color</label><input id="prop-color" type="color" value="${cssColorToHex(selected.color ?? "#111111")}" /></div>
+          <div class="field"><label>Background</label><input id="prop-bg" type="color" value="${cssColorToHex(barcodeBgTransparent ? "#ffffff" : (selected.background ?? "#ffffff"))}" /></div>
+        </div>
+        <label class="modal-check"><input id="prop-bg-transparent" type="checkbox" ${barcodeBgTransparent ? "checked" : ""} /> Transparent background</label>
+        <label class="modal-check" id="prop-barcode-text-wrap" style="${barcodeIs1d ? "" : "opacity:0.55"}"><input id="prop-barcode-include-text" type="checkbox" ${(selected.includeText ?? true) ? "checked" : ""} ${barcodeIs1d ? "" : "disabled"} /> Show human-readable text</label>`
+          : ""
+      }
       <div class="field">
         <label>Link URL</label>
         <div class="prop-row">
@@ -3084,10 +3462,101 @@ export class PdfEditor {
       "input",
     );
     this.bindField("prop-weight", (value) => this.mutateSelected({ fontWeight: Number(value) }));
-    this.bindField("prop-color", (value) => this.mutateSelected({ color: value }), "input");
+    if (selected.type === "barcode") {
+      const updateLiveBarcodeNode = () => {
+        const cur = this.selected();
+        if (!cur || cur.type !== "barcode") return;
+        const node = this.root.querySelector<HTMLElement>(`.el[data-id="${cur.id}"]`);
+        if (node) this.renderBarcodeContent(node, cur);
+        this.renderStatus();
+      };
+      const fmtEl = props.querySelector<HTMLSelectElement>("#prop-barcode-format");
+      const valEl = props.querySelector<HTMLInputElement>("#prop-barcode-value");
+      const errEl = props.querySelector<HTMLElement>("#prop-barcode-error");
+      const bgEl = props.querySelector<HTMLInputElement>("#prop-bg");
+      const bgTransEl = props.querySelector<HTMLInputElement>("#prop-bg-transparent");
+      const incEl = props.querySelector<HTMLInputElement>("#prop-barcode-include-text");
+      const incWrap = props.querySelector<HTMLElement>("#prop-barcode-text-wrap");
+
+      fmtEl?.addEventListener("change", () => {
+        const cur = this.selected();
+        if (!cur || cur.type !== "barcode") return;
+        const prevFmt: BarcodeFormat = cur.barcodeFormat ?? "qrcode";
+        const nextFmt = fmtEl.value as BarcodeFormat;
+        const raw = valEl?.value ?? cur.barcodeValue ?? "";
+        const checked = validateBarcodeValue(nextFmt, raw);
+        const nextVal =
+          raw === BARCODE_DEFAULT_VALUES[prevFmt] || !checked.ok
+            ? BARCODE_DEFAULT_VALUES[nextFmt]
+            : checked.content;
+        if (valEl) valEl.value = nextVal;
+        if (errEl) errEl.hidden = true;
+        const is1d = isLinearBarcodeFormat(nextFmt);
+        if (incEl) incEl.disabled = !is1d;
+        if (incWrap) incWrap.style.opacity = is1d ? "" : "0.55";
+        const patch = this.barcodeUpdatePatch(cur, {
+          barcodeFormat: nextFmt,
+          barcodeValue: nextVal,
+          name: `${BARCODE_FORMAT_LABELS[nextFmt]}: ${nextVal.slice(0, 20)}`,
+        });
+        this.mutateSelected(patch, `Format: ${BARCODE_FORMAT_LABELS[nextFmt]}`);
+      });
+
+      valEl?.addEventListener("input", () => {
+        const cur = this.selected();
+        if (!cur || cur.type !== "barcode") return;
+        const fmt: BarcodeFormat = cur.barcodeFormat ?? "qrcode";
+        const check = validateBarcodeValue(fmt, valEl.value);
+        if (!check.ok) {
+          if (errEl) {
+            errEl.textContent = check.message;
+            errEl.hidden = false;
+          }
+          return;
+        }
+        if (errEl) errEl.hidden = true;
+        this.mutateSelected({ barcodeValue: check.content }, "Updated barcode value", false);
+        updateLiveBarcodeNode();
+      });
+
+      props.querySelector("#prop-barcode-modal")?.addEventListener("click", () => {
+        const cur = this.selected();
+        if (cur && cur.type === "barcode") void this.editBarcodeModal(cur);
+      });
+
+      this.bindField(
+        "prop-color",
+        (value) => {
+          this.mutateSelected({ color: value }, "Bar color", false);
+          updateLiveBarcodeNode();
+        },
+        "input",
+      );
+
+      this.bindField(
+        "prop-bg",
+        (value) => {
+          if (bgTransEl) bgTransEl.checked = false;
+          this.mutateSelected({ background: value }, "Background color", false);
+          updateLiveBarcodeNode();
+        },
+        "input",
+      );
+
+      bgTransEl?.addEventListener("change", () => {
+        const nextBg = bgTransEl.checked ? "transparent" : (bgEl?.value || "#ffffff");
+        this.mutateSelected({ background: nextBg }, "Background");
+      });
+
+      incEl?.addEventListener("change", () => {
+        this.mutateSelected({ includeText: incEl.checked }, "Barcode text");
+      });
+    } else {
+      this.bindField("prop-color", (value) => this.mutateSelected({ color: value }), "input");
+      this.bindField("prop-bg", (value) => this.mutateSelected({ background: value }), "input");
+    }
     this.bindField("prop-align", (value) => this.mutateSelected({ textAlign: value as Component["textAlign"] }));
     this.bindField("prop-fit", (value) => this.mutateSelected({ objectFit: value as Component["objectFit"] }));
-    this.bindField("prop-bg", (value) => this.mutateSelected({ background: value }), "input");
     props.querySelector("#prop-file")?.addEventListener("click", () => {
       this.pendingImageId = selected.id;
       this.el<HTMLInputElement>("file").click();
@@ -3167,11 +3636,6 @@ export class PdfEditor {
       else btn.removeAttribute("aria-busy");
       const label = btn.querySelector("span");
       if (label) label.textContent = isActive ? def.busyLabel : def.idleLabel;
-      const kbd = btn.querySelector<HTMLElement>(".btn-kbd");
-      if (kbd) {
-        kbd.hidden = isActive;
-        kbd.style.display = isActive ? "none" : "";
-      }
     }
   }
 
@@ -3184,11 +3648,25 @@ export class PdfEditor {
       "prop-name": selected.name,
       "prop-text": selected.text,
       "prop-size": selected.fontSize != null ? String(Math.round(selected.fontSize * 2) / 2) : undefined,
+      "prop-barcode-value": selected.type === "barcode" ? (selected.barcodeValue ?? "") : undefined,
+      "prop-barcode-format": selected.type === "barcode" ? (selected.barcodeFormat ?? "qrcode") : undefined,
     };
     for (const [id, value] of Object.entries(values)) {
-      const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
+      const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`);
       if (!field || field === document.activeElement || value == null) continue;
       if (field.value !== value) field.value = value;
+    }
+    if (selected.type === "barcode") {
+      const fmt: BarcodeFormat = selected.barcodeFormat ?? "qrcode";
+      const bgTransEl = this.root.querySelector<HTMLInputElement>("#prop-bg-transparent");
+      if (bgTransEl && bgTransEl !== document.activeElement) {
+        bgTransEl.checked = selected.background === "transparent";
+      }
+      const incEl = this.root.querySelector<HTMLInputElement>("#prop-barcode-include-text");
+      if (incEl && incEl !== document.activeElement) {
+        incEl.checked = selected.includeText ?? true;
+        incEl.disabled = !isLinearBarcodeFormat(fmt);
+      }
     }
   }
 
