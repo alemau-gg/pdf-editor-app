@@ -185,7 +185,11 @@ Pipeline, per page:
    embedded NotoSans can draw. Lines with mean character probability under
    0.5 are dropped.
 6. XY-cut reading order. A column split needs at least 3 lines with a median
-   of at least 3 words, otherwise cells are read across rows.
+   of at least 3 words on both sides. Short-line lists (indexes, reference
+   lists) are also split when both sides hold the same kind of entry and the
+   shorter side has rows lying between the other side's rows; if the rows
+   share one grid the page is read across, as tables, forms and receipts
+   must be. A lone heading or footer line is cut off before any column split.
 7. Invisible text. A line is cut into runs at gaps wider than 1.5 line
    heights and wherever the words' baselines spread by more than 0.25 of the
    font size, so a run sits on its own words' baseline: a search highlight

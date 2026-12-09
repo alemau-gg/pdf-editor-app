@@ -482,6 +482,177 @@ def build_item(it):
                 needs=it.get("needs", []), lang=it.get("lang"), source="synthetic (scripts/ocr-bench/gen_corpus.py)", licence="MIT (generated)",
                 desc=it["desc"], orderMode=it.get("orderMode", "strict"), pages=pages_meta)
 
+
+# ---------------------------------------------------------------- short-line column families (reading order)
+# Pages whose columns hold short lines (1-3 words): lists, indexes, glossaries, directories (canonical order = column by
+# column) and, as counter-examples, borderless tables / key-value forms (canonical order = row by row). Each page draws its
+# text in canonical order, so the ground truth is simply the drawing order. Each uses its own seeded Random: adding pages
+# here never changes the existing items.
+import random
+SURN = "Abbott Alvarez Andersson Bauer Becker Brandt Carvalho Chen Dubois Eriksen Fischer Garcia Haddad Ishikawa Jansen Kowalski Lindqvist Moreau Novak Okafor Petrov Quinn Rossi Schmidt Tanaka Ulrich Varga Weber Yilmaz Zielinski".split()
+FIRST = "Anna Boris Clara David Elena Farid Greta Hugo Irene Jonas Katya Luis Maria Nils Olga Pavel Rita Samir Tomas Ursula".split()
+PLACE = "Aberdeen Bristol Cardiff Dundee Exeter Glasgow Hull Inverness Leeds Lincoln Norwich Oxford Plymouth Reading Salford Truro York".split()
+SUB = "harbour history population railway trade climate churches markets schools bridges".split()
+TERM = ["Abrasion", "Annealing", "Backlash", "Bearing", "Burr", "Camber", "Chamfer", "Clearance", "Datum", "Draft angle", "Eccentric", "Fillet", "Flange",
+        "Gasket", "Hardness", "Idler", "Jig", "Knurl", "Lathe", "Mandrel", "Nominal size", "Offset", "Pitch", "Quench", "Reamer", "Shim", "Taper", "Tolerance", "Undercut", "Washer"]
+DEF = ["Wearing away by friction", "Heating then slow cooling", "Play between mating gears", "Supports a rotating shaft", "Raised rough edge",
+       "Slight convex curve", "Bevelled edge", "Gap between parts", "Reference point", "Taper for mould release"]
+def _rng(name): return random.Random(zlib.crc32(name.encode()))
+def _patno(r): return f"{r.choice(['US', 'US', 'EP', 'DE', 'GB'])} {r.randint(1, 9)},{r.randint(100, 999)},{r.randint(100, 999)}"
+
+def list_cols(cols, heading=None, font="serif", size=9, lead=11.2, top=60, m=48, gut=22, boldfont="serifB", sub_indent=10, sub_title=None):
+    """cols: list of columns, each a list of (indent_level, text, bold). Drawn column by column (canonical order)."""
+    def b(pg):
+        y0 = top
+        if heading:
+            pg.text(heading, pg.W / 2, 44, "serifB", 15, align="c"); pg.line(m, 52, pg.W - m, 52, .6); y0 = 80
+        cw = (pg.W - 2 * m - gut * (len(cols) - 1)) / len(cols)
+        for ci, col in enumerate(cols):
+            x = m + ci * (cw + gut); y = y0
+            for lvl, t, bold in col:
+                pg.text(t, x + lvl * sub_indent, y, boldfont if bold else font, size + (1 if bold else 0)); y += lead * (1.6 if bold else 1)
+    return b
+
+def _flow(entries, per_col, ncol):
+    """Split a flat entry list into ncol columns of at most per_col lines (a letter heading counts 1.6 lines)."""
+    cols = [[]]; used = 0
+    for e in entries:
+        w = 1.6 if e[2] else 1
+        if used + w > per_col:
+            if len(cols) == ncol: break  # page full: later entries are not drawn (and not in the ground truth)
+            cols.append([]); used = 0
+        cols[-1].append(e); used += w
+    return cols
+
+def patents_cols(name, ncol, per_col, last_short=0):
+    r = _rng(name); seen = set(); cols = []
+    for ci in range(ncol):
+        n = per_col - (last_short if ci == ncol - 1 else 0); col = []
+        while len(col) < n:
+            p = _patno(r)
+            if p not in seen: seen.add(p); col.append((0, p, False))
+        cols.append(col)
+    return cols
+
+def index_cols(name, ncol, per_col):
+    r = _rng(name); ent = []
+    for L in "ABCDEFG":
+        ent.append((0, L, True))
+        for _ in range(r.randint(4, 7)):
+            ent.append((0, f"{r.choice(PLACE)}, {r.randint(2, 190)}" + (f", {r.randint(2, 190)}" if r.random() < .5 else ""), False))
+            for _ in range(r.choice([0, 0, 1, 2, 3])): ent.append((1, f"{r.choice(SUB)}, {r.randint(2, 190)}", False))
+    return _flow(ent, per_col, ncol)
+
+def glossary_cols(name, ncol, per_col):
+    r = _rng(name); ent = []; terms = TERM[:]
+    for t in terms:
+        ent.append((0, t, True))
+        for ln in wrap(r.choice(DEF), "serif", 8.5, 120): ent.append((1, ln, False))
+    return _flow(ent, per_col, ncol)
+
+def directory_cols(name, ncol, per_col):
+    r = _rng(name); ent = []
+    for dept in ["Accounts", "Design", "Logistics", "Research", "Support"]:
+        ent.append((0, dept, True))
+        for _ in range(r.randint(5, 9)): ent.append((1, f"{r.choice(SURN)}, {r.choice(FIRST)}", False))
+    return _flow(ent, per_col, ncol)
+
+def refs_cols(name, ncol, per_col):
+    """Reference list with hanging indents: author, year, title wrapped narrowly (3-4 words per line)."""
+    r = _rng(name); ent = []; W = ["Growth", "model", "soil", "coastal", "survey", "network", "analysis", "estimate", "bridge", "design", "heat", "flow", "marine", "trade"]
+    for _ in range(60):
+        a = f"{r.choice(SURN)}, {r.choice(FIRST)[0]}. ({r.randint(1971, 2023)}). " + " ".join(r.choice(W) for _ in range(r.randint(4, 7))) + f". J. Appl. Sci. {r.randint(1, 60)}, {r.randint(10, 400)}."
+        for k, ln in enumerate(wrap(a, "serif", 9, 112)): ent.append((0 if k == 0 else 1, ln, False))
+    return _flow(ent, per_col, ncol)
+
+def table_page(header, rows, xs, aligns, font="serif", size=9, lead=12.5, title=None, top=70):
+    """Borderless table, drawn row by row. xs = x of each column (right edge for 'r')."""
+    def b(pg):
+        y = top
+        if title: pg.text(title, pg.W / 2, 44, "serifB", 15, align="c"); y = top
+        for c, (x, a) in enumerate(zip(xs, aligns)): pg.text(header[c], x, y, "serifB", size, align=a)
+        pg.line(xs[0], y + 3, xs[-1] + 40, y + 3, .5); y += lead + 2
+        for row in rows:
+            for c, (x, a) in enumerate(zip(xs, aligns)):
+                if row[c]: pg.text(row[c], x, y, font, size, align=a)
+            y += lead
+    return b
+
+def numeric_table(name, nrows=44):
+    r = _rng(name); rows = []; v = 1000
+    for i in range(nrows):
+        v += r.randint(-80, 140); rows.append((str(1975 + i), f"{v:,}", f"{r.randint(10, 99)}.{r.randint(0, 9)}", f"{r.randint(100, 999)}"))
+    return rows
+
+def word_table(name, nrows=40):
+    r = _rng(name); col = "red green blue black white grey amber olive navy teal".split(); sz = "XS S M L XL XXL".split(); rows = []
+    for i in range(nrows):
+        rows.append((f"{r.choice(['AB', 'KT', 'MX', 'ZR'])}-{r.randint(100, 999)}", r.choice(col), r.choice(sz), str(r.randint(0, 250))))
+    return rows
+
+def kv_form(name, nrows=22):
+    """Label/value form, two label+value pairs per row (4 aligned columns); some values blank."""
+    L = ["Surname", "Forename", "Born", "Place", "Phone", "Postcode", "Nation", "Status", "Branch", "Grade", "Start", "Ends"]
+    def b(pg):
+        r = _rng(name)  # builders run several times (ground truth + renders): draw the random values inside
+        pg.text("MEMBER RECORD", pg.W / 2, 44, "sansB", 15, align="c"); y = 80
+        for i in range(nrows):
+            for j, x in enumerate((50, 140, 300, 390)):
+                if j % 2 == 0: pg.text(L[(i * 2 + j // 2) % len(L)] + ":", x, y, "sansB", 9)
+                elif r.random() > .12: pg.text(r.choice([r.choice(SURN), r.choice(PLACE), str(r.randint(100, 9999)), r.choice(FIRST)]), x, y, "sans", 9)
+            y += 20
+    return b
+
+def kv_wrapped(name, nrows=24):
+    """One label column and one value column; about a quarter of the values wrap onto a second line."""
+    L = ["Applicant", "Employer", "Street", "Town", "Referee", "Reason", "Dependants", "Previous post", "Notes", "Contact"]
+    def b(pg):
+        r = _rng(name)
+        pg.text("APPLICATION DETAILS", pg.W / 2, 44, "sansB", 15, align="c"); y = 80
+        for i in range(nrows):
+            pg.text(L[i % len(L)], 70, y, "sansB", 9)
+            pg.text(r.choice([f"{r.choice(FIRST)} {r.choice(SURN)}", f"{r.randint(2, 99)} {r.choice(PLACE)} Road", r.choice(PLACE), f"{r.choice(SURN)} & Sons"]), 190, y, "sans", 9)
+            if r.random() < .27: y += 12; pg.text(f"{r.choice(PLACE)} {r.randint(1, 9)}{r.choice('ABC')}{r.randint(1, 9)} {r.randint(1, 9)}{r.choice('XYZ')}{r.choice('XYZ')}", 190, y, "sans", 9)
+            y += 22
+    return b
+
+TRI = [("house", "Haus", "maison"), ("water", "Wasser", "eau"), ("bread", "Brot", "pain"), ("street", "Strasse", "rue"), ("window", "Fenster", "fenetre"),
+       ("garden", "Garten", "jardin"), ("river", "Fluss", "riviere"), ("school", "Schule", "ecole"), ("market", "Markt", "marche"), ("bridge", "Bruecke", "pont"),
+       ("winter", "Winter", "hiver"), ("summer", "Sommer", "ete"), ("mother", "Mutter", "mere"), ("father", "Vater", "pere"), ("friend", "Freund", "ami"),
+       ("table", "Tisch", "table"), ("chair", "Stuhl", "chaise"), ("light", "Licht", "lumiere"), ("stone", "Stein", "pierre"), ("forest", "Wald", "foret"),
+       ("silver", "Silber", "argent"), ("island", "Insel", "ile"), ("mirror", "Spiegel", "miroir"), ("candle", "Kerze", "bougie"), ("button", "Knopf", "bouton"),
+       ("ladder", "Leiter", "echelle"), ("pocket", "Tasche", "poche"), ("anchor", "Anker", "ancre"), ("blanket", "Decke", "couverture"), ("harvest", "Ernte", "recolte"),
+       ("kitchen", "Kueche", "cuisine"), ("letter", "Brief", "lettre"), ("ticket", "Karte", "billet"), ("valley", "Tal", "vallee"), ("thunder", "Donner", "tonnerre")]
+
+PARTS = ["Power cable", "Housing", "Display unit", "Battery pack", "Cooling fan", "Main board", "Antenna", "Keypad", "Speaker", "Camera lens",
+         "Hinge", "Charger", "Case screw", "Sensor", "Bracket", "Gasket", "Switch", "Filter"]
+
+def sparse_remarks(name, nrows=16, nfilled=6):
+    r = _rng(name); rem = ["Replaced", "Pending", "Checked", "Missing", "Worn", "Faulty"]
+    rows = [(PARTS[i % len(PARTS)], str(r.randint(1, 12)), "") for i in range(nrows)]
+    for i in sorted(r.sample(range(nrows), nfilled)): rows[i] = (rows[i][0], rows[i][1], r.choice(rem))
+    return rows
+
+def checklist_marks(name, nrows=16, nmarks=10):
+    r = _rng(name); rows = [(PARTS[i % len(PARTS)], "") for i in range(nrows)]
+    for i in sorted(r.sample(range(nrows), nmarks)): rows[i] = (rows[i][0], "X")
+    return rows
+
+def ledger(name, nrows=20):
+    r = _rng(name); rows = []; d = 3
+    for i in range(nrows):
+        d += r.randint(0, 3); amt = f"{r.randint(12, 2900):,}.{r.randint(0, 99):02d}"
+        rows.append((f"{d:02d} Mar", r.choice(PARTS) + " order", amt if i % 2 == 0 else "", amt if i % 2 else ""))
+    return rows
+
+def trailing_blanks(name, nrows=18, nblank=5):
+    r = _rng(name); rows = []
+    for i in range(nrows):
+        rows.append((PARTS[i % len(PARTS)], r.choice(["Dock A", "Dock B", "Shelf 4", "Shelf 9"]), r.choice(["Checked", "Pending", "Ordered", "Packed"]) if i < nrows - nblank else ""))
+    return rows
+
+def A4P(builder, dpi, ops, q=50): return P(builder, A4, dpi, ops, q=q)
+
 # ---------------------------------------------------------------- items
 E, B = T.EN, T.EN["business"]
 def P(builder, size, dpi, ops=(), **kw): return dict(kind="scan", builder=builder, size=size, dpi=dpi, ops=list(ops), **kw)
@@ -533,6 +704,37 @@ ITEMS = [
       pages=[P(letter_page(), A4, 150, [op_paper(235), op_desk(.1), op_persp([(.025, .02), (-.03, .005), (-.02, -.01), (.015, .012)]), op_illum(.65), op_blur(1.0), op_noise(8), op_jpeg(30)], q=40)]),
  dict(id="hard_lowcontrast_small", cat="size", tier="hard", desc="8 pt sans, 100 dpi, low contrast, noise, JPEG q25",
       pages=[P(simple_page(E["tech"] + E["science"] + E["news"][:2], "sans", 8, margin=34), HL, 100, [op_contrast(95, 200), op_noise(9), op_jpeg(25)], q=40)]),
+ # ------------- short-line columns (canonical order: column by column) and counter-examples (row by row)
+ dict(id="cols_patents_2col", cat="shortcols", tier="medium", orderMode="columns", desc="Two columns of patent numbers (2 words per line), uneven lengths, skew 1, JPEG, 200 dpi",
+      pages=[A4P(list_cols(patents_cols("cols_patents_2col", 2, 52, 9), "References Cited"), 200, [op_skew(1), op_noise(6), op_jpeg(50)])]),
+ dict(id="cols_codes_2col_grid", cat="shortcols", tier="medium", orderMode="columns", desc="Two equally long columns of patent numbers on one baseline grid (ambiguous with a 2-column table), clean 200 dpi",
+      pages=[A4P(list_cols(patents_cols("cols_codes_2col_grid", 2, 48), "Cited Documents"), 200, [op_jpeg(60)], q=60)]),
+ dict(id="hard_index_3col", cat="shortcols", tier="hard", orderMode="columns", desc="Back-of-book index, 3 columns, letter headings and indented sub-entries, skew -1, noise, JPEG, 200 dpi",
+      pages=[A4P(list_cols(index_cols("hard_index_3col", 3, 62), "Index", gut=40), 200, [op_skew(-1), op_illum(.3), op_noise(8), op_jpeg(40)], q=50)]),
+ dict(id="cols_glossary_2col", cat="shortcols", tier="medium", orderMode="columns", desc="Glossary, 2 narrow columns (term + wrapped definition, 2-4 words per line), uneven column lengths, 200 dpi",
+      pages=[A4P(list_cols(glossary_cols("cols_glossary_2col", 2, 56), "Glossary of Machining Terms", size=9, lead=11.4, gut=40, m=70), 200, [op_skew(.5), op_jpeg(55)], q=55)]),
+ dict(id="hard_directory_3col_head", cat="shortcols", tier="hard", orderMode="columns", desc="Staff directory: full-width heading above 3 columns of names under department headings, uneven columns, grey paper, noise, 150 dpi",
+      pages=[A4P(list_cols(directory_cols("hard_directory_3col_head", 3, 17), "Staff Directory 2024", font="sans", boldfont="sansB", size=9.5, lead=12.5), 150, [op_skew(1.5), op_paper(225), op_illum(.4), op_noise(8), op_jpeg(35)], q=45)]),
+ dict(id="cols_refs_hanging_2col", cat="shortcols", tier="medium", orderMode="columns", desc="Reference list, 2 narrow columns, hanging indents (3-4 words per line), 200 dpi",
+      pages=[A4P(list_cols(refs_cols("cols_refs_hanging_2col", 2, 60), "References", size=9, lead=11, sub_indent=9, gut=34, m=80), 200, [op_jpeg(55)], q=55)]),
+ dict(id="table_numbers_4col", cat="shortcols", tier="medium", desc="Counter-example: borderless 4-column numeric table (right-aligned), 44 rows, read row by row, 200 dpi",
+      pages=[A4P(table_page(("Year", "Sales", "Index", "Units"), numeric_table("table_numbers_4col"), (80, 200, 280, 360), ("l", "r", "r", "r"), title="Annual Figures"), 200, [op_skew(.5), op_jpeg(55)])]),
+ dict(id="table_words_4col", cat="shortcols", tier="medium", desc="Counter-example: borderless 4-column table of short codes/words/numbers (left-aligned text), 40 rows, read row by row, 150 dpi",
+      pages=[A4P(table_page(("Code", "Colour", "Size", "Stock"), word_table("table_words_4col"), (70, 190, 300, 420), ("l", "l", "l", "r"), title="Stock List", lead=13), 150, [op_skew(-.7), op_noise(6), op_jpeg(40)], q=50)]),
+ dict(id="hard_kv_form_2col", cat="shortcols", tier="hard", desc="Counter-example: key-value form, two label/value pairs per row, some blanks, read row by row, skew 2, noise, JPEG, 150 dpi",
+      pages=[A4P(kv_form("hard_kv_form_2col"), 150, [op_skew(2), op_illum(.3), op_noise(8), op_jpeg(35)], q=45)]),
+ dict(id="table_words_3col_same", cat="shortcols", tier="medium", desc="Counter-example: three-column word table (English/German/French, one short word per cell, all cells one format), 35 rows, read row by row, 200 dpi",
+      pages=[A4P(table_page(("English", "German", "French"), TRI, (90, 230, 370), ("l", "l", "l"), title="Vocabulary", lead=13), 200, [op_jpeg(55)])]),
+ dict(id="table_kv_wrapped", cat="shortcols", tier="medium", desc="Counter-example: label column + value column, a quarter of the values wrap to a second line, read row by row, skew 1, JPEG, 150 dpi",
+      pages=[A4P(kv_wrapped("table_kv_wrapped"), 150, [op_skew(1), op_noise(5), op_jpeg(45)], q=50)]),
+ dict(id="table_sparse_remarks", cat="shortcols", tier="medium", desc="Counter-example: table (part, quantity, remarks) whose remarks column is filled in 6 of 16 rows with single words, read row by row, 200 dpi",
+      pages=[A4P(table_page(("Part", "Qty", "Remarks"), sparse_remarks("table_sparse_remarks"), (80, 220, 320), ("l", "r", "l"), title="Parts Check", lead=14), 200, [op_skew(.4), op_jpeg(55)])]),
+ dict(id="table_checklist_marks", cat="shortcols", tier="medium", desc="Counter-example: checklist (item, X mark in 10 of 16 rows), read row by row, 200 dpi",
+      pages=[A4P(table_page(("Item", "Done"), checklist_marks("table_checklist_marks"), (80, 300), ("l", "l"), title="Checklist", lead=14), 200, [op_skew(-.4), op_jpeg(55)])]),
+ dict(id="table_ledger_alt", cat="shortcols", tier="medium", desc="Counter-example: ledger (date, description, debit, credit) with debit and credit cells alternating by row, 20 rows, read row by row, 150 dpi",
+      pages=[A4P(table_page(("Date", "Description", "Debit", "Credit"), ledger("table_ledger_alt"), (70, 140, 400, 480), ("l", "l", "r", "r"), title="Ledger", lead=13), 150, [op_skew(.6), op_noise(5), op_jpeg(45)], q=50)]),
+ dict(id="table_trailing_blanks", cat="shortcols", tier="medium", desc="Counter-example: three-column table whose last column is blank in the bottom 5 of 18 rows, read row by row, 200 dpi",
+      pages=[A4P(table_page(("Item", "Location", "Status"), trailing_blanks("table_trailing_blanks"), (80, 210, 330), ("l", "l", "l"), title="Stock Locations", lead=14), 200, [op_jpeg(55)])]),
 ]
 
 def main():

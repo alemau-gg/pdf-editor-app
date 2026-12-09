@@ -17,12 +17,13 @@ npx pnpm@10 bench:ocr -- [--filter <substr>] [--out results.json] [--compare bas
   per item); `--out` = full JSON (per-item metrics, previews of ref/hyp text, geometry, integrity, timing, RSS).
 
 ## Corpus (`corpus/`)
-* `synthetic/` + `synthetic.manifest.json` (committed, ~5.5 MB): 31 image-only PDFs produced by `gen_corpus.py`
+* `synthetic/` + `synthetic.manifest.json` (committed, ~7.1 MB): 46 image-only PDFs produced by `gen_corpus.py`
   (deterministic, seeded). Easy/medium single-factor items (dpi, 7 pt text, skew, in-image rotation, `/Rotate`, fr/es/it,
   mixed digital+scanned) and **hard composites** (several degradations at once: ruled invoices, two-column paper with figure
   and footnote, magazine on patterned/dark backgrounds, 4-column newspaper with bleed-through, perspective-photographed
   receipt/letter, form with stamp, financial table, rotated two-column page, low contrast 8 pt @100 dpi).
   Ground truth = what the generator drew (text + ink boxes mapped through the same geometric transforms).
+  **Short-line column family** (category `shortcols`, 15 items): column-major pages (`cols_patents_2col`, `hard_index_3col`, `cols_glossary_2col`, `hard_directory_3col_head`, `cols_refs_hanging_2col`, `cols_codes_2col_grid`) and row-major counter-examples that must keep reading across (numeric/word tables, key-value forms, and tables with blank cells: `table_sparse_remarks`, `table_checklist_marks`, `table_ledger_alt`, `table_trailing_blanks`). Lists whose shorter column sits on the longer one's row grid (`cols_patents_2col`, `cols_glossary_2col`, `hard_directory_3col_head`, `cols_codes_2col_grid`) are indistinguishable from a table with blank cells and are deliberately read across, so they stay at their old score. The older 31 PDFs are byte-identical; `baseline.json` has no entries for the 15 shortcols items (re-recording is optional).
 * `real/` + `real.manifest.json` (**not committed**: licences/size; rebuilt by `python3 fetch_real.py [source...]`, which
   `run.ts` calls automatically if the manifest is missing; needs network, pillow, reportlab, pyarrow):
   tesseract test images (Apache-2.0), FUNSD noisy forms (research/non-commercial), Wikisource/Internet-Archive
