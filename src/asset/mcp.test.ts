@@ -13,6 +13,7 @@ import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createApp } from "../../main.ts";
 import { createServer } from "../../server.ts";
 import { inspectPdfForms } from "../pdf-forms.ts";
+import { docStore } from "../store.ts";
 import { blankPage, defaultComponent, emptyDoc, type PdfDoc } from "../types.ts";
 import type {
   DescribedAsset,
@@ -1467,5 +1468,117 @@ test("HTTP snapshot options and touch-up OCR, forms, and extract routes", async 
     assert.equal(extractRangesBody.doc.pages.length, 1);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test("MCP apply_pdf_edits validates, normalizes, and embeds touch-up text fonts", async () => {
+  const { client, close } = await connectTestClient();
+  try {
+    const open = (await client.callTool({
+      name: "open_pdf_editor",
+      arguments: { title: "Touchup Fonts" },
+    })) as ToolCallResult;
+    assert.ok(!open.isError, firstText(open));
+    const docId = String(open.structuredContent?.docId);
+
+    const invalid = (await client.callTool({
+      name: "apply_pdf_edits",
+      arguments: {
+        docId,
+        ops: [
+          {
+            op: "add_component",
+            page: 1,
+            type: "text",
+            x: 40,
+            y: 40,
+            text: "Should fail",
+            fontFamily: "Comic Sans MS",
+          },
+        ],
+      },
+    })) as ToolCallResult;
+    assert.ok(!invalid.isError);
+    const invResults = invalid.structuredContent?.results as Array<{ ok: boolean; message?: string }>;
+    assert.equal(invResults[0]?.ok, false);
+    assert.match(invResults[0]?.message ?? "", /Unsupported fontFamily/);
+
+    const addRes = (await client.callTool({
+      name: "apply_pdf_edits",
+      arguments: {
+        docId,
+        ops: [
+          {
+            op: "add_component",
+            page: 1,
+            type: "text",
+            x: 40,
+            y: 60,
+            width: 300,
+            height: 32,
+            text: "Alias Font äöüß€",
+            fontFamily: "open-sans",
+            fontSize: 16,
+          },
+          {
+            op: "add_component",
+            page: 1,
+            type: "text",
+            x: 40,
+            y: 110,
+            width: 300,
+            height: 32,
+            text: "Standard Alias",
+            fontFamily: "Arial",
+          },
+        ],
+      },
+    })) as ToolCallResult;
+    assert.ok(!addRes.isError, firstText(addRes));
+    const addResults = addRes.structuredContent?.results as Array<{ ok: boolean; id?: string }>;
+    assert.equal(addResults[0]?.ok, true);
+    assert.equal(addResults[1]?.ok, true);
+    const firstId = addResults[0]!.id!;
+    const secondId = addResults[1]!.id!;
+
+    const fetched = docStore.get(docId);
+    assert.ok(fetched);
+    const comp1 = fetched.pages[0]!.components.find((c) => c.id === firstId);
+    const comp2 = fetched.pages[0]!.components.find((c) => c.id === secondId);
+    assert.equal(comp1?.fontFamily, "OpenSans");
+    assert.equal(comp2?.fontFamily, "Helvetica, Arial, sans-serif");
+
+    const updBad = (await client.callTool({
+      name: "apply_pdf_edits",
+      arguments: {
+        docId,
+        ops: [{ op: "update_component", id: firstId, fontFamily: "UnknownFont" }],
+      },
+    })) as ToolCallResult;
+    const updBadRes = updBad.structuredContent?.results as Array<{ ok: boolean }>;
+    assert.equal(updBadRes[0]?.ok, false);
+
+    const updOk = (await client.callTool({
+      name: "apply_pdf_edits",
+      arguments: {
+        docId,
+        ops: [{ op: "update_component", id: firstId, fontFamily: "JetBrains Mono", fontWeight: 700 }],
+      },
+    })) as ToolCallResult;
+    const updOkRes = updOk.structuredContent?.results as Array<{ ok: boolean }>;
+    assert.equal(updOkRes[0]?.ok, true);
+    assert.equal((docStore.get(docId))?.pages[0]!.components.find((c) => c.id === firstId)?.fontFamily, "JetBrainsMono");
+
+    const exp = (await client.callTool({ name: "export_pdf", arguments: { docId } })) as ToolCallResult;
+    assert.ok(!exp.isError, firstText(exp));
+    const link = (exp.content ?? []).find((c) => c.type === "resource_link");
+    assert.ok(link?.uri);
+    const read = await client.readResource({ uri: link!.uri! });
+    const pdfBytes = new Uint8Array(Buffer.from((read.contents[0] as { blob: string }).blob!, "base64"));
+    const extracted = await readPdfTextWithPdfjs(pdfBytes, 1);
+    assert.match(extracted.fullText, /Alias Font äöüß€/);
+    assert.match(extracted.fullText, /Standard Alias/);
+  } finally {
+    await close();
   }
 });

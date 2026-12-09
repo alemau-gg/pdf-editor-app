@@ -17,6 +17,7 @@ import type { PdfFormFieldInfo } from "./pdf-forms.ts";
 import type { PdfSource } from "./pdf-render.ts";
 import bwipjs from "bwip-js/browser";
 import { validateBarcodeContent } from "./asset/validate.ts";
+import { touchUpCssFontFamily } from "./touchup-fonts.ts";
 
 const CLOSE_ICON_SVG =
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>`;
@@ -1180,7 +1181,7 @@ async function drawComponent(ctx: CanvasRenderingContext2D, c: Component): Promi
       const pad = c.padding ?? 0;
       const fontSize = c.fontSize ?? 12;
       const fontWeight = c.fontWeight ?? 400;
-      const fontFamily = c.fontFamily || "Helvetica, Arial, sans-serif";
+      const fontFamily = touchUpCssFontFamily(c.fontFamily);
       const lineHeight = fontSize * (c.lineHeight ?? 1.25);
       const maxWidth = Math.max(1, c.width - pad * 2);
 

@@ -32,6 +32,12 @@ import { docToPdf } from "./src/pdf-export.ts";
 import { inspectPdfForms } from "./src/pdf-forms.ts";
 import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, titleFromFileName } from "./src/store.ts";
+import {
+  TOUCHUP_BUNDLED_FONT_IDS,
+  TOUCHUP_DEFAULT_FONT_FAMILY,
+  TOUCHUP_SUPPORTED_FONTS_DESCRIPTION,
+  normalizeTouchUpFontFamily,
+} from "./src/touchup-fonts.ts";
 import type {
   Component,
   ComponentType,
@@ -396,7 +402,7 @@ const pdfEditOpSchema = z.discriminatedUnion("op", [
     text: z.string().optional(),
     fontSize: z.number().positive().optional(),
     fontWeight: z.number().optional(),
-    fontFamily: z.string().optional(),
+    fontFamily: z.string().optional().describe(TOUCHUP_SUPPORTED_FONTS_DESCRIPTION),
     color: z.string().optional(),
     textAlign: z.enum(["left", "center", "right"]).optional(),
     lineHeight: z.number().positive().optional(),
@@ -430,7 +436,7 @@ const pdfEditOpSchema = z.discriminatedUnion("op", [
     text: z.string().optional(),
     fontSize: z.number().positive().optional(),
     fontWeight: z.number().optional(),
-    fontFamily: z.string().optional(),
+    fontFamily: z.string().optional().describe(TOUCHUP_SUPPORTED_FONTS_DESCRIPTION),
     color: z.string().optional(),
     textAlign: z.enum(["left", "center", "right"]).optional(),
     lineHeight: z.number().positive().optional(),
@@ -1546,6 +1552,22 @@ export function createServer(baseUrl = ""): McpServer {
                 break;
               }
 
+              let normalizedFontFamily: string | undefined;
+              if (op.fontFamily !== undefined) {
+                const normalized = normalizeTouchUpFontFamily(op.fontFamily);
+                if (!normalized) {
+                  results.push({
+                    index,
+                    op: op.op,
+                    page: op.page,
+                    ok: false,
+                    message: `Unsupported fontFamily "${op.fontFamily}". Supported fonts: Helvetica ("${TOUCHUP_DEFAULT_FONT_FAMILY}") or one of ${TOUCHUP_BUNDLED_FONT_IDS.join(", ")}.`,
+                  });
+                  break;
+                }
+                normalizedFontFamily = normalized;
+              }
+
               const comp = defaultComponent(op.type as ComponentType | "highlight" | "whiteout" | "stamp", op.x, op.y);
               if (barcodeChecked) {
                 comp.barcodeFormat = barcodeChecked.format;
@@ -1561,7 +1583,7 @@ export function createServer(baseUrl = ""): McpServer {
               if (op.text !== undefined) comp.text = op.text;
               if (op.fontSize !== undefined) comp.fontSize = op.fontSize;
               if (op.fontWeight !== undefined) comp.fontWeight = op.fontWeight;
-              if (op.fontFamily !== undefined) comp.fontFamily = op.fontFamily;
+              if (normalizedFontFamily !== undefined) comp.fontFamily = normalizedFontFamily;
               if (op.color !== undefined) comp.color = op.color;
               if (op.textAlign !== undefined) comp.textAlign = op.textAlign;
               if (op.lineHeight !== undefined) comp.lineHeight = op.lineHeight;
@@ -1645,6 +1667,22 @@ export function createServer(baseUrl = ""): McpServer {
                 nextBarcode = { format: nextFormat, value: check.content };
               }
 
+              let normalizedFontFamily: string | undefined;
+              if (op.fontFamily !== undefined) {
+                const normalized = normalizeTouchUpFontFamily(op.fontFamily);
+                if (!normalized) {
+                  results.push({
+                    index,
+                    op: op.op,
+                    id: op.id,
+                    ok: false,
+                    message: `Unsupported fontFamily "${op.fontFamily}". Supported fonts: Helvetica ("${TOUCHUP_DEFAULT_FONT_FAMILY}") or one of ${TOUCHUP_BUNDLED_FONT_IDS.join(", ")}.`,
+                  });
+                  break;
+                }
+                normalizedFontFamily = normalized;
+              }
+
               const targetPage = nextDoc.pages[found.pageIndex]!;
               const updated: Component = { ...found.component };
               if (nextBarcode) {
@@ -1660,7 +1698,7 @@ export function createServer(baseUrl = ""): McpServer {
               if (op.text !== undefined) updated.text = op.text;
               if (op.fontSize !== undefined) updated.fontSize = op.fontSize;
               if (op.fontWeight !== undefined) updated.fontWeight = op.fontWeight;
-              if (op.fontFamily !== undefined) updated.fontFamily = op.fontFamily;
+              if (normalizedFontFamily !== undefined) updated.fontFamily = normalizedFontFamily;
               if (op.color !== undefined) updated.color = op.color;
               if (op.textAlign !== undefined) updated.textAlign = op.textAlign;
               if (op.lineHeight !== undefined) updated.lineHeight = op.lineHeight;

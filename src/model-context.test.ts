@@ -90,3 +90,27 @@ test("barcode components are described with format, value, position, and size", 
   assert.match(out, /added a QR code "https:\/\/langdock\.com" at \(40, 50\), 100×100/);
   assert.match(out, /added a code128 barcode "INV-001" at \(20, 30\), 180×72/);
 });
+
+test("non-default text font is shown while default Helvetica font is omitted", () => {
+  const edited = doc([
+    page(0, [
+      { ...base, id: "t-def", type: "text", name: "Text", x: 10, y: 20, text: "Default", fontFamily: "Helvetica, Arial, sans-serif" },
+      { ...base, id: "t-os", type: "text", name: "Text", x: 10, y: 50, text: "Modern", fontFamily: "OpenSans" },
+      {
+        ...base,
+        id: "t-rw",
+        type: "text",
+        name: "Text",
+        x: 10,
+        y: 80,
+        text: "Updated",
+        replaces: "Original",
+        fontFamily: "jet-brains-mono",
+      },
+    ]),
+  ]);
+  const out = describeChanges(edited, captureBaseline(edited));
+  assert.match(out, /added text "Default" at \(10, 20\)\n/);
+  assert.match(out, /added text "Modern" at \(10, 50\) in Open Sans/);
+  assert.match(out, /rewrote "Original" → "Updated" at \(10, 80\) in JetBrains Mono/);
+});
