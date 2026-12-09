@@ -37,11 +37,13 @@ export type CompressResult = {
   imagesSkipped?: boolean;
 };
 
-const LEVELS: Record<CompressLevel, { maxSide: number; quality: number }> = {
-  light: { maxSide: 2400, quality: 85 },
-  medium: { maxSide: 1600, quality: 72 },
-  strong: { maxSide: 1000, quality: 55 },
+const LEVELS: Record<CompressLevel, { maxSide: number; quality: number; mozjpeg: boolean }> = {
+  light: { maxSide: 2400, quality: 85, mozjpeg: false },
+  medium: { maxSide: 1600, quality: 72, mozjpeg: false },
+  strong: { maxSide: 1000, quality: 55, mozjpeg: true },
 };
+
+const IMAGE_CONCURRENCY = 5;
 
 const MIN_IMAGE_BYTES = 4 * 1024;
 
@@ -65,15 +67,28 @@ export async function compressPdf(input: Uint8Array, level: CompressLevel = "med
   let images = 0;
 
   if (sharp) {
+    const candidates: Array<[PDFRef, PDFRawStream]> = [];
     for (const [ref, object] of pdf.context.enumerateIndirectObjects()) {
-      if (!(object instanceof PDFRawStream)) continue;
-      try {
-        if (await recompressImage(pdf, ref, object, sharp, settings)) images += 1;
-      } catch (error) {
-        // One odd image must not sink the whole export.
-        console.warn(`Skipping image ${ref.toString()}:`, error instanceof Error ? error.message : error);
+      if (object instanceof PDFRawStream) {
+        candidates.push([ref, object]);
       }
     }
+
+    let cursor = 0;
+    const workerCount = Math.min(IMAGE_CONCURRENCY, candidates.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < candidates.length) {
+          const [ref, stream] = candidates[cursor++]!;
+          try {
+            if (await recompressImage(pdf, ref, stream, sharp, settings)) images += 1;
+          } catch (error) {
+            // One odd image must not sink the whole export.
+            console.warn(`Skipping image ${ref.toString()}:`, error instanceof Error ? error.message : error);
+          }
+        }
+      }),
+    );
   }
 
   // Fresh document = garbage collection: only what the pages reference survives.
@@ -116,7 +131,7 @@ async function recompressImage(
   ref: PDFRef,
   stream: PDFRawStream,
   sharp: Sharp,
-  settings: { maxSide: number; quality: number },
+  settings: { maxSide: number; quality: number; mozjpeg: boolean },
 ): Promise<boolean> {
   const info = inspectImage(pdf, stream.dict);
   if (!info) return false;
@@ -148,7 +163,7 @@ async function recompressImage(
     });
   }
   const { data, info: outInfo } = await pipeline
-    .jpeg({ quality: settings.quality, mozjpeg: true, chromaSubsampling: "4:2:0" })
+    .jpeg({ quality: settings.quality, mozjpeg: settings.mozjpeg, chromaSubsampling: "4:2:0" })
     .toBuffer({ resolveWithObject: true });
   if (data.length >= stream.contents.length) return false;
 

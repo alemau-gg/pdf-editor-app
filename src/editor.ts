@@ -62,6 +62,12 @@ type FindMatch = {
   height: number;
 };
 
+const IS_MAC = typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+
+function altLabel(key: string): string {
+  return IS_MAC ? `⌥${key}` : `Alt+${key}`;
+}
+
 function snap(value: number, enabled: boolean): number {
   return enabled ? Math.round(value / GRID) * GRID : value;
 }
@@ -81,7 +87,7 @@ export class PdfEditor {
   /** Split / merge / compress need the server; the host page handles them. */
   onAction: ((action: DocAction) => void) | null = null;
   /** Fires whenever the properties panel updates for the active selection/page. */
-  onSelectionChange: ((selected: Component | undefined, pageIndex: number) => void) | null = null;
+  onSelectionChange: ((selected: Component | undefined, pageIndex: number, tool: Tool) => void) | null = null;
   /** Opens the properties panel/drawer when requested from a context menu. */
   onOpenProps: (() => void) | null = null;
   onRequestForms: (() => void) | null = null;
@@ -113,6 +119,18 @@ export class PdfEditor {
   private watermarkDraft: WatermarkConfig | null | undefined = undefined;
   private stampPickerOpen = false;
   private docMenuOpen = false;
+  private busyDocAction: "split" | "merge" | "compress" | null = null;
+  private toolDefaults = {
+    text: { fontSize: 18, fontWeight: "normal" as "normal" | "bold", color: "#111827", textAlign: "left" as "left" | "center" | "right", opacity: 1, width: 220 },
+    edittext: { color: "#111827", fontWeight: "normal" as "normal" | "bold", opacity: 1 },
+    image: { objectFit: "contain" as "contain" | "cover", opacity: 1, width: 220, height: 150 },
+    rect: { fill: "transparent", fillEnabled: false, borderColor: "#2563eb", borderWidth: 2, borderRadius: 4, opacity: 1, width: 180, height: 110 },
+    highlight: { fill: "#fef08a", opacity: 0.48, width: 210, height: 28 },
+    whiteout: { fill: "#ffffff", opacity: 1, width: 190, height: 34 },
+    arrow: { color: "#dc2626", strokeWidth: 3, arrowhead: true, opacity: 1 },
+    pen: { color: "#111827", strokeWidth: 2.5, opacity: 1 },
+    stamp: { preset: "APPROVED", color: "#16a34a", opacity: 0.92 },
+  };
   private drag:
     | {
         kind: "move";
@@ -132,6 +150,7 @@ export class PdfEditor {
         currentPt: Point;
         additive: boolean;
         baseIds: Set<string>;
+        clickTextItem?: TextItem;
         moved: boolean;
       }
     | {
@@ -226,6 +245,11 @@ export class PdfEditor {
     this.committed.id = id;
   }
 
+  setDocActionBusy(action: "split" | "merge" | "compress" | null) {
+    this.busyDocAction = action;
+    this.applyDocActionBusy();
+  }
+
   private current(): Page {
     return this.doc.pages[this.pageIndex] ?? this.doc.pages[0]!;
   }
@@ -301,6 +325,7 @@ export class PdfEditor {
       }
     });
     viewport.addEventListener("pointermove", (event) => this.onHover(event));
+    viewport.addEventListener("pointerleave", () => this.clearHoverState());
     window.addEventListener("pointermove", (event) => this.onPointerMove(event));
     window.addEventListener("pointerup", () => this.onPointerUp());
     window.addEventListener("pointercancel", () => this.onPointerUp());
@@ -348,9 +373,19 @@ export class PdfEditor {
     this.bindStampPicker();
   }
 
+  private clearHoverState() {
+    this.root.querySelectorAll(".el-hover, .text-hover").forEach((node) => node.remove());
+    delete this.el("viewport").dataset.hover;
+  }
+
   private setTool(tool: Tool) {
     this.finishTextEdit();
+    this.clearHoverState();
     if (tool !== "stamp") this.closeStampPicker();
+    if (tool !== "select") {
+      this.selectedIds.clear();
+      this.selectedId = null;
+    }
     this.tool = tool;
     const hints: Record<Tool, string> = {
       select: "Select",
@@ -369,6 +404,7 @@ export class PdfEditor {
     if (tool === "edittext") void this.ensureTextItems();
     this.renderTools();
     this.renderOverlay();
+    this.renderProps();
     this.renderStatus();
   }
 
@@ -543,17 +579,17 @@ export class PdfEditor {
 
   /** Topmost layer under a page point. Thin layers (highlights on a zoomed-out
    *  page) get a grab area of at least ~20 screen px so they stay draggable. */
-  private hit(x: number, y: number): Component | undefined {
+  private hit(x: number, y: number, page = this.current()): Component | undefined {
     const minSize = 20 / this.zoom;
-    return [...this.current().components].reverse().find((c) => {
+    return [...page.components].reverse().find((c) => {
       const padX = Math.max(0, (minSize - c.width) / 2);
       const padY = Math.max(0, (minSize - c.height) / 2);
       return x >= c.x - padX && y >= c.y - padY && x <= c.x + c.width + padX && y <= c.y + c.height + padY;
     });
   }
 
-  private hitText(x: number, y: number): TextItem | undefined {
-    const items = this.textItems.get(this.pageKey()) ?? [];
+  private hitText(x: number, y: number, page = this.current()): TextItem | undefined {
+    const items = this.textItems.get(this.pageKey(page)) ?? [];
     return items.find((t) => x >= t.x - 2 && y >= t.y - 2 && x <= t.x + t.width + 2 && y <= t.y + t.height + 2);
   }
 
@@ -680,6 +716,7 @@ export class PdfEditor {
         currentPt: { x: point.x, y: point.y },
         additive: event.shiftKey,
         baseIds: new Set(this.selectedIds),
+        clickTextItem: !event.shiftKey ? this.hitText(point.x, point.y) : undefined,
         moved: false,
       };
     } else {
@@ -693,22 +730,10 @@ export class PdfEditor {
     }
   }
 
-  /** Edit-text tool: outline the line under the cursor. */
-  private onHover(event: PointerEvent) {
-    if (this.tool !== "edittext" || this.drag) return;
-    const point = this.clientToPage(event);
-    const page = this.doc.pages[point.pageIndex];
-    if (!page) return;
-    void this.ensureTextItems(page);
-    const item = (this.textItems.get(this.pageKey(page)) ?? []).find(
-      (t) => point.x >= t.x - 2 && point.y >= t.y - 2 && point.x <= t.x + t.width + 2 && point.y <= t.y + t.height + 2,
-    );
+  private showTextHover(overlay: HTMLElement, item: TextItem) {
     this.root.querySelectorAll(".text-hover").forEach((node) => {
-      if (!item || node.parentElement !== this.overlayNode(point.pageIndex)) node.remove();
+      if (node.parentElement !== overlay) node.remove();
     });
-    if (!item) return;
-    const overlay = this.overlayNode(point.pageIndex);
-    if (!overlay) return;
     const hover = overlay.querySelector<HTMLElement>(".text-hover") ?? document.createElement("div");
     hover.className = "text-hover";
     hover.style.left = `${item.x - 2}px`;
@@ -716,6 +741,75 @@ export class PdfEditor {
     hover.style.width = `${item.width + 4}px`;
     hover.style.height = `${item.height + 4}px`;
     if (!hover.parentElement) overlay.append(hover);
+  }
+
+  private showComponentHover(overlay: HTMLElement, comp: Component) {
+    this.root.querySelectorAll(".el-hover").forEach((node) => {
+      if (node.parentElement !== overlay) node.remove();
+    });
+    const hover = overlay.querySelector<HTMLElement>(".el-hover") ?? document.createElement("div");
+    hover.className = "el-hover";
+    hover.style.left = `${comp.x}px`;
+    hover.style.top = `${comp.y}px`;
+    hover.style.width = `${comp.width}px`;
+    hover.style.height = `${comp.height}px`;
+    if (!hover.parentElement) overlay.append(hover);
+  }
+
+  /** Outline the component or original PDF text line under the cursor. */
+  private onHover(event: PointerEvent) {
+    if (this.drag || this.editing) {
+      this.clearHoverState();
+      return;
+    }
+    if (this.tool !== "edittext" && this.tool !== "select") {
+      this.clearHoverState();
+      return;
+    }
+    const point = this.clientToPage(event);
+    const page = this.doc.pages[point.pageIndex];
+    const overlay = this.overlayNode(point.pageIndex);
+    if (!page || !overlay) {
+      this.clearHoverState();
+      return;
+    }
+    const viewport = this.el("viewport");
+
+    if (this.tool === "edittext") {
+      this.root.querySelectorAll(".el-hover").forEach((node) => node.remove());
+      void this.ensureTextItems(page);
+      const item = this.hitText(point.x, point.y, page);
+      if (!item) {
+        this.clearHoverState();
+        return;
+      }
+      viewport.dataset.hover = "text";
+      this.showTextHover(overlay, item);
+      return;
+    }
+
+    const comp = this.hit(point.x, point.y, page);
+    if (comp) {
+      this.root.querySelectorAll(".text-hover").forEach((node) => node.remove());
+      viewport.dataset.hover = "component";
+      if (this.selectedIds.size === 1 && this.selectedId === comp.id) {
+        this.root.querySelectorAll(".el-hover").forEach((node) => node.remove());
+      } else {
+        this.showComponentHover(overlay, comp);
+      }
+      return;
+    }
+
+    void this.ensureTextItems(page);
+    const textItem = this.hitText(point.x, point.y, page);
+    if (textItem) {
+      this.root.querySelectorAll(".el-hover").forEach((node) => node.remove());
+      viewport.dataset.hover = "text";
+      this.showTextHover(overlay, textItem);
+      return;
+    }
+
+    this.clearHoverState();
   }
 
   private eventToPageCoords(event: PointerEvent, pageIndex: number): Point {
@@ -838,6 +932,12 @@ export class PdfEditor {
       return;
     }
     if (drag.kind === "marquee") {
+      if (!drag.moved && !drag.additive && drag.clickTextItem) {
+        this.root.querySelectorAll(".marquee-box").forEach((node) => node.remove());
+        this.clearHoverState();
+        this.editExistingText(drag.clickTextItem);
+        return;
+      }
       if (!drag.moved && !drag.additive) this.selectSingle(null);
       this.renderOverlay();
       this.renderLayers();
@@ -930,6 +1030,41 @@ export class PdfEditor {
     pickImage = true,
   ) {
     const created = defaultComponent(type, 0, 0);
+    if (type === "text") {
+      const d = this.toolDefaults.text;
+      created.fontSize = d.fontSize;
+      created.fontWeight = d.fontWeight === "bold" ? 700 : 400;
+      created.color = d.color;
+      created.textAlign = d.textAlign;
+      created.opacity = d.opacity;
+      created.width = d.width;
+    } else if (type === "image") {
+      const d = this.toolDefaults.image;
+      created.objectFit = d.objectFit;
+      created.opacity = d.opacity;
+      created.width = d.width;
+      created.height = d.height;
+    } else if (type === "rect") {
+      const d = this.toolDefaults.rect;
+      created.background = d.fillEnabled ? d.fill : "transparent";
+      created.border = d.borderWidth > 0 ? `${d.borderWidth}px solid ${d.borderColor}` : "none";
+      created.borderRadius = d.borderRadius;
+      created.opacity = d.opacity;
+      created.width = d.width;
+      created.height = d.height;
+    } else if (type === "highlight") {
+      const d = this.toolDefaults.highlight;
+      created.background = d.fill;
+      created.opacity = d.opacity;
+      created.width = d.width;
+      created.height = d.height;
+    } else if (type === "whiteout") {
+      const d = this.toolDefaults.whiteout;
+      created.background = d.fill;
+      created.opacity = d.opacity;
+      created.width = d.width;
+      created.height = d.height;
+    }
     created.x = snap(x - created.width / 2, true);
     created.y = snap(y - created.height / 2, true);
     const page = this.current();
@@ -955,6 +1090,7 @@ export class PdfEditor {
   private editExistingText(item: TextItem) {
     const page = this.current();
     const pad = 1.5;
+    const d = this.toolDefaults.edittext;
     const text: Component = {
       ...defaultComponent("text", item.x, item.y),
       name: item.text.length > 28 ? `${item.text.slice(0, 27)}…` : item.text,
@@ -962,7 +1098,9 @@ export class PdfEditor {
       height: Math.max(item.height, item.fontSize * 1.2),
       text: item.text,
       fontSize: item.fontSize,
-      fontWeight: item.bold ? 700 : 400,
+      fontWeight: item.bold || d.fontWeight === "bold" ? 700 : 400,
+      color: d.color,
+      opacity: d.opacity,
       lineHeight: Math.min(1.6, Math.max(1, item.height / item.fontSize)),
       replaces: item.text,
     };
@@ -1498,6 +1636,68 @@ export class PdfEditor {
       }
       return;
     }
+    if (event.altKey && !event.ctrlKey && !event.metaKey) {
+      const trigger = (id: string, fallback: () => void, enabled = true) => {
+        const btn = this.optEl<HTMLButtonElement>(id);
+        if (btn) {
+          if (!btn.disabled) btn.click();
+        } else if (enabled) {
+          fallback();
+        }
+      };
+      switch (event.code) {
+        case "BracketLeft":
+          event.preventDefault();
+          trigger("page-rot-l", () => this.rotatePage(-90));
+          return;
+        case "BracketRight":
+          event.preventDefault();
+          trigger("page-rot-r", () => this.rotatePage(90));
+          return;
+        case "ArrowUp":
+          event.preventDefault();
+          trigger("page-up", () => this.movePage(-1), this.pageIndex > 0);
+          return;
+        case "ArrowDown":
+          event.preventDefault();
+          trigger("page-down", () => this.movePage(1), this.pageIndex < this.doc.pages.length - 1);
+          return;
+        case "KeyD":
+          event.preventDefault();
+          trigger("page-dup", () => this.duplicatePage());
+          return;
+        case "Backspace":
+        case "Delete":
+          if (!this.editing && this.selectedIds.size === 0 && !this.selectedId) {
+            event.preventDefault();
+            trigger("page-del", () => this.deletePage(), this.doc.pages.length > 1);
+          }
+          return;
+        case "KeyS":
+          event.preventDefault();
+          trigger(
+            "doc-split",
+            () => this.onAction?.({ kind: "split", afterPage: this.pageIndex + 1 }),
+            this.busyDocAction === null && this.pageIndex < this.doc.pages.length - 1,
+          );
+          return;
+        case "KeyM":
+          event.preventDefault();
+          trigger("doc-merge", () => this.onAction?.({ kind: "merge" }), this.busyDocAction === null);
+          return;
+        case "KeyK":
+          event.preventDefault();
+          trigger(
+            "doc-compress",
+            () => {
+              const level = this.optEl<HTMLSelectElement>("doc-compress-level")?.value as "light" | "medium" | "strong" | undefined;
+              this.onAction?.({ kind: "compress", level: level ?? "medium" });
+            },
+            this.busyDocAction === null,
+          );
+          return;
+      }
+    }
     if (meta && event.key.toLowerCase() === "z") {
       event.preventDefault();
       if (event.shiftKey) this.redo();
@@ -1683,13 +1883,14 @@ export class PdfEditor {
     this.root.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((button) => {
       button.classList.toggle("active", button.dataset.tool === this.tool);
     });
-    this.el("viewport").classList.toggle("edit-text", this.tool === "edittext");
+    const viewport = this.el("viewport");
+    viewport.dataset.tool = this.tool;
+    viewport.classList.toggle("edit-text", this.tool === "edittext");
   }
 
   private renderStatus() {
-    const page = this.current();
     this.el("status").textContent =
-      `${this.status} · ${Math.round(this.zoom * 100)}% · ${pageSizeLabel(page)} · ${this.pageIndex + 1}/${this.doc.pages.length}`;
+      `${this.status ? `${this.status} · ` : ""}${this.pageIndex + 1}/${this.doc.pages.length} · ${Math.round(this.zoom * 100)}%`;
   }
 
   private pageKey(page = this.current()): string {
@@ -2163,13 +2364,508 @@ export class PdfEditor {
     this.onExtractPages?.(pages);
   }
 
+  private renderToolDefaultsProps(props: HTMLElement) {
+    const tool = this.tool;
+    if (tool === "select") {
+      props.innerHTML = "";
+      return;
+    }
+
+    const titles: Record<Exclude<Tool, "select">, string> = {
+      pen: "Pen",
+      arrow: "Arrow",
+      rect: "Rectangle",
+      highlight: "Highlight",
+      whiteout: "Whiteout",
+      text: "Text",
+      edittext: "Edit Text",
+      image: "Image",
+      stamp: "Stamp",
+      sign: "Signature",
+    };
+
+    props.innerHTML = `<h2>${titles[tool]}</h2>`;
+
+    const append = (el: HTMLElement) => props.appendChild(el);
+
+    const makeHint = (text: string) => {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.textContent = text;
+      return p;
+    };
+
+    const syncSwatchUI = (row: HTMLElement, hex: string) => {
+      const norm = cssColorToHex(hex).toLowerCase();
+      row.querySelectorAll<HTMLButtonElement>(".ink").forEach((btn) => {
+        const active = (btn.dataset.color ?? "").toLowerCase() === norm;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-checked", String(active));
+        btn.style.boxShadow = active ? "" : "inset 0 0 0 1px var(--line-strong)";
+      });
+    };
+
+    const makeColorField = (
+      id: string,
+      label: string,
+      current: string,
+      swatches: readonly string[] | null,
+      onChange: (hex: string) => void,
+    ) => {
+      const field = document.createElement("div");
+      field.className = "field";
+      const lbl = document.createElement("label");
+      lbl.htmlFor = id;
+      lbl.textContent = label;
+      field.appendChild(lbl);
+
+      const input = document.createElement("input");
+      input.id = id;
+      input.type = "color";
+      input.value = cssColorToHex(current);
+
+      if (swatches && swatches.length > 0) {
+        const wrap = document.createElement("div");
+        wrap.style.display = "flex";
+        wrap.style.alignItems = "center";
+        wrap.style.gap = "6px";
+        wrap.style.flexWrap = "wrap";
+
+        const row = document.createElement("div");
+        row.className = "sig-inks";
+        row.setAttribute("role", "radiogroup");
+        row.setAttribute("aria-label", `${label} presets`);
+
+        for (const color of swatches) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ink";
+          btn.dataset.color = color;
+          btn.style.setProperty("--ink", color);
+          btn.title = color;
+          btn.setAttribute("aria-label", color);
+          btn.setAttribute("role", "radio");
+          btn.addEventListener("click", () => {
+            input.value = cssColorToHex(color);
+            syncSwatchUI(row, color);
+            onChange(color);
+          });
+          row.appendChild(btn);
+        }
+        syncSwatchUI(row, current);
+
+        input.style.width = "32px";
+        input.style.height = "26px";
+        input.style.flexShrink = "0";
+        input.addEventListener("input", () => {
+          syncSwatchUI(row, input.value);
+          onChange(input.value);
+        });
+
+        wrap.append(row, input);
+        field.appendChild(wrap);
+      } else {
+        input.addEventListener("input", () => onChange(input.value));
+        field.appendChild(input);
+      }
+
+      return { field, input };
+    };
+
+    const makeOpacityField = (current: number, onChange: (opacity: number) => void) => {
+      const pct = Math.round(clampNumber(current, 0.1, 1, 1) * 100);
+      const field = document.createElement("div");
+      field.className = "field";
+
+      const lbl = document.createElement("label");
+      lbl.htmlFor = "td-opacity";
+      lbl.style.display = "flex";
+      lbl.style.justifyContent = "space-between";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = "Opacity";
+      const valSpan = document.createElement("span");
+      valSpan.id = "td-opacity-val";
+      valSpan.textContent = `${pct}%`;
+      lbl.append(nameSpan, valSpan);
+
+      const input = document.createElement("input");
+      input.id = "td-opacity";
+      input.type = "range";
+      input.min = "10";
+      input.max = "100";
+      input.step = "1";
+      input.value = String(pct);
+      input.addEventListener("input", () => {
+        const nextPct = clampNumber(Number(input.value), 10, 100, 100);
+        valSpan.textContent = `${Math.round(nextPct)}%`;
+        onChange(nextPct / 100);
+      });
+
+      field.append(lbl, input);
+      return field;
+    };
+
+    const makeNumberField = (
+      id: string,
+      label: string,
+      value: number,
+      min: number,
+      max: number,
+      step: number,
+      onChange: (n: number) => void,
+    ) => {
+      const field = document.createElement("div");
+      field.className = "field";
+      const lbl = document.createElement("label");
+      lbl.htmlFor = id;
+      lbl.textContent = label;
+      const input = document.createElement("input");
+      input.id = id;
+      input.type = "number";
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+      input.value = String(Math.round(value * 10) / 10);
+      input.addEventListener("input", () => {
+        const raw = Number(input.value);
+        if (Number.isFinite(raw) && raw >= min && raw <= max) onChange(raw);
+      });
+      input.addEventListener("change", () => {
+        const next = clampNumber(Number(input.value), min, max, value);
+        input.value = String(Math.round(next * 10) / 10);
+        onChange(next);
+      });
+      field.append(lbl, input);
+      return field;
+    };
+
+    const makeSegmentedField = <T extends string>(
+      label: string,
+      options: Array<{ value: T; label: string }>,
+      current: T,
+      onChange: (val: T) => void,
+    ) => {
+      const field = document.createElement("div");
+      field.className = "field";
+      const lbl = document.createElement("label");
+      lbl.textContent = label;
+
+      const tabs = document.createElement("div");
+      tabs.className = "tabs";
+      tabs.style.display = "grid";
+      tabs.style.gridTemplateColumns = `repeat(${options.length}, minmax(0, 1fr))`;
+
+      const setActive = (val: T) => {
+        tabs.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn) => {
+          const active = btn.dataset.val === val;
+          btn.classList.toggle("active", active);
+          btn.setAttribute("aria-pressed", String(active));
+        });
+      };
+
+      for (const opt of options) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab";
+        btn.dataset.val = opt.value;
+        btn.textContent = opt.label;
+        btn.addEventListener("click", () => {
+          setActive(opt.value);
+          onChange(opt.value);
+        });
+        tabs.appendChild(btn);
+      }
+      setActive(current);
+
+      field.append(lbl, tabs);
+      return { field, setActive };
+    };
+
+    const makeGrid = (...children: HTMLElement[]) => {
+      const grid = document.createElement("div");
+      grid.className = "xywh";
+      grid.append(...children);
+      return grid;
+    };
+
+    const INK_SWATCHES = ["#111827", "#dc2626", "#2563eb", "#16a34a", "#d97706"] as const;
+    const HIGHLIGHT_SWATCHES = ["#fef08a", "#bbf7d0", "#bfdbfe", "#fbcfe8", "#fed7aa"] as const;
+    const STAMP_SWATCHES = ["#16a34a", "#dc2626", "#d97706", "#2563eb", "#111827"] as const;
+
+    if (tool === "pen") {
+      const d = this.toolDefaults.pen;
+      append(makeColorField("td-pen-color", "Color", d.color, INK_SWATCHES, (c) => (d.color = c)).field);
+      append(makeNumberField("td-pen-width", "Stroke width", d.strokeWidth, 1, 16, 0.5, (n) => (d.strokeWidth = n)));
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(makeHint("Drag on the page to draw freehand."));
+      return;
+    }
+
+    if (tool === "arrow") {
+      const d = this.toolDefaults.arrow;
+      append(makeColorField("td-arrow-color", "Color", d.color, INK_SWATCHES, (c) => (d.color = c)).field);
+      append(makeNumberField("td-arrow-width", "Stroke width", d.strokeWidth, 1, 16, 0.5, (n) => (d.strokeWidth = n)));
+      const checkField = document.createElement("div");
+      checkField.className = "field";
+      const checkLbl = document.createElement("label");
+      checkLbl.className = "modal-check";
+      checkLbl.style.marginTop = "0";
+      const checkbox = document.createElement("input");
+      checkbox.id = "td-arrow-head";
+      checkbox.type = "checkbox";
+      checkbox.checked = d.arrowhead;
+      checkbox.addEventListener("change", () => (d.arrowhead = checkbox.checked));
+      checkLbl.append(checkbox, document.createTextNode("Arrowhead"));
+      checkField.appendChild(checkLbl);
+      append(checkField);
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(makeHint("Drag on the page to draw an arrow."));
+      return;
+    }
+
+    if (tool === "rect") {
+      const d = this.toolDefaults.rect;
+      const fillColorHex = d.fill === "transparent" ? "#ffffff" : cssColorToHex(d.fill);
+      let fillInputRef: HTMLInputElement | null = null;
+      const fillToggle = makeSegmentedField<"transparent" | "filled">(
+        "Fill",
+        [
+          { value: "transparent", label: "Transparent" },
+          { value: "filled", label: "Filled" },
+        ],
+        d.fillEnabled ? "filled" : "transparent",
+        (val) => {
+          d.fillEnabled = val === "filled";
+          if (d.fillEnabled && d.fill === "transparent") {
+            d.fill = fillInputRef?.value || "#ffffff";
+          }
+        },
+      );
+      append(fillToggle.field);
+      const fillColor = makeColorField("td-rect-fill", "Fill color", fillColorHex, null, (c) => {
+        d.fill = c;
+        d.fillEnabled = true;
+        fillToggle.setActive("filled");
+      });
+      fillInputRef = fillColor.input;
+      append(fillColor.field);
+      append(makeColorField("td-rect-border-color", "Border color", d.borderColor, null, (c) => (d.borderColor = c)).field);
+      append(
+        makeGrid(
+          makeNumberField("td-rect-border-w", "Border width", d.borderWidth, 0, 12, 1, (n) => (d.borderWidth = n)),
+          makeNumberField("td-rect-radius", "Radius", d.borderRadius, 0, 32, 1, (n) => (d.borderRadius = n)),
+        ),
+      );
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(
+        makeGrid(
+          makeNumberField("td-rect-w", "Width", d.width, 12, 1200, 1, (n) => (d.width = n)),
+          makeNumberField("td-rect-h", "Height", d.height, 12, 1200, 1, (n) => (d.height = n)),
+        ),
+      );
+      return;
+    }
+
+    if (tool === "highlight") {
+      const d = this.toolDefaults.highlight;
+      append(makeColorField("td-hl-color", "Highlight color", d.fill, HIGHLIGHT_SWATCHES, (c) => (d.fill = c)).field);
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(
+        makeGrid(
+          makeNumberField("td-hl-w", "Width", d.width, 12, 1200, 1, (n) => (d.width = n)),
+          makeNumberField("td-hl-h", "Height", d.height, 8, 1200, 1, (n) => (d.height = n)),
+        ),
+      );
+      return;
+    }
+
+    if (tool === "whiteout") {
+      const d = this.toolDefaults.whiteout;
+      append(makeColorField("td-wo-fill", "Fill color", d.fill, null, (c) => (d.fill = c)).field);
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(
+        makeGrid(
+          makeNumberField("td-wo-w", "Width", d.width, 12, 1200, 1, (n) => (d.width = n)),
+          makeNumberField("td-wo-h", "Height", d.height, 8, 1200, 1, (n) => (d.height = n)),
+        ),
+      );
+      return;
+    }
+
+    if (tool === "text") {
+      const d = this.toolDefaults.text;
+      append(makeNumberField("td-text-size", "Font size", d.fontSize, 8, 72, 1, (n) => (d.fontSize = n)));
+      append(
+        makeSegmentedField<"normal" | "bold">(
+          "Weight",
+          [
+            { value: "normal", label: "Regular" },
+            { value: "bold", label: "Bold" },
+          ],
+          d.fontWeight,
+          (val) => (d.fontWeight = val),
+        ).field,
+      );
+      append(makeColorField("td-text-color", "Color", d.color, null, (c) => (d.color = c)).field);
+      append(
+        makeSegmentedField<"left" | "center" | "right">(
+          "Align",
+          [
+            { value: "left", label: "Left" },
+            { value: "center", label: "Center" },
+            { value: "right", label: "Right" },
+          ],
+          d.textAlign,
+          (val) => (d.textAlign = val),
+        ).field,
+      );
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(makeNumberField("td-text-w", "Width", d.width, 24, 1200, 1, (n) => (d.width = n)));
+      return;
+    }
+
+    if (tool === "edittext") {
+      const d = this.toolDefaults.edittext;
+      append(makeColorField("td-et-color", "Color", d.color, null, (c) => (d.color = c)).field);
+      append(
+        makeSegmentedField<"normal" | "bold">(
+          "Weight",
+          [
+            { value: "normal", label: "Regular" },
+            { value: "bold", label: "Bold" },
+          ],
+          d.fontWeight,
+          (val) => (d.fontWeight = val),
+        ).field,
+      );
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(makeHint("Click any text on the page to edit it."));
+      return;
+    }
+
+    if (tool === "image") {
+      const d = this.toolDefaults.image;
+      append(
+        makeSegmentedField<"contain" | "cover">(
+          "Object fit",
+          [
+            { value: "contain", label: "Contain" },
+            { value: "cover", label: "Cover" },
+          ],
+          d.objectFit,
+          (val) => (d.objectFit = val),
+        ).field,
+      );
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+      append(
+        makeGrid(
+          makeNumberField("td-img-w", "Width", d.width, 16, 1200, 1, (n) => (d.width = n)),
+          makeNumberField("td-img-h", "Height", d.height, 16, 1200, 1, (n) => (d.height = n)),
+        ),
+      );
+      const row = document.createElement("div");
+      row.className = "prop-row";
+      row.style.padding = "0 6px";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn primary";
+      btn.id = "td-choose-image";
+      btn.textContent = "Choose image…";
+      btn.addEventListener("click", () => {
+        const center = this.visiblePageCenter();
+        this.placeComponent("image", center.x, center.y, true);
+      });
+      row.appendChild(btn);
+      append(row);
+      return;
+    }
+
+    if (tool === "stamp") {
+      const d = this.toolDefaults.stamp;
+      const presets = ["APPROVED", "CONFIDENTIAL", "DRAFT", "REVIEWED", "URGENT", "FINAL"] as const;
+
+      const presetField = document.createElement("div");
+      presetField.className = "field";
+      const presetLbl = document.createElement("label");
+      presetLbl.textContent = "Preset";
+      const chipsGrid = document.createElement("div");
+      chipsGrid.style.display = "grid";
+      chipsGrid.style.gridTemplateColumns = "repeat(2, minmax(0, 1fr))";
+      chipsGrid.style.gap = "6px";
+
+      const syncPresetUI = (activePreset: string) => {
+        chipsGrid.querySelectorAll<HTMLButtonElement>(".stamp-chip").forEach((chip) => {
+          const active = chip.dataset.stamp === activePreset;
+          chip.classList.toggle("active", active);
+          chip.setAttribute("aria-pressed", String(active));
+          chip.style.borderColor = active ? "var(--accent)" : "";
+          chip.style.background = active ? "var(--accent-soft)" : "";
+        });
+      };
+
+      for (const preset of presets) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "stamp-chip";
+        chip.dataset.stamp = preset;
+        chip.textContent = preset;
+        chip.addEventListener("click", () => {
+          d.preset = preset;
+          syncPresetUI(preset);
+        });
+        chipsGrid.appendChild(chip);
+      }
+      syncPresetUI(d.preset);
+      presetField.append(presetLbl, chipsGrid);
+      append(presetField);
+
+      append(makeColorField("td-stamp-color", "Color", d.color, STAMP_SWATCHES, (c) => (d.color = c)).field);
+      append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
+
+      const row = document.createElement("div");
+      row.className = "prop-row";
+      row.style.padding = "0 6px";
+      const placeBtn = document.createElement("button");
+      placeBtn.type = "button";
+      placeBtn.className = "btn primary";
+      placeBtn.id = "td-place-stamp";
+      placeBtn.textContent = "Place on current page";
+      placeBtn.addEventListener("click", () => {
+        this.placeStampPreset(d.preset);
+      });
+      row.appendChild(placeBtn);
+      append(row);
+      append(makeHint("Choose a preset or click the page to place."));
+      return;
+    }
+
+    if (tool === "sign") {
+      append(makeHint("Click the page where your signature should go, or open the signature pad now."));
+      const row = document.createElement("div");
+      row.className = "prop-row";
+      row.style.padding = "0 6px";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn primary";
+      btn.id = "td-open-sign";
+      btn.textContent = "Draw or choose signature";
+      btn.addEventListener("click", () => {
+        const center = this.visiblePageCenter();
+        void this.placeSignature(center.x, center.y);
+      });
+      row.appendChild(btn);
+      append(row);
+    }
+  }
+
   private renderProps() {
     const props = this.el("props");
     const selectedList = this.selectedComponents();
     const selected = selectedList.length === 1 ? selectedList[0] : this.selected();
-    this.onSelectionChange?.(selected, this.pageIndex);
+    this.onSelectionChange?.(selected, this.pageIndex, this.tool);
     if (props.contains(document.activeElement) && document.activeElement?.matches("input, textarea, select")) {
       if (selected) this.syncPropValues(selected);
+      this.applyDocActionBusy();
       return;
     }
     if (selectedList.length > 1) {
@@ -2196,7 +2892,7 @@ export class PdfEditor {
             : ""
         }
         <div class="prop-row">
-          <button class="btn danger" id="multi-delete" type="button">Delete ${selectedList.length} selected</button>
+          <button class="btn danger" id="multi-delete" type="button"><span>Delete ${selectedList.length} selected</span><kbd class="btn-kbd">${IS_MAC ? "⌫" : "Del"}</kbd></button>
         </div>
       `;
       props.querySelector("#multi-align-l")?.addEventListener("click", () => this.alignSelected("left"));
@@ -2211,6 +2907,10 @@ export class PdfEditor {
       return;
     }
     if (!selected) {
+      if (this.tool !== "select") {
+        this.renderToolDefaultsProps(props);
+        return;
+      }
       const page = this.current();
       props.innerHTML = `
         <h2>Page ${this.pageIndex + 1}</h2>
@@ -2218,24 +2918,24 @@ export class PdfEditor {
         <div class="field"><label>Size</label><div class="readout">${pageSizeLabel(page)}${page.sourceIndex >= 0 ? "" : " · blank"}</div></div>
         ${page.sourceIndex < 0 ? `<div class="field"><label>Background</label><input id="page-bg" type="color" value="${cssColorToHex(page.background)}" /></div>` : ""}
         <div class="prop-row">
-          <button class="btn" id="page-rot-l" type="button" title="Rotate counter-clockwise">⟲ Rotate</button>
-          <button class="btn" id="page-rot-r" type="button" title="Rotate clockwise">Rotate ⟳</button>
+          <button class="btn" id="page-rot-l" type="button" title="Rotate counter-clockwise"><span>⟲ Rotate</span><kbd class="btn-kbd">${altLabel("[")}</kbd></button>
+          <button class="btn" id="page-rot-r" type="button" title="Rotate clockwise"><span>Rotate ⟳</span><kbd class="btn-kbd">${altLabel("]")}</kbd></button>
         </div>
         <div class="prop-row">
-          <button class="btn" id="page-up" type="button" ${this.pageIndex === 0 ? "disabled" : ""}>Move up</button>
-          <button class="btn" id="page-down" type="button" ${this.pageIndex === this.doc.pages.length - 1 ? "disabled" : ""}>Move down</button>
+          <button class="btn" id="page-up" type="button" ${this.pageIndex === 0 ? "disabled" : ""}><span>Move up</span><kbd class="btn-kbd">${altLabel("↑")}</kbd></button>
+          <button class="btn" id="page-down" type="button" ${this.pageIndex === this.doc.pages.length - 1 ? "disabled" : ""}><span>Move down</span><kbd class="btn-kbd">${altLabel("↓")}</kbd></button>
         </div>
         <div class="prop-row">
-          <button class="btn" id="page-dup" type="button">Duplicate</button>
-          <button class="btn danger" id="page-del" type="button" ${this.doc.pages.length <= 1 ? "disabled" : ""}>Delete page</button>
+          <button class="btn" id="page-dup" type="button"><span>Duplicate</span><kbd class="btn-kbd">${altLabel("D")}</kbd></button>
+          <button class="btn danger" id="page-del" type="button" ${this.doc.pages.length <= 1 ? "disabled" : ""}><span>Delete page</span><kbd class="btn-kbd">${altLabel(IS_MAC ? "⌫" : "Del")}</kbd></button>
         </div>
         <div class="field"><label>Document title</label><input id="doc-name" value="${escape(this.doc.title)}" /></div>
         <h2 class="props-sub">Document</h2>
         <div class="prop-row">
-          <button class="btn" id="doc-split" type="button" title="Two files: pages 1-${this.pageIndex + 1} and the rest" ${this.pageIndex >= this.doc.pages.length - 1 ? "disabled" : ""}>Split after this page</button>
+          <button class="btn" id="doc-split" type="button" title="Two files: pages 1-${this.pageIndex + 1} and the rest" ${this.pageIndex >= this.doc.pages.length - 1 ? "disabled" : ""}><span>Split after this page</span><kbd class="btn-kbd">${altLabel("S")}</kbd></button>
         </div>
         <div class="prop-row">
-          <button class="btn" id="doc-merge" type="button" title="Append the pages of another PDF">Merge PDF…</button>
+          <button class="btn" id="doc-merge" type="button" title="Append the pages of another PDF"><span>Merge PDF…</span><kbd class="btn-kbd">${altLabel("M")}</kbd></button>
         </div>
         <div class="prop-row">
           <select id="doc-compress-level" aria-label="Compression level">
@@ -2243,9 +2943,8 @@ export class PdfEditor {
             <option value="medium" selected>Medium</option>
             <option value="strong">Strong</option>
           </select>
-          <button class="btn" id="doc-compress" type="button" title="Smaller file: images are downsampled and re-encoded">Compress</button>
+          <button class="btn" id="doc-compress" type="button" title="Smaller file: images are downsampled and re-encoded"><span>Compress</span><kbd class="btn-kbd">${altLabel("K")}</kbd></button>
         </div>
-        <p class="empty-props">Add text, images, highlights, a whiteout or your <b>signature</b> (S) from the toolbar. Use <b>Edit text</b> (E) to click a line of the original and rewrite it. Click a layer to change it; double-click text to edit.</p>
       `;
       this.bindField("page-name", (value) => {
         this.current().name = value;
@@ -2275,6 +2974,7 @@ export class PdfEditor {
         const level = props.querySelector<HTMLSelectElement>("#doc-compress-level")?.value as "light" | "medium" | "strong" | undefined;
         this.onAction?.({ kind: "compress", level: level ?? "medium" });
       });
+      this.applyDocActionBusy();
       return;
     }
 
@@ -2422,6 +3122,57 @@ export class PdfEditor {
     props.querySelector("#prop-link-modal")?.addEventListener("click", () => {
       openLinkModal(selected.link, (link) => this.mutateSelected({ link }, link ? "Updated link" : "Removed link"));
     });
+    this.applyDocActionBusy();
+  }
+
+  private applyDocActionBusy() {
+    const props = this.optEl("props");
+    if (!props) return;
+    const busy = this.busyDocAction;
+    const defs: Array<{
+      kind: "split" | "merge" | "compress";
+      id: string;
+      idleLabel: string;
+      busyLabel: string;
+      baseDisabled: boolean;
+    }> = [
+      {
+        kind: "split",
+        id: "doc-split",
+        idleLabel: "Split after this page",
+        busyLabel: "Splitting…",
+        baseDisabled: this.pageIndex >= this.doc.pages.length - 1,
+      },
+      {
+        kind: "merge",
+        id: "doc-merge",
+        idleLabel: "Merge PDF…",
+        busyLabel: "Merging…",
+        baseDisabled: false,
+      },
+      {
+        kind: "compress",
+        id: "doc-compress",
+        idleLabel: "Compress",
+        busyLabel: "Compressing…",
+        baseDisabled: false,
+      },
+    ];
+    for (const def of defs) {
+      const btn = props.querySelector<HTMLButtonElement>(`#${def.id}`);
+      if (!btn) continue;
+      const isActive = busy === def.kind;
+      btn.disabled = busy !== null || def.baseDisabled;
+      if (isActive) btn.setAttribute("aria-busy", "true");
+      else btn.removeAttribute("aria-busy");
+      const label = btn.querySelector("span");
+      if (label) label.textContent = isActive ? def.busyLabel : def.idleLabel;
+      const kbd = btn.querySelector<HTMLElement>(".btn-kbd");
+      if (kbd) {
+        kbd.hidden = isActive;
+        kbd.style.display = isActive ? "none" : "";
+      }
+    }
   }
 
   private syncPropValues(selected: Component) {
@@ -2953,7 +3704,7 @@ export class PdfEditor {
     window.addEventListener("pointerdown", (event) => {
       if (!this.stampPickerOpen) return;
       const target = event.target as HTMLElement | null;
-      if (target && (picker?.contains(target) || stampBtn?.contains(target))) return;
+      if (target && (picker?.contains(target) || stampBtn?.contains(target) || this.optEl("props")?.contains(target))) return;
       this.closeStampPicker();
       if (this.tool === "stamp") this.setTool("select");
     });
@@ -3034,6 +3785,30 @@ export class PdfEditor {
         border: "2px solid #b45309",
         width: 120,
       },
+      REVIEWED: {
+        name: "Stamp: REVIEWED",
+        text: "REVIEWED",
+        color: "#2563eb",
+        background: "rgba(37, 99, 235, 0.08)",
+        border: "2px solid #2563eb",
+        width: 136,
+      },
+      URGENT: {
+        name: "Stamp: URGENT",
+        text: "URGENT",
+        color: "#dc2626",
+        background: "rgba(220, 38, 38, 0.08)",
+        border: "2px solid #dc2626",
+        width: 120,
+      },
+      FINAL: {
+        name: "Stamp: FINAL",
+        text: "FINAL",
+        color: "#15803d",
+        background: "rgba(21, 128, 61, 0.08)",
+        border: "2px solid #15803d",
+        width: 112,
+      },
       CHECK: {
         name: "Stamp: ✓ APPROVED",
         text: "✓ APPROVED",
@@ -3059,10 +3834,19 @@ export class PdfEditor {
         width: 136,
       },
     };
+    const presetKey = preset || this.toolDefaults.stamp.preset;
+    const presetStyle = styles[presetKey] ?? styles.APPROVED;
+    const customColor =
+      this.toolDefaults.stamp.color !== "#16a34a" || presetKey === this.toolDefaults.stamp.preset
+        ? this.toolDefaults.stamp.color
+        : (presetStyle.color ?? this.toolDefaults.stamp.color);
     const stamp = clampComponent(
       {
         ...base,
-        ...(styles[preset] ?? styles.APPROVED),
+        ...presetStyle,
+        color: customColor,
+        border: `2px solid ${customColor}`,
+        opacity: this.toolDefaults.stamp.opacity,
         role: "stamp",
         type: "text",
       },
@@ -3080,12 +3864,17 @@ export class PdfEditor {
 
   private startDraw(tool: "arrow" | "pen", pageIndex: number, x: number, y: number) {
     const page = this.doc.pages[pageIndex] ?? this.current();
+    const defaults = this.toolDefaults[tool];
     const comp: Component = {
       ...defaultComponent(tool, x, y),
       x,
       y,
       width: 12,
       height: 12,
+      color: defaults.color,
+      strokeWidth: defaults.strokeWidth,
+      opacity: defaults.opacity,
+      ...(tool === "arrow" ? { arrowhead: this.toolDefaults.arrow.arrowhead } : {}),
       points: tool === "arrow" ? [{ x: 0, y: 0 }, { x: 0, y: 0 }] : [{ x: 0, y: 0 }],
     };
     page.components.push(comp);
@@ -3115,14 +3904,15 @@ export class PdfEditor {
     const x = Math.max(0, Math.min(minX, page.width - width));
     const y = Math.max(0, Math.min(minY, page.height - height));
     const localPoints = pts.map((p) => ({ x: p.x - x, y: p.y - y }));
+    const comp = page.components[index]!;
     const updated: Component = {
-      ...page.components[index]!,
+      ...comp,
       x,
       y,
       width,
       height,
       points: localPoints,
-      arrowhead: drag.tool === "arrow",
+      arrowhead: drag.tool === "arrow" ? comp.arrowhead !== false : false,
     };
     page.components[index] = updated;
     const node = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
@@ -3149,7 +3939,7 @@ export class PdfEditor {
             y,
             width: w,
             height: h,
-            arrowhead: true,
+            arrowhead: comp.arrowhead !== false,
             points: [{ x: 0, y: h }, { x: w, y: 0 }],
           },
           page,
