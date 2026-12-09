@@ -1,9 +1,9 @@
 import type { Font, Schema, Template } from "@pdfme/common";
-import { barcodes, ellipse, image, line, rectangle, text } from "@pdfme/schemas";
+import { barcodes, checkbox, date, ellipse, image, line, radioGroup, rectangle, svg, table, text, time } from "@pdfme/schemas";
 import { Designer } from "@pdfme/ui";
 import { canonical, describeAssetChanges } from "./asset-context.ts";
 import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type ContextMenuItem } from "./context-menu.ts";
-import type { AssetDoc, AssetPage, Block } from "./asset/types.ts";
+import type { AssetDoc, AssetPage, Block, BlockAlignment, DistributeAxis, LinearBarcodeType } from "./asset/types.ts";
 import { toPngDataUrl } from "./pdf-render.ts";
 
 /** What the editor needs from the page around it (MCP host or standalone). */
@@ -25,6 +25,9 @@ interface FontInfo {
 const SAVE_DELAY_MS = 800;
 const RETRY_DELAY_MS = 3000;
 const GONE_MESSAGE = "This asset is no longer on the server. Download is unavailable; re-open the asset.";
+const MAX_SVG_BYTES = 5 * 1024 * 1024;
+const SVG_START_RE = /^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg(?:\s|>|\/)/i;
+const SVG_SCRIPT_RE = /<script\b/i;
 
 /** The server's `{ error }` text, or the status text when the body is not JSON (e.g. a proxy's 413 page). */
 async function errorText(response: Response): Promise<string> {
@@ -102,6 +105,132 @@ function imageSize(dataUrl: string): Promise<{ width: number; height: number }> 
   });
 }
 
+function validateBrowserLinkUrl(raw: string): { ok: true; link: string } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, link: "" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, message: `Link "${trimmed}" must be a valid http:, https:, or mailto: URL.` };
+  }
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    if (!parsed.hostname) {
+      return { ok: false, message: `Link "${trimmed}" must include a hostname.` };
+    }
+    return { ok: true, link: trimmed };
+  }
+  if (parsed.protocol === "mailto:") {
+    if (!parsed.pathname.trim()) {
+      return { ok: false, message: `mailto link "${trimmed}" must include a recipient address.` };
+    }
+    return { ok: true, link: trimmed };
+  }
+  return {
+    ok: false,
+    message: `Link protocol "${parsed.protocol}" is not allowed (use http:, https:, or mailto:).`,
+  };
+}
+
+function validateBrowserSvg(
+  raw: string,
+): { ok: true; content: string; width: number; height: number } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, message: "SVG content must not be empty." };
+  }
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_SVG_BYTES) {
+    return { ok: false, message: "SVG content exceeds maximum size of 5 MB." };
+  }
+  if (!SVG_START_RE.test(trimmed)) {
+    return { ok: false, message: "SVG content must start with an <svg> root element." };
+  }
+  if (!trimmed.toLowerCase().includes("</svg>") && !/<svg\b[^>]*\/>/i.test(trimmed)) {
+    return { ok: false, message: "SVG content must include a closing </svg> tag." };
+  }
+  if (SVG_SCRIPT_RE.test(trimmed)) {
+    return { ok: false, message: "SVG content must not contain <script> tags." };
+  }
+  const doc = new DOMParser().parseFromString(trimmed, "image/svg+xml");
+  if (doc.querySelector("parsererror")) {
+    return { ok: false, message: "Invalid SVG XML markup." };
+  }
+  const rootEl = doc.documentElement;
+  if (!rootEl || rootEl.localName.toLowerCase() !== "svg") {
+    return { ok: false, message: "SVG content must have an <svg> root element." };
+  }
+  if (rootEl.querySelector("script")) {
+    return { ok: false, message: "SVG content must not contain <script> tags." };
+  }
+  const elements = [rootEl, ...Array.from(rootEl.querySelectorAll("*"))];
+  for (const el of elements) {
+    for (const attr of Array.from(el.attributes)) {
+      const attrName = attr.name.toLowerCase();
+      const attrVal = attr.value.trim().toLowerCase();
+      if (attrName.startsWith("on")) {
+        return { ok: false, message: `SVG content must not contain event handler attribute "${attr.name}".` };
+      }
+      if ((attrName === "href" || attrName === "xlink:href" || attrName === "src") && attrVal.startsWith("javascript:")) {
+        return { ok: false, message: "SVG content must not contain javascript: URLs." };
+      }
+    }
+  }
+  const width = 40;
+  let height = 40;
+  const viewBox = rootEl.getAttribute("viewBox");
+  if (viewBox) {
+    const parts = viewBox
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
+    if (parts.length === 4 && parts.every((n) => Number.isFinite(n)) && parts[2]! > 0 && parts[3]! > 0) {
+      height = Math.max(10, Math.min(120, roundMm((width * parts[3]!) / parts[2]!)));
+    }
+  }
+  return { ok: true, content: trimmed, width, height };
+}
+
+function blockKindLabel(type: Block["type"]): string {
+  switch (type) {
+    case "text":
+      return "Text";
+    case "image":
+      return "Image";
+    case "table":
+      return "Table";
+    case "svg":
+      return "SVG";
+    case "rectangle":
+      return "Rectangle";
+    case "ellipse":
+      return "Ellipse";
+    case "line":
+      return "Line";
+    case "checkbox":
+      return "Checkbox";
+    case "radioGroup":
+      return "Radio button";
+    case "date":
+      return "Date";
+    case "time":
+      return "Time";
+    case "qrcode":
+      return "QR code";
+    case "code128":
+      return "Code 128";
+    case "ean13":
+      return "EAN-13";
+    case "code39":
+      return "Code 39";
+    case "upca":
+      return "UPC-A";
+    case "pdf417":
+      return "PDF417";
+  }
+}
+
 /**
  * Design mode: pdfme's Designer on the blocks of an asset document. The
  * server owns the document (version + blocks); this class keeps the Designer
@@ -118,6 +247,7 @@ export class AssetEditor {
   private version = 0;
   private background = new Uint8Array();
   private fallbackKey = "";
+  private fontKeys = new Set<string>();
   /** Pages as the designer holds them now. */
   private local: AssetPage[] = [];
   /** Canonical JSON of the pages the server has (what we loaded or last sent). */
@@ -126,6 +256,8 @@ export class AssetEditor {
   private baseline: AssetPage[] = [];
   /** Block names the server has, so a rename never touches them. */
   private savedNames = new Set<string>();
+  /** Block links keyed by block name, preserved across pdfme template round-trips. */
+  private linkByBlockName = new Map<string, string>();
   private history: string[] = [];
   private cursor = -1;
   /** True while we push a template into the Designer ourselves (it echoes into onChangeTemplate). */
@@ -145,11 +277,14 @@ export class AssetEditor {
   private readonly stage: HTMLElement;
   private readonly statusEl: HTMLElement;
   private readonly sizeObserver: ResizeObserver;
+  private zoomObserver: MutationObserver | undefined;
   private sidebarOpen = false;
   private rightSidebarWidth = 360;
   private lastStageWidth = 0;
   private clipboard: Block | null = null;
   private pendingImagePosition: { x: number; y: number; pageIndex: number } | undefined;
+  private pendingSvgPosition: { x: number; y: number; pageIndex: number } | undefined;
+  private editingLinkTarget: { pageIndex: number; name: string } | undefined;
   private selectToken = 0;
   private currentPage = 0;
   private pageMutating = false;
@@ -178,8 +313,16 @@ export class AssetEditor {
     this.optEl("design-page-up")?.addEventListener("click", () => void this.movePage(-1));
     this.optEl("design-page-down")?.addEventListener("click", () => void this.movePage(1));
     this.optEl("design-snap-grid")?.addEventListener("click", () => this.toggleSnapToGrid());
+
+    this.setupInsertMenu();
+    this.setupZoomControls();
+    this.setupSvgModal();
+    this.setupLinkModal();
+
     this.syncPageControls();
     this.syncSnapButton();
+    this.syncZoomControls();
+
     this.stage.addEventListener("contextmenu", (event) => this.onContextMenu(event));
     this.el<HTMLInputElement>("design-image-file").addEventListener("change", (event) => {
       const input = event.target as HTMLInputElement;
@@ -195,6 +338,7 @@ export class AssetEditor {
     // its history knows nothing about the assistant's edits (one undo would
     // throw them away with the user's). Ours covers both.
     window.addEventListener("keydown", (event) => this.onKey(event), true);
+    window.addEventListener("paste", (event) => this.onPaste(event));
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) void this.checkVersion();
     });
@@ -235,7 +379,16 @@ export class AssetEditor {
 
   private teardown() {
     closeContextMenu();
+    this.closeInsertMenu();
+    this.closeSvgModal();
+    this.closeLinkModal();
+    this.zoomObserver?.disconnect();
+    this.zoomObserver = undefined;
+    this.fontKeys.clear();
+    this.linkByBlockName.clear();
     this.pendingImagePosition = undefined;
+    this.pendingSvgPosition = undefined;
+    this.editingLinkTarget = undefined;
     this.selectToken++;
     this.currentPage = 0;
     this.pageMutating = false;
@@ -246,6 +399,7 @@ export class AssetEditor {
     this.designer = undefined;
     this.docId = undefined;
     this.syncPageControls();
+    this.syncZoomControls();
   }
 
   private el<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -285,6 +439,7 @@ export class AssetEditor {
       const { doc } = (await docResponse.json()) as { doc: AssetDoc };
       this.background = new Uint8Array(await backgroundResponse.arrayBuffer());
       this.fallbackKey = fonts.fallbackKey;
+      this.fontKeys = new Set(Object.keys(fonts.fonts));
       this.el("design-title").textContent = doc.title;
       this.history = [];
       this.cursor = -1;
@@ -299,7 +454,25 @@ export class AssetEditor {
       this.designer = new Designer({
         domContainer: this.stage,
         template: this.template(doc.pages),
-        plugins: { Text: text, Image: image, Rectangle: rectangle, Ellipse: ellipse, Line: line, QRCode: barcodes.qrcode },
+        plugins: {
+          Text: text,
+          Image: image,
+          Table: table,
+          SVG: svg,
+          Rectangle: rectangle,
+          Ellipse: ellipse,
+          Line: line,
+          Checkbox: checkbox,
+          RadioGroup: radioGroup,
+          Date: date,
+          Time: time,
+          QRCode: barcodes.qrcode,
+          Code128: barcodes.code128,
+          EAN13: barcodes.ean13,
+          Code39: barcodes.code39,
+          UPCA: barcodes.upca,
+          PDF417: barcodes.pdf417,
+        },
         options: {
           font: fonts.fonts,
           lang: "en",
@@ -315,18 +488,102 @@ export class AssetEditor {
         this.currentPage = currentPage;
         this.syncPageControls();
       });
+      this.zoomObserver?.disconnect();
+      this.zoomObserver = new MutationObserver(() => this.syncZoomControls());
+      this.zoomObserver.observe(this.stage, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["disabled"],
+      });
       this.syncPageControls();
+      this.syncZoomControls();
       this.poll = window.setInterval(() => void this.checkVersion(), POLL_MS);
       this.setStatus("Saved");
     } catch (error) {
+      this.fontKeys.clear();
+      this.linkByBlockName.clear();
       this.docId = undefined;
       this.setStatus(error instanceof Error ? error.message : "Could not open the asset");
       throw error;
     }
   }
 
+  private isKnownFont(name: unknown): name is string {
+    return typeof name === "string" && name.length > 0 && (this.fontKeys.size === 0 || this.fontKeys.has(name));
+  }
+
+  private sanitizeBlockFonts(block: Record<string, unknown>) {
+    if (!this.fallbackKey) return;
+    if (block.type === "text" || block.type === "date" || block.type === "time") {
+      if (!this.isKnownFont(block.fontName)) {
+        block.fontName = this.fallbackKey;
+      }
+    } else if (block.type === "table") {
+      if (block.headStyles && typeof block.headStyles === "object" && !Array.isArray(block.headStyles)) {
+        const headStyles = { ...(block.headStyles as Record<string, unknown>) };
+        if (!this.isKnownFont(headStyles.fontName)) {
+          headStyles.fontName = this.fallbackKey;
+        }
+        block.headStyles = headStyles;
+      }
+      if (block.bodyStyles && typeof block.bodyStyles === "object" && !Array.isArray(block.bodyStyles)) {
+        const bodyStyles = { ...(block.bodyStyles as Record<string, unknown>) };
+        if (!this.isKnownFont(bodyStyles.fontName)) {
+          bodyStyles.fontName = this.fallbackKey;
+        }
+        block.bodyStyles = bodyStyles;
+      }
+    }
+  }
+
+  private syncLinksFromPages(pages: AssetPage[]) {
+    this.linkByBlockName.clear();
+    for (const page of pages) {
+      for (const block of page.blocks) {
+        if (typeof block.link === "string" && block.link.trim()) {
+          this.linkByBlockName.set(block.name, block.link.trim());
+        }
+      }
+    }
+  }
+
+  private blockToSchema(block: Block): Schema {
+    const schema: Record<string, unknown> = {
+      ...block,
+      position: { x: block.position.x, y: block.position.y },
+    };
+    delete schema.link;
+    this.sanitizeBlockFonts(schema);
+    return schema as unknown as Schema;
+  }
+
+  private schemaToBlock(raw: Schema): Block {
+    const block: Record<string, unknown> = {
+      ...raw,
+      position: { x: raw.position.x, y: raw.position.y },
+    };
+    delete block.id;
+    if (block.type === "rectangle" || block.type === "ellipse" || block.type === "line") {
+      delete block.content;
+    }
+    this.sanitizeBlockFonts(block);
+    const rawLink = (raw as Record<string, unknown>).link;
+    if (typeof rawLink === "string" && rawLink.trim()) {
+      block.link = rawLink.trim();
+    } else if (typeof block.name === "string") {
+      const savedLink = this.linkByBlockName.get(block.name);
+      if (savedLink) block.link = savedLink;
+      else delete block.link;
+    } else {
+      delete block.link;
+    }
+    return block as Block;
+  }
+
   private template(pages: AssetPage[]): Template {
-    return { basePdf: this.background, schemas: pages.map((page) => page.blocks.map(blockToSchema)) } as Template;
+    return { basePdf: this.background, schemas: pages.map((page) => page.blocks.map((block) => this.blockToSchema(block))) } as Template;
   }
 
   private pagesOf(template: Template): AssetPage[] {
@@ -334,7 +591,7 @@ export class AssetEditor {
     return this.local.map((page, index) => ({
       width: page.width,
       height: page.height,
-      blocks: (template.schemas[index] ?? []).map(schemaToBlock),
+      blocks: (template.schemas[index] ?? []).map((schema) => this.schemaToBlock(schema)),
     }));
   }
 
@@ -343,6 +600,7 @@ export class AssetEditor {
     this.blocked = undefined;
     this.version = doc.version;
     this.local = doc.pages;
+    this.syncLinksFromPages(doc.pages);
     this.serverJson = canonical(doc.pages);
     this.baseline = structuredClone(doc.pages);
     this.savedNames = namesOf(doc.pages);
@@ -415,6 +673,7 @@ export class AssetEditor {
     if (!this.designer || next < 0 || next >= this.history.length) return;
     this.cursor = next;
     this.local = JSON.parse(this.history[next]!) as AssetPage[];
+    this.syncLinksFromPages(this.local);
     this.show(this.local);
     this.syncHistoryButtons();
     this.changed();
@@ -422,13 +681,41 @@ export class AssetEditor {
 
   private onKey(event: KeyboardEvent) {
     if (!this.designer || this.root.hidden) return;
+    if (event.key === "Escape") {
+      const svgModal = this.optEl("design-svg-modal");
+      if (svgModal && !svgModal.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeSvgModal();
+        return;
+      }
+      const linkModal = this.optEl("design-link-modal");
+      if (linkModal && !linkModal.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeLinkModal();
+        return;
+      }
+      const insertMenu = this.optEl("design-insert-menu");
+      if (insertMenu && !insertMenu.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeInsertMenu(true);
+        return;
+      }
+    }
+    if (this.isModalOpen()) return;
     if (isTextInputTarget(event.target) || isTextInputTarget(document.activeElement)) return;
     if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "Delete" || event.key === "Backspace")) {
-      const sel = this.selectedBlock();
-      if (!sel) return;
+      const selected = this.selectedBlocks();
+      if (selected.length === 0) return;
       event.preventDefault();
       event.stopPropagation();
-      this.deleteBlock(sel.pageIndex, sel.block.name);
+      if (selected.length > 1) {
+        this.deleteSelectedBlocks();
+      } else {
+        this.deleteBlock(selected[0]!.pageIndex, selected[0]!.block.name);
+      }
       return;
     }
     if (!(event.ctrlKey || event.metaKey)) return;
@@ -459,11 +746,15 @@ export class AssetEditor {
       return;
     }
     if (key === "d") {
-      const sel = this.selectedBlock();
-      if (!sel) return;
+      const selected = this.selectedBlocks();
+      if (selected.length === 0) return;
       event.preventDefault();
       event.stopPropagation();
-      this.duplicateBlock(sel.pageIndex, sel.block.name);
+      if (selected.length > 1) {
+        this.duplicateSelectedBlocks();
+      } else {
+        this.duplicateBlock(selected[0]!.pageIndex, selected[0]!.block.name);
+      }
       return;
     }
     if (key === "v") {
@@ -472,6 +763,26 @@ export class AssetEditor {
       event.stopPropagation();
       this.pasteBlock();
     }
+  }
+
+  private onPaste(event: ClipboardEvent) {
+    if (!this.designer || this.root.hidden || this.isModalOpen()) return;
+    if (isTextInputTarget(event.target) || isTextInputTarget(document.activeElement)) return;
+    const items = Array.from(event.clipboardData?.items ?? []);
+    let file: File | null = null;
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        file = item.getAsFile();
+        if (file) break;
+      }
+    }
+    if (!file) {
+      file = Array.from(event.clipboardData?.files ?? []).find((f) => f.type.startsWith("image/")) ?? null;
+    }
+    if (!file) return;
+    event.preventDefault();
+    this.pendingImagePosition = undefined;
+    void this.addImage(file).catch((error) => this.setStatus(error instanceof Error ? error.message : "Could not paste the image"));
   }
 
   // ---- user edits -> server ----
@@ -490,6 +801,7 @@ export class AssetEditor {
         const prevSelected = this.designer?.getSelectedSchemas() ?? [];
         nextPages = snappedPages;
         this.local = nextPages;
+        this.syncLinksFromPages(nextPages);
         this.show(nextPages);
         if (prevSelected.length > 0) {
           this.selectAfterUpdate(prevSelected.map((s) => ({ name: s.name, pageIndex: s.pageIndex })));
@@ -497,6 +809,7 @@ export class AssetEditor {
       }
     }
     this.local = nextPages;
+    this.syncLinksFromPages(this.local);
     if (canonical(this.local) === this.serverJson) return;
     this.record();
     this.changed();
@@ -589,6 +902,7 @@ export class AssetEditor {
     // A duplicate was renamed in what we saved; show that, unless the user kept editing meanwhile.
     if (renamed && canonical(this.local) === localAtSend) {
       this.local = pages;
+      this.syncLinksFromPages(pages);
       this.record();
       this.show(pages);
     }
@@ -682,10 +996,315 @@ export class AssetEditor {
     this.take(doc);
   }
 
+  // ---- insert popover, SVG modal, link modal, zoom controls ----
+
+  private setupInsertMenu() {
+    const btn = this.optEl<HTMLButtonElement>("design-insert-btn");
+    const menu = this.optEl("design-insert-menu");
+    if (!btn || !menu) return;
+
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!this.designer) return;
+      if (menu.hidden) {
+        this.openInsertMenu();
+      } else {
+        this.closeInsertMenu();
+      }
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>(".design-insert-item[data-insert]").forEach((item) => {
+      item.addEventListener("click", () => {
+        const type = item.dataset.insert as Block["type"] | undefined;
+        this.closeInsertMenu();
+        if (type) this.insertBlockByType(type);
+      });
+    });
+
+    window.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (menu.hidden) return;
+        const target = event.target as Node | null;
+        if (target && (menu.contains(target) || btn.contains(target))) return;
+        this.closeInsertMenu();
+      },
+      true,
+    );
+    window.addEventListener("resize", () => {
+      if (!menu.hidden) this.closeInsertMenu();
+    });
+    window.addEventListener("blur", () => {
+      if (!menu.hidden) this.closeInsertMenu();
+    });
+  }
+
+  private openInsertMenu() {
+    const btn = this.optEl<HTMLButtonElement>("design-insert-btn");
+    const menu = this.optEl("design-insert-menu");
+    if (!btn || !menu || !this.designer) return;
+    closeContextMenu();
+    menu.hidden = false;
+    btn.setAttribute("aria-expanded", "true");
+
+    const margin = 8;
+    const btnRect = btn.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    let left = Math.min(btnRect.left, window.innerWidth - menuRect.width - margin);
+    left = Math.max(margin, left);
+    let top = btnRect.bottom + 6;
+    if (top + menuRect.height > window.innerHeight - margin) {
+      top = Math.max(margin, btnRect.top - menuRect.height - 6);
+    }
+    top = Math.max(margin, Math.min(top, window.innerHeight - menuRect.height - margin));
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  private closeInsertMenu(restoreFocus = false) {
+    const btn = this.optEl<HTMLButtonElement>("design-insert-btn");
+    const menu = this.optEl("design-insert-menu");
+    if (menu) menu.hidden = true;
+    if (btn) {
+      btn.setAttribute("aria-expanded", "false");
+      if (restoreFocus) btn.focus();
+    }
+  }
+
+  private setupZoomControls() {
+    this.optEl("design-zoom-out")?.addEventListener("click", () => {
+      this.stage.querySelector<HTMLButtonElement>(".pdfme-ui-zoom-out")?.click();
+    });
+    this.optEl("design-zoom-in")?.addEventListener("click", () => {
+      this.stage.querySelector<HTMLButtonElement>(".pdfme-ui-zoom-in")?.click();
+    });
+    this.optEl("design-zoom-fit")?.addEventListener("click", () => {
+      this.stage.querySelector<HTMLButtonElement>(".pdfme-ui-fit-width")?.click();
+    });
+    this.optEl("design-zoom-reset")?.addEventListener("click", () => {
+      if (!this.designer) return;
+      this.designer.updateOptions({ zoomLevel: 1.0001 });
+      window.requestAnimationFrame(() => this.designer?.updateOptions({ zoomLevel: 1 }));
+    });
+  }
+
+  private syncZoomControls() {
+    const zoomOutBtn = this.optEl<HTMLButtonElement>("design-zoom-out");
+    const zoomResetBtn = this.optEl<HTMLButtonElement>("design-zoom-reset");
+    const zoomInBtn = this.optEl<HTMLButtonElement>("design-zoom-in");
+    const zoomFitBtn = this.optEl<HTMLButtonElement>("design-zoom-fit");
+    if (!zoomOutBtn || !zoomResetBtn || !zoomInBtn || !zoomFitBtn) return;
+
+    const pdfmeOut = this.stage.querySelector<HTMLButtonElement>(".pdfme-ui-zoom-out");
+    const pdfmeIn = this.stage.querySelector<HTMLButtonElement>(".pdfme-ui-zoom-in");
+    const pdfmeFit = this.stage.querySelector<HTMLButtonElement>(".pdfme-ui-fit-width");
+
+    if (!this.designer || !pdfmeOut) {
+      zoomResetBtn.textContent = "100%";
+      zoomOutBtn.disabled = true;
+      zoomResetBtn.disabled = true;
+      zoomInBtn.disabled = true;
+      zoomFitBtn.disabled = true;
+      return;
+    }
+
+    const label = pdfmeOut.nextElementSibling?.textContent?.trim();
+    zoomResetBtn.textContent = label && /^\d+%$/.test(label) ? label : "100%";
+    zoomOutBtn.disabled = pdfmeOut.disabled;
+    zoomInBtn.disabled = pdfmeIn ? pdfmeIn.disabled : false;
+    zoomResetBtn.disabled = false;
+    zoomFitBtn.disabled = pdfmeFit ? pdfmeFit.disabled : false;
+  }
+
+  private setupSvgModal() {
+    const modal = this.optEl("design-svg-modal");
+    const closeBtn = this.optEl("design-svg-close");
+    const uploadBtn = this.optEl("design-svg-upload");
+    const fileInput = this.optEl<HTMLInputElement>("design-svg-file");
+    const textarea = this.optEl<HTMLTextAreaElement>("design-svg-input");
+    const errorEl = this.optEl("design-svg-error");
+    const cancelBtn = this.optEl("design-svg-cancel");
+    const submitBtn = this.optEl("design-svg-submit");
+    if (!modal || !textarea || !errorEl || !submitBtn) return;
+
+    const showErr = (msg: string) => {
+      errorEl.textContent = msg;
+      errorEl.hidden = false;
+    };
+
+    uploadBtn?.addEventListener("click", () => fileInput?.click());
+    fileInput?.addEventListener("change", () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = "";
+      if (!file) return;
+      if (file.size > MAX_SVG_BYTES) {
+        showErr("SVG file exceeds maximum size of 5 MB.");
+        return;
+      }
+      void file.text().then(
+        (raw) => {
+          textarea.value = raw;
+          errorEl.hidden = true;
+          errorEl.textContent = "";
+        },
+        () => showErr("Could not read the SVG file."),
+      );
+    });
+
+    closeBtn?.addEventListener("click", () => this.closeSvgModal());
+    cancelBtn?.addEventListener("click", () => this.closeSvgModal());
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal) this.closeSvgModal();
+    });
+    submitBtn.addEventListener("click", () => {
+      const checked = validateBrowserSvg(textarea.value);
+      if (!checked.ok) {
+        showErr(checked.message);
+        return;
+      }
+      const at = this.pendingSvgPosition;
+      this.closeSvgModal();
+      this.addSvg(checked.content, checked.width, checked.height, at);
+    });
+  }
+
+  private openSvgModal(at?: { x: number; y: number; pageIndex: number }) {
+    const modal = this.optEl("design-svg-modal");
+    const textarea = this.optEl<HTMLTextAreaElement>("design-svg-input");
+    const errorEl = this.optEl("design-svg-error");
+    if (!modal || !textarea || !errorEl || !this.designer) return;
+    closeContextMenu();
+    this.closeInsertMenu();
+    this.pendingSvgPosition = at;
+    textarea.value = "";
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+    modal.hidden = false;
+    textarea.focus();
+  }
+
+  private closeSvgModal() {
+    const modal = this.optEl("design-svg-modal");
+    const errorEl = this.optEl("design-svg-error");
+    if (modal) modal.hidden = true;
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.hidden = true;
+    }
+    this.pendingSvgPosition = undefined;
+  }
+
+  private setupLinkModal() {
+    const modal = this.optEl("design-link-modal");
+    const closeBtn = this.optEl("design-link-close");
+    const input = this.optEl<HTMLInputElement>("design-link-input");
+    const errorEl = this.optEl("design-link-error");
+    const clearBtn = this.optEl<HTMLButtonElement>("design-link-clear");
+    const cancelBtn = this.optEl("design-link-cancel");
+    const submitBtn = this.optEl("design-link-submit");
+    if (!modal || !input || !errorEl || !submitBtn) return;
+
+    const submit = () => {
+      const target = this.editingLinkTarget;
+      if (!target) return;
+      const checked = validateBrowserLinkUrl(input.value);
+      if (!checked.ok) {
+        errorEl.textContent = checked.message;
+        errorEl.hidden = false;
+        return;
+      }
+      this.closeLinkModal();
+      this.setBlockLink(target.pageIndex, target.name, checked.link);
+    };
+
+    submitBtn.addEventListener("click", submit);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
+    });
+    clearBtn?.addEventListener("click", () => {
+      const target = this.editingLinkTarget;
+      if (!target) return;
+      this.closeLinkModal();
+      this.setBlockLink(target.pageIndex, target.name, "");
+    });
+    closeBtn?.addEventListener("click", () => this.closeLinkModal());
+    cancelBtn?.addEventListener("click", () => this.closeLinkModal());
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal) this.closeLinkModal();
+    });
+  }
+
+  private openLinkModal(pageIndex: number, name: string) {
+    const modal = this.optEl("design-link-modal");
+    const input = this.optEl<HTMLInputElement>("design-link-input");
+    const errorEl = this.optEl("design-link-error");
+    const clearBtn = this.optEl<HTMLButtonElement>("design-link-clear");
+    if (!modal || !input || !errorEl || !this.designer) return;
+    closeContextMenu();
+    this.closeInsertMenu();
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const block = pages[pageIndex]?.blocks.find((item) => item.name === name);
+    const existing =
+      block && typeof block.link === "string" && block.link.trim()
+        ? block.link.trim()
+        : (this.linkByBlockName.get(name) ?? "");
+    this.editingLinkTarget = { pageIndex, name };
+    input.value = existing;
+    if (clearBtn) clearBtn.hidden = !existing;
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+    modal.hidden = false;
+    input.focus();
+    input.select();
+  }
+
+  private closeLinkModal() {
+    const modal = this.optEl("design-link-modal");
+    const errorEl = this.optEl("design-link-error");
+    if (modal) modal.hidden = true;
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.hidden = true;
+    }
+    this.editingLinkTarget = undefined;
+  }
+
+  private isModalOpen(): boolean {
+    const svgModal = this.optEl("design-svg-modal");
+    const linkModal = this.optEl("design-link-modal");
+    return Boolean((svgModal && !svgModal.hidden) || (linkModal && !linkModal.hidden));
+  }
+
+  private setBlockLink(pageIndex: number, name: string, link: string) {
+    if (!this.designer) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    const index = page?.blocks.findIndex((item) => item.name === name) ?? -1;
+    if (!page || index < 0) return;
+    const nextBlock = { ...page.blocks[index]! } as Block;
+    if (link) {
+      nextBlock.link = link;
+    } else {
+      delete nextBlock.link;
+    }
+    const blocks = [...page.blocks];
+    blocks[index] = nextBlock;
+    pages[pageIndex] = { ...page, blocks };
+    this.syncLinksFromPages(pages);
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(name, pageIndex);
+    this.changed();
+  }
+
   // ---- adding blocks ----
 
-  private nextName(pageNumber: number): string {
-    const taken = namesOf(this.local);
+  private nextNameIn(pages: AssetPage[], pageNumber: number): string {
+    const taken = namesOf(pages);
     let n = 1;
     while (taken.has(`p${pageNumber}-u${n}`)) n++;
     return `p${pageNumber}-u${n}`;
@@ -698,7 +1317,7 @@ export class AssetEditor {
   }
 
   private addBlock(
-    build: (name: string, position: { x: number; y: number }) => Block,
+    build: (name: string, position: { x: number; y: number }, page: AssetPage) => Block,
     target?: { x: number; y: number; pageIndex: number },
   ) {
     if (!this.designer) return;
@@ -706,7 +1325,11 @@ export class AssetEditor {
     const pages = this.pagesOf(this.designer.getTemplate());
     const page = pages[pageIndex];
     if (!page) return;
-    const raw = build(this.nextName(pageIndex + 1), target ? { x: target.x, y: target.y } : this.nextPosition(pageIndex));
+    const raw = build(
+      this.nextNameIn(pages, pageIndex + 1),
+      target ? { x: target.x, y: target.y } : this.nextPosition(pageIndex),
+      page,
+    );
     const rawPos = target
       ? { x: target.x - raw.width / 2, y: target.y - raw.height / 2 }
       : { x: raw.position.x, y: raw.position.y };
@@ -715,11 +1338,61 @@ export class AssetEditor {
       : clampPosition(rawPos.x, rawPos.y, raw.width, raw.height, page);
     const block = { ...raw, position } as Block;
     pages[pageIndex] = { ...page, blocks: [...page.blocks, block] };
+    this.syncLinksFromPages(pages);
     this.local = pages;
     this.record();
     this.show(pages, pageIndex);
     this.selectAfterUpdate(block.name, pageIndex);
     this.changed();
+  }
+
+  private insertBlockByType(type: Block["type"], at?: { x: number; y: number; pageIndex: number }) {
+    switch (type) {
+      case "text":
+        this.addText(at);
+        break;
+      case "image":
+        this.pendingImagePosition = at;
+        this.el<HTMLInputElement>("design-image-file").click();
+        break;
+      case "table":
+        this.addTable(at);
+        break;
+      case "svg":
+        this.openSvgModal(at);
+        break;
+      case "rectangle":
+        this.addRectangle(at);
+        break;
+      case "ellipse":
+        this.addEllipse(at);
+        break;
+      case "line":
+        this.addLine(at);
+        break;
+      case "checkbox":
+        this.addCheckbox(at);
+        break;
+      case "radioGroup":
+        this.addRadioGroup(at);
+        break;
+      case "date":
+        this.addDate(at);
+        break;
+      case "time":
+        this.addTime(at);
+        break;
+      case "qrcode":
+        this.addQrcode(at);
+        break;
+      case "code128":
+      case "ean13":
+      case "code39":
+      case "upca":
+      case "pdf417":
+        this.addLinearBarcode(type, at);
+        break;
+    }
   }
 
   private addText(at?: { x: number; y: number; pageIndex: number }) {
@@ -751,6 +1424,48 @@ export class AssetEditor {
     const width = NEW_IMAGE_WIDTH_MM;
     const height = Math.round((width * size.height) / Math.max(1, size.width) * 10) / 10;
     this.addBlock((name, position) => ({ ...structuredClone(image.propPanel.defaultSchema), name, position, width, height, content }) as Block, at);
+  }
+
+  private addTable(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock((name, position, page) => {
+      const base = structuredClone(table.propPanel.defaultSchema) as Record<string, unknown>;
+      const headStyles = {
+        ...((base.headStyles as Record<string, unknown> | undefined) ?? {}),
+        ...(this.fallbackKey ? { fontName: this.fallbackKey } : {}),
+      };
+      const bodyStyles = {
+        ...((base.bodyStyles as Record<string, unknown> | undefined) ?? {}),
+        ...(this.fallbackKey ? { fontName: this.fallbackKey } : {}),
+      };
+      const width = Math.min(150, Math.max(40, Math.floor(page.width - 20)));
+      return {
+        ...base,
+        name,
+        type: "table",
+        position,
+        width,
+        height: typeof base.height === "number" ? base.height : 20,
+        headStyles,
+        bodyStyles,
+      } as Block;
+    }, at);
+  }
+
+  private addSvg(content: string, width: number, height: number, at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(svg.propPanel.defaultSchema),
+          name,
+          type: "svg",
+          position,
+          width,
+          height,
+          content,
+          rotate: 0,
+        }) as Block,
+      at,
+    );
   }
 
   private addRectangle(at?: { x: number; y: number; pageIndex: number }) {
@@ -816,6 +1531,73 @@ export class AssetEditor {
     );
   }
 
+  private addCheckbox(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(checkbox.propPanel.defaultSchema),
+          name,
+          type: "checkbox",
+          content: "false",
+          position,
+          width: 8,
+          height: 8,
+          color: "#000000",
+        }) as Block,
+      at,
+    );
+  }
+
+  private addRadioGroup(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(radioGroup.propPanel.defaultSchema),
+          name,
+          type: "radioGroup",
+          content: "false",
+          group: "Group1",
+          position,
+          width: 8,
+          height: 8,
+          color: "#000000",
+        }) as Block,
+      at,
+    );
+  }
+
+  private addDate(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(date.propPanel.defaultSchema),
+          name,
+          type: "date",
+          format: "yyyy/MM/dd",
+          content: "2026/12/08",
+          position,
+          ...(this.fallbackKey ? { fontName: this.fallbackKey } : {}),
+        }) as Block,
+      at,
+    );
+  }
+
+  private addTime(at?: { x: number; y: number; pageIndex: number }) {
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(time.propPanel.defaultSchema),
+          name,
+          type: "time",
+          format: "HH:mm",
+          content: "12:00",
+          position,
+          ...(this.fallbackKey ? { fontName: this.fallbackKey } : {}),
+        }) as Block,
+      at,
+    );
+  }
+
   private addQrcode(at?: { x: number; y: number; pageIndex: number }) {
     this.addBlock(
       (name, position) =>
@@ -831,6 +1613,20 @@ export class AssetEditor {
           barColor: "#000000",
           rotate: 0,
           opacity: 1,
+        }) as Block,
+      at,
+    );
+  }
+
+  private addLinearBarcode(type: LinearBarcodeType, at?: { x: number; y: number; pageIndex: number }) {
+    const schema = barcodes[type];
+    this.addBlock(
+      (name, position) =>
+        ({
+          ...structuredClone(schema.propPanel.defaultSchema),
+          name,
+          type,
+          position,
         }) as Block,
       at,
     );
@@ -1049,14 +1845,29 @@ export class AssetEditor {
 
   // ---- context menu & block actions ----
 
-  private selectedBlock(): { pageIndex: number; block: Block } | undefined {
-    if (!this.designer) return undefined;
+  private selectedBlocks(): Array<{ pageIndex: number; block: Block; blockIndex: number }> {
+    if (!this.designer) return [];
     const selected = this.designer.getSelectedSchemas();
-    if (selected.length === 0) return undefined;
-    const first = selected[0]!;
+    if (selected.length === 0) return [];
     const pages = this.pagesOf(this.designer.getTemplate());
-    const block = pages[first.pageIndex]?.blocks.find((item) => item.name === first.name);
-    return block ? { pageIndex: first.pageIndex, block } : undefined;
+    const seen = new Set<string>();
+    const out: Array<{ pageIndex: number; block: Block; blockIndex: number }> = [];
+    for (const item of selected) {
+      const key = `${item.pageIndex}:${item.name}`;
+      if (seen.has(key)) continue;
+      const page = pages[item.pageIndex];
+      if (!page) continue;
+      const blockIndex = page.blocks.findIndex((b) => b.name === item.name);
+      if (blockIndex < 0) continue;
+      seen.add(key);
+      out.push({ pageIndex: item.pageIndex, block: page.blocks[blockIndex]!, blockIndex });
+    }
+    return out;
+  }
+
+  private selectedBlock(): { pageIndex: number; block: Block } | undefined {
+    const first = this.selectedBlocks()[0];
+    return first ? { pageIndex: first.pageIndex, block: first.block } : undefined;
   }
 
   private openSidebar(pageIndex?: number, name?: string) {
@@ -1086,12 +1897,40 @@ export class AssetEditor {
     const position = this.snapToGrid
       ? snapPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page)
       : clampPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page);
-    const copy = { ...structuredClone(block), name: this.nextName(pageIndex + 1), position } as Block;
+    const copy = { ...structuredClone(block), name: this.nextNameIn(pages, pageIndex + 1), position } as Block;
     pages[pageIndex] = { ...page, blocks: [...page.blocks, copy] };
+    this.syncLinksFromPages(pages);
     this.local = pages;
     this.record();
     this.show(pages, pageIndex);
     this.selectAfterUpdate(copy.name, pageIndex);
+    this.changed();
+  }
+
+  private duplicateSelectedBlocks() {
+    if (!this.designer) return;
+    const selected = this.selectedBlocks();
+    if (selected.length === 0) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const created: Array<{ name: string; pageIndex: number }> = [];
+    for (const item of selected) {
+      const page = pages[item.pageIndex];
+      const block = page?.blocks.find((b) => b.name === item.block.name);
+      if (!page || !block) continue;
+      const position = this.snapToGrid
+        ? snapPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page)
+        : clampPosition(block.position.x + 8, block.position.y + 8, block.width, block.height, page);
+      const name = this.nextNameIn(pages, item.pageIndex + 1);
+      const copy = { ...structuredClone(block), name, position } as Block;
+      pages[item.pageIndex] = { ...page, blocks: [...page.blocks, copy] };
+      created.push({ name, pageIndex: item.pageIndex });
+    }
+    if (created.length === 0) return;
+    this.syncLinksFromPages(pages);
+    this.local = pages;
+    this.record();
+    this.show(pages, created[0]!.pageIndex);
+    this.selectAfterUpdate(created, created[0]!.pageIndex);
     this.changed();
   }
 
@@ -1107,8 +1946,9 @@ export class AssetEditor {
     const position = this.snapToGrid
       ? snapPosition(rawX, rawY, base.width, base.height, page)
       : clampPosition(rawX, rawY, base.width, base.height, page);
-    const pasted = { ...base, name: this.nextName(pageIndex + 1), position } as Block;
+    const pasted = { ...base, name: this.nextNameIn(pages, pageIndex + 1), position } as Block;
     pages[pageIndex] = { ...page, blocks: [...page.blocks, pasted] };
+    this.syncLinksFromPages(pages);
     this.local = pages;
     this.record();
     this.show(pages, pageIndex);
@@ -1166,6 +2006,128 @@ export class AssetEditor {
     this.changed();
   }
 
+  private alignSelectedBlocks(alignment: BlockAlignment) {
+    if (!this.designer) return;
+    const selected = this.selectedBlocks();
+    if (selected.length < 2) return;
+    const pageIndices = new Set(selected.map((s) => s.pageIndex));
+    if (pageIndices.size !== 1) return;
+    const pageIndex = selected[0]!.pageIndex;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    if (!page) return;
+    const selectedNames = new Set(selected.map((s) => s.block.name));
+    const targetBlocks = page.blocks.filter((b) => selectedNames.has(b.name));
+    if (targetBlocks.length < 2) return;
+
+    const minX = Math.min(...targetBlocks.map((b) => b.position.x));
+    const maxX = Math.max(...targetBlocks.map((b) => b.position.x + b.width));
+    const minY = Math.min(...targetBlocks.map((b) => b.position.y));
+    const maxY = Math.max(...targetBlocks.map((b) => b.position.y + b.height));
+    const centerX = (minX + maxX) / 2;
+    const middleY = (minY + maxY) / 2;
+
+    const blocks = page.blocks.map((b) => {
+      if (!selectedNames.has(b.name)) return b;
+      let nx = b.position.x;
+      let ny = b.position.y;
+      switch (alignment) {
+        case "left":
+          nx = roundMm(minX);
+          break;
+        case "center":
+          nx = roundMm(centerX - b.width / 2);
+          break;
+        case "right":
+          nx = roundMm(maxX - b.width);
+          break;
+        case "top":
+          ny = roundMm(minY);
+          break;
+        case "middle":
+          ny = roundMm(middleY - b.height / 2);
+          break;
+        case "bottom":
+          ny = roundMm(maxY - b.height);
+          break;
+      }
+      return { ...b, position: { x: nx, y: ny } } as Block;
+    });
+
+    pages[pageIndex] = { ...page, blocks };
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(
+      targetBlocks.map((b) => ({ name: b.name, pageIndex })),
+      pageIndex,
+    );
+    this.changed();
+  }
+
+  private distributeSelectedBlocks(axis: DistributeAxis) {
+    if (!this.designer) return;
+    const selected = this.selectedBlocks();
+    if (selected.length < 3) return;
+    const pageIndices = new Set(selected.map((s) => s.pageIndex));
+    if (pageIndices.size !== 1) return;
+    const pageIndex = selected[0]!.pageIndex;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const page = pages[pageIndex];
+    if (!page) return;
+    const selectedNames = new Set(selected.map((s) => s.block.name));
+    const targetBlocks = page.blocks.filter((b) => selectedNames.has(b.name));
+    if (targetBlocks.length < 3) return;
+
+    const sorted = [...targetBlocks].sort((a, b) =>
+      axis === "horizontal" ? a.position.x - b.position.x : a.position.y - b.position.y,
+    );
+    const nextPositions = new Map<string, { x: number; y: number }>();
+
+    if (axis === "horizontal") {
+      const first = sorted[0]!;
+      const last = sorted[sorted.length - 1]!;
+      const totalSpan = last.position.x + last.width - first.position.x;
+      const totalWidths = sorted.reduce((sum, b) => sum + b.width, 0);
+      const gap = (totalSpan - totalWidths) / (sorted.length - 1);
+      let cursor = first.position.x;
+      for (let i = 0; i < sorted.length; i++) {
+        const b = sorted[i]!;
+        const nx = i === 0 ? first.position.x : i === sorted.length - 1 ? last.position.x : roundMm(cursor);
+        nextPositions.set(b.name, { x: nx, y: b.position.y });
+        cursor = nx + b.width + gap;
+      }
+    } else {
+      const first = sorted[0]!;
+      const last = sorted[sorted.length - 1]!;
+      const totalSpan = last.position.y + last.height - first.position.y;
+      const totalHeights = sorted.reduce((sum, b) => sum + b.height, 0);
+      const gap = (totalSpan - totalHeights) / (sorted.length - 1);
+      let cursor = first.position.y;
+      for (let i = 0; i < sorted.length; i++) {
+        const b = sorted[i]!;
+        const ny = i === 0 ? first.position.y : i === sorted.length - 1 ? last.position.y : roundMm(cursor);
+        nextPositions.set(b.name, { x: b.position.x, y: ny });
+        cursor = ny + b.height + gap;
+      }
+    }
+
+    const blocks = page.blocks.map((b) => {
+      const pos = nextPositions.get(b.name);
+      return pos ? ({ ...b, position: pos } as Block) : b;
+    });
+
+    pages[pageIndex] = { ...page, blocks };
+    this.local = pages;
+    this.record();
+    this.show(pages, pageIndex);
+    this.selectAfterUpdate(
+      sorted.map((b) => ({ name: b.name, pageIndex })),
+      pageIndex,
+    );
+    this.changed();
+  }
+
   private deleteBlock(pageIndex: number, name: string) {
     if (!this.designer) return;
     const pages = this.pagesOf(this.designer.getTemplate());
@@ -1174,9 +2136,42 @@ export class AssetEditor {
     const blocks = page.blocks.filter((item) => item.name !== name);
     if (blocks.length === page.blocks.length) return;
     pages[pageIndex] = { ...page, blocks };
+    this.syncLinksFromPages(pages);
     this.local = pages;
     this.record();
     this.show(pages, pageIndex);
+    this.changed();
+  }
+
+  private deleteSelectedBlocks() {
+    if (!this.designer) return;
+    const selected = this.selectedBlocks();
+    if (selected.length === 0) return;
+    const pages = this.pagesOf(this.designer.getTemplate());
+    const byPage = new Map<number, Set<string>>();
+    for (const item of selected) {
+      let set = byPage.get(item.pageIndex);
+      if (!set) {
+        set = new Set();
+        byPage.set(item.pageIndex, set);
+      }
+      set.add(item.block.name);
+    }
+    let deletedAny = false;
+    for (const [pageIndex, names] of byPage) {
+      const page = pages[pageIndex];
+      if (!page) continue;
+      const blocks = page.blocks.filter((item) => !names.has(item.name));
+      if (blocks.length !== page.blocks.length) {
+        pages[pageIndex] = { ...page, blocks };
+        deletedAny = true;
+      }
+    }
+    if (!deletedAny) return;
+    this.syncLinksFromPages(pages);
+    this.local = pages;
+    this.record();
+    this.show(pages, selected[0]!.pageIndex);
     this.changed();
   }
 
@@ -1222,10 +2217,13 @@ export class AssetEditor {
       const mmY = roundMm(((event.clientY - rect.top) / Math.max(1, rect.height)) * page.height);
       const onMoveable = Boolean(target?.closest(".moveable-control-box, .moveable-area"));
       if (onMoveable) {
-        const active = this.selectedBlock();
-        if (active && active.pageIndex === pageIndex) {
-          const idx = page.blocks.findIndex((b) => b.name === active.block.name);
-          if (idx >= 0) return { pageIndex, mmX, mmY, block: page.blocks[idx]!, blockIndex: idx };
+        const selectedOnPage = this.selectedBlocks().filter((s) => s.pageIndex === pageIndex);
+        if (selectedOnPage.length > 0) {
+          const underPointer = [...selectedOnPage]
+            .sort((a, b) => b.blockIndex - a.blockIndex)
+            .find((s) => pointInBlock(mmX, mmY, s.block));
+          const chosen = underPointer ?? selectedOnPage[0]!;
+          return { pageIndex, mmX, mmY, block: chosen.block, blockIndex: chosen.blockIndex };
         }
       }
       for (let i = page.blocks.length - 1; i >= 0; i--) {
@@ -1244,6 +2242,7 @@ export class AssetEditor {
     const hit = this.resolveCanvasHit(event);
     if (!hit) return;
     event.preventDefault();
+    this.closeInsertMenu();
 
     const mod = modKeyLabel();
     const pages = this.pagesOf(this.designer.getTemplate());
@@ -1252,26 +2251,50 @@ export class AssetEditor {
 
     if (hit.block) {
       const block = hit.block;
+      const selectedBlocks = this.selectedBlocks();
+      const inMultiSelection =
+        selectedBlocks.length > 1 &&
+        selectedBlocks.some((s) => s.pageIndex === hit.pageIndex && s.block.name === block.name);
+
+      if (inMultiSelection) {
+        const samePage = new Set(selectedBlocks.map((s) => s.pageIndex)).size === 1;
+        const items: ContextMenuItem[] = [{ kind: "label", text: `${selectedBlocks.length} blocks selected` }];
+        if (samePage) {
+          items.push(
+            { kind: "item", id: "align-left", label: "Align left", action: () => this.alignSelectedBlocks("left") },
+            { kind: "item", id: "align-center", label: "Align center", action: () => this.alignSelectedBlocks("center") },
+            { kind: "item", id: "align-right", label: "Align right", action: () => this.alignSelectedBlocks("right") },
+            { kind: "item", id: "align-top", label: "Align top", action: () => this.alignSelectedBlocks("top") },
+            { kind: "item", id: "align-middle", label: "Align middle", action: () => this.alignSelectedBlocks("middle") },
+            { kind: "item", id: "align-bottom", label: "Align bottom", action: () => this.alignSelectedBlocks("bottom") },
+          );
+          if (selectedBlocks.length >= 3) {
+            items.push(
+              { kind: "separator" },
+              { kind: "item", id: "distribute-h", label: "Distribute horizontally", action: () => this.distributeSelectedBlocks("horizontal") },
+              { kind: "item", id: "distribute-v", label: "Distribute vertically", action: () => this.distributeSelectedBlocks("vertical") },
+            );
+          }
+        }
+        items.push(
+          { kind: "separator" },
+          { kind: "item", id: "duplicate-selected", label: "Duplicate selected", shortcut: `${mod}D`, action: () => this.duplicateSelectedBlocks() },
+          { kind: "item", id: "delete-selected", label: "Delete selected", shortcut: "Del", danger: true, action: () => this.deleteSelectedBlocks() },
+        );
+        showContextMenu(event.clientX, event.clientY, items);
+        return;
+      }
+
       const selected = this.designer.getSelectedSchemas();
       if (selected.length !== 1 || selected[0]!.name !== block.name || selected[0]!.pageIndex !== hit.pageIndex) {
         this.designer.selectSchemas(block.name, { pageIndex: hit.pageIndex, scroll: false });
       }
       const isTop = hit.blockIndex >= page.blocks.length - 1;
       const isBottom = hit.blockIndex <= 0;
-      const kind =
-        block.type === "text"
-          ? "Text"
-          : block.type === "image"
-            ? "Image"
-            : block.type === "rectangle"
-              ? "Rectangle"
-              : block.type === "ellipse"
-                ? "Ellipse"
-                : block.type === "line"
-                  ? "Line"
-                  : block.type === "qrcode"
-                    ? "QR code"
-                    : "Block";
+      const kind = blockKindLabel(block.type);
+      const hasLink = Boolean(
+        (typeof block.link === "string" && block.link.trim()) || this.linkByBlockName.get(block.name),
+      );
       const items: ContextMenuItem[] = [
         { kind: "label", text: `${kind} · ${block.name}` },
         { kind: "item", id: "copy", label: "Copy", shortcut: `${mod}C`, action: () => this.copyBlock(hit.pageIndex, block.name) },
@@ -1298,6 +2321,7 @@ export class AssetEditor {
         { kind: "item", id: "align-right", label: "Align right", action: () => this.alignBlock(hit.pageIndex, block.name, "right") },
         { kind: "item", id: "center-v", label: "Center vertically", action: () => this.alignBlock(hit.pageIndex, block.name, "center-v") },
         { kind: "separator" },
+        { kind: "item", id: "link", label: hasLink ? "Edit link…" : "Add link…", action: () => this.openLinkModal(hit.pageIndex, block.name) },
         { kind: "item", id: "props", label: "Block settings", primary: true, action: () => this.openSidebar(hit.pageIndex, block.name) },
         { kind: "item", id: "delete", label: "Delete", shortcut: "Del", danger: true, action: () => this.deleteBlock(hit.pageIndex, block.name) },
       );
@@ -1310,21 +2334,30 @@ export class AssetEditor {
     }
     const at = hit.mmX !== undefined && hit.mmY !== undefined ? { x: hit.mmX, y: hit.mmY, pageIndex: hit.pageIndex } : undefined;
     const items: ContextMenuItem[] = [
-      { kind: "label", text: `Page ${hit.pageIndex + 1}` },
-      { kind: "item", id: "add-text", label: at ? "Add text here" : "Add text", action: () => this.addText(at) },
-      {
-        kind: "item",
-        id: "add-image",
-        label: at ? "Add image here…" : "Add image…",
-        action: () => {
-          this.pendingImagePosition = at;
-          this.el<HTMLInputElement>("design-image-file").click();
-        },
-      },
-      { kind: "item", id: "add-rect", label: at ? "Add rectangle here" : "Add rectangle", action: () => this.addRectangle(at) },
-      { kind: "item", id: "add-ellipse", label: at ? "Add ellipse here" : "Add ellipse", action: () => this.addEllipse(at) },
-      { kind: "item", id: "add-line", label: at ? "Add line here" : "Add line", action: () => this.addLine(at) },
-      { kind: "item", id: "add-qrcode", label: at ? "Add QR code here" : "Add QR code", action: () => this.addQrcode(at) },
+      { kind: "label", text: `Page ${hit.pageIndex + 1} · Content` },
+      { kind: "item", id: "add-text", label: at ? "Add text here" : "Add text", action: () => this.insertBlockByType("text", at) },
+      { kind: "item", id: "add-image", label: at ? "Add image here…" : "Add image…", action: () => this.insertBlockByType("image", at) },
+      { kind: "item", id: "add-table", label: at ? "Add table here" : "Add table", action: () => this.insertBlockByType("table", at) },
+      { kind: "item", id: "add-svg", label: at ? "Add SVG graphic here…" : "Add SVG graphic…", action: () => this.insertBlockByType("svg", at) },
+      { kind: "separator" },
+      { kind: "label", text: "Shapes" },
+      { kind: "item", id: "add-rect", label: at ? "Add rectangle here" : "Add rectangle", action: () => this.insertBlockByType("rectangle", at) },
+      { kind: "item", id: "add-ellipse", label: at ? "Add ellipse here" : "Add ellipse", action: () => this.insertBlockByType("ellipse", at) },
+      { kind: "item", id: "add-line", label: at ? "Add line here" : "Add line", action: () => this.insertBlockByType("line", at) },
+      { kind: "separator" },
+      { kind: "label", text: "Forms & Fields" },
+      { kind: "item", id: "add-checkbox", label: at ? "Add checkbox here" : "Add checkbox", action: () => this.insertBlockByType("checkbox", at) },
+      { kind: "item", id: "add-radio", label: at ? "Add radio button here" : "Add radio button", action: () => this.insertBlockByType("radioGroup", at) },
+      { kind: "item", id: "add-date", label: at ? "Add date here" : "Add date", action: () => this.insertBlockByType("date", at) },
+      { kind: "item", id: "add-time", label: at ? "Add time here" : "Add time", action: () => this.insertBlockByType("time", at) },
+      { kind: "separator" },
+      { kind: "label", text: "Barcodes" },
+      { kind: "item", id: "add-qrcode", label: at ? "Add QR code here" : "Add QR code", action: () => this.insertBlockByType("qrcode", at) },
+      { kind: "item", id: "add-code128", label: at ? "Add Code 128 here" : "Add Code 128", action: () => this.insertBlockByType("code128", at) },
+      { kind: "item", id: "add-ean13", label: at ? "Add EAN-13 here" : "Add EAN-13", action: () => this.insertBlockByType("ean13", at) },
+      { kind: "item", id: "add-code39", label: at ? "Add Code 39 here" : "Add Code 39", action: () => this.insertBlockByType("code39", at) },
+      { kind: "item", id: "add-upca", label: at ? "Add UPC-A here" : "Add UPC-A", action: () => this.insertBlockByType("upca", at) },
+      { kind: "item", id: "add-pdf417", label: at ? "Add PDF417 here" : "Add PDF417", action: () => this.insertBlockByType("pdf417", at) },
     ];
     if (this.clipboard) {
       items.push(
@@ -1421,26 +2454,6 @@ export function withUniqueNames(pages: AssetPage[], known: Set<string>): { pages
     }),
   }));
   return { pages: renamed ? out : pages, renamed };
-}
-
-function blockToSchema(block: Block): Schema {
-  const schema: Record<string, unknown> = {
-    ...block,
-    position: { x: block.position.x, y: block.position.y },
-  };
-  return schema as unknown as Schema;
-}
-
-function schemaToBlock(raw: Schema): Block {
-  const block: Record<string, unknown> = {
-    ...raw,
-    position: { x: raw.position.x, y: raw.position.y },
-  };
-  delete block.id;
-  if (block.type === "rectangle" || block.type === "ellipse" || block.type === "line") {
-    delete block.content;
-  }
-  return block as Block;
 }
 
 function roundMm(value: number): number {
