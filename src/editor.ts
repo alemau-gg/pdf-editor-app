@@ -84,6 +84,71 @@ const DEFAULT_WATERMARK = {
   angle: -35,
 } as const;
 
+const STAMP_PRESETS: Record<string, { name: string; text?: string; color: string; background: string; width: number }> = {
+  APPROVED: {
+    name: "Stamp: APPROVED",
+    text: "APPROVED",
+    color: "#15803d",
+    background: "rgba(21, 128, 61, 0.08)",
+    width: 140,
+  },
+  CONFIDENTIAL: {
+    name: "Stamp: CONFIDENTIAL",
+    text: "CONFIDENTIAL",
+    color: "#b91c1c",
+    background: "rgba(185, 28, 28, 0.08)",
+    width: 168,
+  },
+  DRAFT: {
+    name: "Stamp: DRAFT",
+    text: "DRAFT",
+    color: "#b45309",
+    background: "rgba(180, 83, 9, 0.08)",
+    width: 120,
+  },
+  REVIEWED: {
+    name: "Stamp: REVIEWED",
+    text: "REVIEWED",
+    color: "#2563eb",
+    background: "rgba(37, 99, 235, 0.08)",
+    width: 136,
+  },
+  URGENT: {
+    name: "Stamp: URGENT",
+    text: "URGENT",
+    color: "#dc2626",
+    background: "rgba(220, 38, 38, 0.08)",
+    width: 120,
+  },
+  FINAL: {
+    name: "Stamp: FINAL",
+    text: "FINAL",
+    color: "#15803d",
+    background: "rgba(21, 128, 61, 0.08)",
+    width: 112,
+  },
+  CHECK: {
+    name: "Stamp: ✓ APPROVED",
+    text: "✓ APPROVED",
+    color: "#15803d",
+    background: "rgba(21, 128, 61, 0.08)",
+    width: 152,
+  },
+  CROSS: {
+    name: "Stamp: ✕ REJECTED",
+    text: "✕ REJECTED",
+    color: "#b91c1c",
+    background: "rgba(185, 28, 28, 0.08)",
+    width: 152,
+  },
+  DATE: {
+    name: "Stamp: Date",
+    color: "#334155",
+    background: "rgba(51, 65, 85, 0.08)",
+    width: 136,
+  },
+};
+
 type FindMatch = {
   pageIndex: number;
   x: number;
@@ -188,6 +253,7 @@ export class PdfEditor {
   private eyedropper: { apply: (hex: string) => void; pill: HTMLElement } | null = null;
   private lastPropsCtx = "";
   private stampPickerOpen = false;
+  private stampColorCustomized = false;
   private barcodeModalOpen = false;
   private docMenuOpen = false;
   private busyDocAction: "split" | "merge" | "compress" | null = null;
@@ -213,7 +279,7 @@ export class PdfEditor {
     whiteout: { fill: "#ffffff", opacity: 1, width: 190, height: 34 },
     arrow: { color: "#dc2626", strokeWidth: 3, arrowhead: true, opacity: 1 },
     pen: { color: "#111827", strokeWidth: 2.5, opacity: 1 },
-    stamp: { preset: "APPROVED", color: "#16a34a", opacity: 0.92 },
+    stamp: { preset: "APPROVED", color: "#15803d", opacity: 0.92 },
     barcode: {
       format: "qrcode" as BarcodeFormat,
       value: BARCODE_DEFAULT_VALUES.qrcode,
@@ -724,7 +790,15 @@ export class PdfEditor {
     }
     if (this.editing) {
       const target = event.target as HTMLElement;
-      if (!target.closest(".el.editing")) this.finishTextEdit();
+      if (!target.closest(".el.editing")) {
+        this.finishTextEdit();
+        if (this.tool === "text" || this.tool === "edittext") {
+          this.selectSingle(null);
+          this.renderOverlay();
+          this.renderLayers();
+          this.renderProps();
+        }
+      }
       return;
     }
     const target = event.target as HTMLElement;
@@ -750,6 +824,15 @@ export class PdfEditor {
     const point = this.clientToPage(event);
     this.focusPage(point.pageIndex);
     if (this.tool === "edittext") {
+      const hitComp = this.hit(point.x, point.y);
+      if (hitComp?.type === "text" && hitComp.role !== "stamp") {
+        this.selectSingle(hitComp.id);
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+        window.setTimeout(() => this.startTextEdit(), 0);
+        return;
+      }
       const item = this.hitText(point.x, point.y);
       if (item) {
         this.editExistingText(item);
@@ -767,12 +850,23 @@ export class PdfEditor {
       return;
     }
     if (this.tool === "stamp") {
-      this.toggleStampPicker(true);
+      this.placeStampPreset(this.toolDefaults.stamp.preset, { x: point.x, y: point.y });
       return;
     }
     if (this.tool === "barcode") {
       void this.insertBarcodeAt(point.x, point.y, point.pageIndex);
       return;
+    }
+    if (this.tool === "text") {
+      const hitComp = this.hit(point.x, point.y);
+      if (hitComp?.type === "text" && hitComp.role !== "stamp") {
+        this.selectSingle(hitComp.id);
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+        window.setTimeout(() => this.startTextEdit(), 0);
+        return;
+      }
     }
     if (this.tool !== "select") {
       this.placeComponent(this.tool, point.x, point.y);
@@ -920,6 +1014,13 @@ export class PdfEditor {
     const viewport = this.el("viewport");
 
     if (this.tool === "edittext") {
+      const comp = this.hit(point.x, point.y, page);
+      if (comp?.type === "text" && comp.role !== "stamp") {
+        this.root.querySelectorAll(".text-hover").forEach((node) => node.remove());
+        viewport.dataset.hover = "component";
+        this.showComponentHover(overlay, comp);
+        return;
+      }
       this.root.querySelectorAll(".el-hover").forEach((node) => node.remove());
       void this.ensureTextItems(page);
       const item = this.hitText(point.x, point.y, page);
@@ -1148,6 +1249,7 @@ export class PdfEditor {
     const signature = await requestSignature();
     if (!signature) {
       this.status = "Signature cancelled";
+      this.renderProps();
       this.renderStatus();
       return;
     }
@@ -1329,8 +1431,14 @@ export class PdfEditor {
     created.y = snap(y - created.height / 2, true);
     const page = this.current();
     page.components.push(clampComponent(created, page));
-    this.selectSingle(created.id);
-    this.tool = "select";
+    if (type === "image") {
+      this.selectSingle(created.id);
+      this.tool = "select";
+    } else if (type === "text") {
+      this.selectSingle(created.id);
+    } else {
+      this.selectSingle(null);
+    }
     if (type === "image" && pickImage) {
       this.pendingImageId = created.id;
       this.el<HTMLInputElement>("file").click();
@@ -1375,7 +1483,6 @@ export class PdfEditor {
     };
     page.components.push(clampComponent(cover, page), clampComponent(text, page));
     this.selectSingle(text.id);
-    this.tool = "select";
     this.commit("Editing original text");
     window.setTimeout(() => this.startTextEdit(), 0);
   }
@@ -1908,6 +2015,12 @@ export class PdfEditor {
         } else {
           this.finishTextEdit();
           target?.blur();
+          if (this.tool === "text" || this.tool === "edittext") {
+            this.selectSingle(null);
+            this.renderOverlay();
+            this.renderLayers();
+            this.renderProps();
+          }
         }
       }
       return;
@@ -2603,6 +2716,7 @@ export class PdfEditor {
       button.dataset.active = String(this.selectedIds.has(component.id));
       button.innerHTML = `<small>${escape(component.role ?? component.type)}</small><span>${escape(component.name)}</span>`;
       button.addEventListener("click", (event) => {
+        if (this.editing) this.finishTextEdit();
         if (event.shiftKey) {
           if (this.selectedIds.has(component.id)) {
             this.selectedIds.delete(component.id);
@@ -2613,6 +2727,14 @@ export class PdfEditor {
           }
         } else {
           this.selectSingle(component.id);
+        }
+        if (this.tool !== "select") {
+          this.closeStampPicker();
+          this.clearHoverState();
+          this.tool = "select";
+          this.status = "Select";
+          this.renderTools();
+          this.renderStatus();
         }
         this.renderPages();
         this.renderOverlay();
@@ -2822,7 +2944,11 @@ export class PdfEditor {
         field.appendChild(control.element);
       }
 
-      return { field, control };
+      const setValue = (hex: string) => {
+        control.setValue(hex);
+        if (rowRef) syncSwatchUI(rowRef, hex);
+      };
+      return { field, control, setValue };
     };
 
     const makeOpacityField = (current: number, onChange: (opacity: number) => void) => {
@@ -3202,6 +3328,7 @@ export class PdfEditor {
         });
       };
 
+      let syncStampColor: ((hex: string) => void) | null = null;
       for (const preset of presets) {
         const chip = document.createElement("button");
         chip.type = "button";
@@ -3210,7 +3337,10 @@ export class PdfEditor {
         chip.textContent = preset;
         chip.addEventListener("click", () => {
           d.preset = preset;
+          this.stampColorCustomized = false;
+          d.color = STAMP_PRESETS[preset]?.color ?? d.color;
           syncPresetUI(preset);
+          syncStampColor?.(d.color);
         });
         chipsGrid.appendChild(chip);
       }
@@ -3218,7 +3348,12 @@ export class PdfEditor {
       presetField.append(presetLbl, chipsGrid);
       append(presetField);
 
-      append(makeColorField("td-stamp-color", "Color", d.color, STAMP_SWATCHES, (c) => (d.color = c)).field);
+      const stampColor = makeColorField("td-stamp-color", "Color", d.color, STAMP_SWATCHES, (c) => {
+        this.stampColorCustomized = true;
+        d.color = c;
+      });
+      syncStampColor = stampColor.setValue;
+      append(stampColor.field);
       append(makeOpacityField(d.opacity, (op) => (d.opacity = op)));
 
       const row = document.createElement("div");
@@ -4609,13 +4744,22 @@ export class PdfEditor {
     picker?.querySelectorAll<HTMLButtonElement>(".stamp-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
         const preset = chip.dataset.stamp ?? "APPROVED";
+        this.stampColorCustomized = false;
         this.placeStampPreset(preset);
       });
     });
     window.addEventListener("pointerdown", (event) => {
       if (!this.stampPickerOpen) return;
       const target = event.target as HTMLElement | null;
-      if (target && (picker?.contains(target) || stampBtn?.contains(target) || this.optEl("props")?.contains(target))) return;
+      if (
+        target &&
+        (picker?.contains(target) ||
+          stampBtn?.contains(target) ||
+          this.optEl("props")?.contains(target) ||
+          this.optEl("viewport")?.contains(target))
+      ) {
+        return;
+      }
       this.closeStampPicker();
       if (this.tool === "stamp") this.setTool("select");
     });
@@ -4666,97 +4810,27 @@ export class PdfEditor {
     return { x: page.width / 2, y: page.height / 2 };
   }
 
-  private placeStampPreset(preset: string) {
-    const center = this.visiblePageCenter();
+  private placeStampPreset(preset?: string, at?: Point) {
+    const center = at ?? this.visiblePageCenter();
     const page = this.current();
     const base = defaultComponent("stamp", 0, 0);
     const today = new Date().toISOString().slice(0, 10);
-    const styles: Record<string, Partial<Component>> = {
-      APPROVED: {
-        name: "Stamp: APPROVED",
-        text: "APPROVED",
-        color: "#15803d",
-        background: "rgba(21, 128, 61, 0.08)",
-        border: "2px solid #15803d",
-        width: 140,
-      },
-      CONFIDENTIAL: {
-        name: "Stamp: CONFIDENTIAL",
-        text: "CONFIDENTIAL",
-        color: "#b91c1c",
-        background: "rgba(185, 28, 28, 0.08)",
-        border: "2px solid #b91c1c",
-        width: 168,
-      },
-      DRAFT: {
-        name: "Stamp: DRAFT",
-        text: "DRAFT",
-        color: "#b45309",
-        background: "rgba(180, 83, 9, 0.08)",
-        border: "2px solid #b45309",
-        width: 120,
-      },
-      REVIEWED: {
-        name: "Stamp: REVIEWED",
-        text: "REVIEWED",
-        color: "#2563eb",
-        background: "rgba(37, 99, 235, 0.08)",
-        border: "2px solid #2563eb",
-        width: 136,
-      },
-      URGENT: {
-        name: "Stamp: URGENT",
-        text: "URGENT",
-        color: "#dc2626",
-        background: "rgba(220, 38, 38, 0.08)",
-        border: "2px solid #dc2626",
-        width: 120,
-      },
-      FINAL: {
-        name: "Stamp: FINAL",
-        text: "FINAL",
-        color: "#15803d",
-        background: "rgba(21, 128, 61, 0.08)",
-        border: "2px solid #15803d",
-        width: 112,
-      },
-      CHECK: {
-        name: "Stamp: ✓ APPROVED",
-        text: "✓ APPROVED",
-        color: "#15803d",
-        background: "rgba(21, 128, 61, 0.08)",
-        border: "2px solid #15803d",
-        width: 152,
-      },
-      CROSS: {
-        name: "Stamp: ✕ REJECTED",
-        text: "✕ REJECTED",
-        color: "#b91c1c",
-        background: "rgba(185, 28, 28, 0.08)",
-        border: "2px solid #b91c1c",
-        width: 152,
-      },
-      DATE: {
-        name: "Stamp: Date",
-        text: today,
-        color: "#334155",
-        background: "rgba(51, 65, 85, 0.08)",
-        border: "2px solid #334155",
-        width: 136,
-      },
-    };
     const presetKey = preset || this.toolDefaults.stamp.preset;
-    const presetStyle = styles[presetKey] ?? styles.APPROVED;
-    const customColor =
-      this.toolDefaults.stamp.color !== "#16a34a" || presetKey === this.toolDefaults.stamp.preset
-        ? this.toolDefaults.stamp.color
-        : (presetStyle.color ?? this.toolDefaults.stamp.color);
+    const presetStyle = STAMP_PRESETS[presetKey] ?? STAMP_PRESETS.APPROVED!;
+    this.toolDefaults.stamp.preset = presetKey;
+    if (!this.stampColorCustomized) {
+      this.toolDefaults.stamp.color = presetStyle.color;
+    }
+    const stampColor = this.toolDefaults.stamp.color;
     const stamp = clampComponent(
       {
         ...base,
-        ...presetStyle,
-        color: customColor,
-        border: `2px solid ${customColor}`,
+        name: presetStyle.name,
+        text: presetKey === "DATE" ? today : (presetStyle.text ?? presetKey),
+        width: presetStyle.width,
+        color: stampColor,
+        background: presetStyle.background,
+        border: `2px solid ${stampColor}`,
         opacity: this.toolDefaults.stamp.opacity,
         role: "stamp",
         type: "text",
@@ -4767,9 +4841,8 @@ export class PdfEditor {
     stamp.y = snap(center.y - stamp.height / 2, true);
     const placed = clampComponent(stamp, page);
     page.components.push(placed);
-    this.selectSingle(placed.id);
+    this.selectSingle(null);
     this.closeStampPicker();
-    this.setTool("select");
     this.commit("Added stamp");
   }
 
@@ -4789,7 +4862,7 @@ export class PdfEditor {
       points: tool === "arrow" ? [{ x: 0, y: 0 }, { x: 0, y: 0 }] : [{ x: 0, y: 0 }],
     };
     page.components.push(comp);
-    this.selectSingle(comp.id);
+    this.selectSingle(null);
     this.drag = {
       kind: "draw",
       tool,
@@ -4867,8 +4940,7 @@ export class PdfEditor {
         page.components[index] = { ...comp, points: pts, arrowhead: false };
       }
     }
-    this.selectSingle(drag.id);
-    this.setTool("select");
+    this.selectSingle(null);
     this.commit(drag.tool === "arrow" ? "Added arrow" : "Added drawing");
   }
 
