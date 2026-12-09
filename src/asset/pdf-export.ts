@@ -11,7 +11,20 @@ import {
   PDFStream,
   PDFString,
 } from "@pdfme/pdf-lib";
-import { barcodes, ellipse, image, line, rectangle, text } from "@pdfme/schemas";
+import {
+  barcodes,
+  checkbox,
+  date,
+  ellipse,
+  image,
+  line,
+  radioGroup,
+  rectangle,
+  svg,
+  table,
+  text,
+  time,
+} from "@pdfme/schemas";
 import zlib from "node:zlib";
 import { MAX_PDF_BYTES } from "../store.ts";
 import { getFontRegistry } from "./fonts.ts";
@@ -24,21 +37,33 @@ import {
   type Block,
   type EmbeddedSource,
 } from "./types.ts";
-import { base64DecodedLength, validatePages } from "./validate.ts";
+import { base64DecodedLength, validateLinkUrl, validatePages } from "./validate.ts";
 
 /** Max decoded byte size for an embedded `maverik-editor-source.json` attachment (80 MB). */
 export const MAX_EMBEDDED_SOURCE_BYTES = 80 * 1024 * 1024;
 
 const PT2MM = 25.4 / 72;
+const MM2PT = 72 / 25.4;
 
 function toPdfmeSchema(block: Block, fallbackFontKey: string, hasFont: (key: string) => boolean): Schema {
-  const clone: Record<string, unknown> = {
-    ...block,
-    position: { x: block.position.x, y: block.position.y },
-  };
-  if (block.type === "text" && (!block.fontName || !hasFont(block.fontName))) {
-    clone.fontName = fallbackFontKey;
+  const clone = structuredClone(block) as Record<string, unknown>;
+  delete clone.link;
+
+  if (block.type === "text" || block.type === "date" || block.type === "time") {
+    if (!block.fontName || !hasFont(block.fontName)) {
+      clone.fontName = fallbackFontKey;
+    }
+  } else if (block.type === "table") {
+    const headStyles = clone.headStyles as Record<string, unknown> | undefined;
+    if (headStyles && (typeof headStyles.fontName !== "string" || !hasFont(headStyles.fontName))) {
+      headStyles.fontName = fallbackFontKey;
+    }
+    const bodyStyles = clone.bodyStyles as Record<string, unknown> | undefined;
+    if (bodyStyles && (typeof bodyStyles.fontName !== "string" || !hasFont(bodyStyles.fontName))) {
+      bodyStyles.fontName = fallbackFontKey;
+    }
   }
+
   return clone as unknown as Schema;
 }
 
@@ -85,13 +110,60 @@ export async function exportAssetPdf(
   const generated = await generate({
     template,
     inputs,
-    plugins: { text, image, rectangle, ellipse, line, qrcode: barcodes.qrcode },
+    plugins: {
+      text,
+      image,
+      rectangle,
+      ellipse,
+      line,
+      qrcode: barcodes.qrcode,
+      code128: barcodes.code128,
+      ean13: barcodes.ean13,
+      code39: barcodes.code39,
+      upca: barcodes.upca,
+      pdf417: barcodes.pdf417,
+      table,
+      checkbox,
+      radioGroup,
+      date,
+      time,
+      svg,
+    },
     options: { font },
   });
 
   const pdfDoc = await PDFDocument.load(generated, { updateMetadata: false });
   if (doc.title) {
     pdfDoc.setTitle(doc.title);
+  }
+
+  const pdfPages = pdfDoc.getPages();
+  for (let i = 0; i < doc.pages.length && i < pdfPages.length; i++) {
+    const page = doc.pages[i]!;
+    const pdfPage = pdfPages[i]!;
+    const { height: pageHeightPt } = pdfPage.getSize();
+    for (const block of page.blocks) {
+      if (typeof block.link !== "string" || !block.link.trim()) continue;
+      const checked = validateLinkUrl(block.link);
+      if (!checked.ok || !checked.link) continue;
+
+      const x1 = block.position.x * MM2PT;
+      const y1 = pageHeightPt - (block.position.y + block.height) * MM2PT;
+      const x2 = (block.position.x + block.width) * MM2PT;
+      const y2 = pageHeightPt - block.position.y * MM2PT;
+      const annot = pdfDoc.context.obj({
+        Type: "Annot",
+        Subtype: "Link",
+        Rect: [x1, y1, x2, y2],
+        Border: [0, 0, 0],
+        A: {
+          Type: "Action",
+          S: "URI",
+          URI: PDFString.of(checked.link),
+        },
+      });
+      pdfPage.node.addAnnot(pdfDoc.context.register(annot));
+    }
   }
 
   if (options?.includeSource !== false) {

@@ -1,15 +1,34 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { PDFDocument, StandardFonts } from "pdf-lib";
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, PDFRef, PDFString, StandardFonts, decodePDFRawStream, rgb } from "pdf-lib";
+import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createApp } from "../../main.ts";
 import { createServer } from "../../server.ts";
-import type { DescribedAsset, DescribedImageBlock, DescribedLineBlock, DescribedQrcodeBlock, DescribedShapeBlock, DescribedTextBlock } from "./describe.ts";
+import { inspectPdfForms } from "../pdf-forms.ts";
+import { blankPage, defaultComponent, emptyDoc, type PdfDoc } from "../types.ts";
+import type {
+  DescribedAsset,
+  DescribedCheckboxBlock,
+  DescribedDateBlock,
+  DescribedImageBlock,
+  DescribedLineBlock,
+  DescribedLinearBarcodeBlock,
+  DescribedQrcodeBlock,
+  DescribedRadioGroupBlock,
+  DescribedShapeBlock,
+  DescribedSvgBlock,
+  DescribedTableBlock,
+  DescribedTextBlock,
+  DescribedTimeBlock,
+} from "./describe.ts";
 import { readEmbeddedSource } from "./pdf-export.ts";
 import type { AssetDoc, TextBlock } from "./types.ts";
 
@@ -82,18 +101,21 @@ async function connectTestClient(): Promise<{ client: Client; close: () => Promi
   };
 }
 
-test("MCP tools/list exposes all 9 model-visible tools plus save_doc", async () => {
+test("MCP tools/list exposes all 12 model-visible tools plus save_doc", async () => {
   const { client, close } = await connectTestClient();
   try {
     const listed = await client.listTools();
     const names = listed.tools.map((t) => t.name).sort();
     const expected = [
       "apply_asset_edits",
+      "apply_pdf_edits",
       "compress_pdf",
       "export_asset",
       "export_pdf",
       "get_asset",
+      "get_pdf_forms",
       "merge_pdfs",
+      "ocr_pdf",
       "open_asset_editor",
       "open_pdf_editor",
       "save_doc",
@@ -765,5 +787,685 @@ test("MCP apply_asset_edits supports shape and qrcode blocks end-to-end", async 
     assert.deepEqual(reopenedDesc.pages, desc.pages);
   } finally {
     await close();
+  }
+});
+
+
+const ONE_BY_ONE_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+const ONE_BY_ONE_PNG = new Uint8Array(Buffer.from(ONE_BY_ONE_PNG_BASE64, "base64"));
+
+function imageFileArg(bytes: Uint8Array, fileName: string, mimeType = "image/png") {
+  return {
+    fileName,
+    mimeType,
+    base64: Buffer.from(bytes).toString("base64"),
+    size: bytes.length,
+  };
+}
+
+async function makeAcroFormPdfBytes(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page1 = doc.addPage([600, 800]);
+  page1.drawText("Form Page 1", { x: 50, y: 760, size: 16, font });
+  const page2 = doc.addPage([600, 800]);
+  page2.drawText("Form Page 2", { x: 50, y: 760, size: 16, font });
+
+  const form = doc.getForm();
+  const fullName = form.createTextField("full_name");
+  fullName.setText("Alice");
+  fullName.addToPage(page1, { x: 50, y: 700, width: 200, height: 24 });
+
+  const agree = form.createCheckBox("agree");
+  agree.addToPage(page1, { x: 50, y: 650, width: 18, height: 18 });
+
+  const plan = form.createRadioGroup("plan");
+  plan.addOptionToPage("free", page1, { x: 50, y: 600, width: 16, height: 16 });
+  plan.addOptionToPage("pro", page1, { x: 100, y: 600, width: 16, height: 16 });
+  plan.select("free");
+
+  const country = form.createDropdown("country");
+  country.addOptions(["DE", "US", "UK"]);
+  country.select("DE");
+  country.addToPage(page2, { x: 50, y: 700, width: 140, height: 24 });
+
+  return doc.save();
+}
+
+async function makeScannedPdfBytes(): Promise<Uint8Array> {
+  const srcDoc = await PDFDocument.create();
+  const font = await srcDoc.embedFont(StandardFonts.Helvetica);
+  const srcPage = srcDoc.addPage([595, 842]);
+  srcPage.drawRectangle({ x: 0, y: 0, width: 595, height: 842, color: rgb(1, 1, 1) });
+  srcPage.drawText("Invoice Total 420 USD", { x: 56, y: 740, size: 22, font, color: rgb(0, 0, 0) });
+  srcPage.drawText("Customer Reference ACME-99", { x: 56, y: 690, size: 18, font, color: rgb(0, 0, 0) });
+  const srcBytes = await srcDoc.save();
+
+  const tempDir = await fs.mkdtemp(path.join(tmpdir(), "mcp-ocr-test-"));
+  try {
+    const srcPath = path.join(tempDir, "src.pdf");
+    const pngPrefix = path.join(tempDir, "raster");
+    await fs.writeFile(srcPath, srcBytes);
+    execFileSync("pdftoppm", ["-png", "-r", "200", "-f", "1", "-l", "1", "-singlefile", srcPath, pngPrefix]);
+    const pngBytes = new Uint8Array(await fs.readFile(`${pngPrefix}.png`));
+
+    const scanDoc = await PDFDocument.create();
+    const embeddedPng = await scanDoc.embedPng(pngBytes);
+    const scanPage = scanDoc.addPage([595, 842]);
+    scanPage.drawImage(embeddedPng, { x: 0, y: 0, width: 595, height: 842 });
+    return await scanDoc.save();
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function readPdfTextWithPdfjs(bytes: Uint8Array, pageNum = 1): Promise<{ fullText: string; hasImageOp: boolean }> {
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  try {
+    const doc = await task.promise;
+    const page = await doc.getPage(pageNum);
+    const content = await page.getTextContent();
+    const items = content.items
+      .map((item) => ("str" in item ? item.str.trim() : ""))
+      .filter((s) => s.length > 0);
+    const ops = await page.getOperatorList();
+    return {
+      fullText: items.join("\n"),
+      hasImageOp: ops.fnArray.includes(pdfjs.OPS.paintImageXObject),
+    };
+  } finally {
+    await task.destroy().catch(() => {});
+  }
+}
+
+function pageContentText(doc: PDFDocument, pageIndex: number): string {
+  const page = doc.getPage(pageIndex);
+  const contents = page.node.get(PDFName.of("Contents"));
+  const refs: PDFRef[] = [];
+  if (contents instanceof PDFRef) {
+    refs.push(contents);
+  } else if (contents instanceof PDFArray) {
+    for (let i = 0; i < contents.size(); i++) {
+      const item = contents.get(i);
+      if (item instanceof PDFRef) refs.push(item);
+    }
+  }
+  const chunks: string[] = [];
+  for (const ref of refs) {
+    const obj = doc.context.lookup(ref);
+    if (obj instanceof PDFRawStream) {
+      chunks.push(Buffer.from(decodePDFRawStream(obj).decode()).toString("latin1"));
+    }
+  }
+  return chunks.join("\n");
+}
+
+test("MCP apply_asset_edits supports tables, linear barcodes, fields, svg, links, layout, and page ops", async () => {
+  const fixtureBytes = new Uint8Array(await fs.readFile(fixturePath));
+  const { client, close } = await connectTestClient();
+  try {
+    const opened = (await client.callTool({
+      name: "open_asset_editor",
+      arguments: { file: fileArg(fixtureBytes, "maverik-test.pdf") },
+    })) as ToolCallResult;
+    assert.ok(!opened.isError, firstText(opened));
+    const docId = String(opened.structuredContent?.docId);
+
+    const applied = (await client.callTool({
+      name: "apply_asset_edits",
+      arguments: {
+        docId,
+        baseVersion: 1,
+        ops: [
+          { op: "add_page", width: 210, height: 297 },
+          {
+            op: "add_block",
+            page: 2,
+            type: "table",
+            name: "price-table",
+            x: 10,
+            y: 15,
+            width: 180,
+            height: 45,
+            table: { head: ["Item", "Qty"], body: [["Widget", "2"], ["Bolt", "5"]] },
+          },
+          {
+            op: "set_table",
+            block: "price-table",
+            head: ["Product", "Count"],
+            body: [["Widget Pro", "4"]],
+            showHead: true,
+            repeatHead: true,
+            headWidthPercentages: [75, 25],
+            tableStyles: { borderColor: "#222", borderWidth: 0.5 },
+            headStyles: { fontName: "NotoSans-Bold", backgroundColor: "#eef" },
+            bodyStyles: { alternateBackgroundColor: "#fafafa" },
+          },
+          { op: "set_link", block: "price-table", link: "https://langdock.com/pricing" },
+          { op: "add_block", page: 2, type: "code128", name: "bc-128", x: 10, y: 70, width: 55, height: 20, text: "INV-2026" },
+          { op: "set_text", block: "bc-128", text: "INV-9999" },
+          { op: "set_style", block: "bc-128", style: { barColor: "#003", textColor: "#111", includetext: false } },
+          { op: "add_block", page: 2, type: "ean13", name: "bc-ean13", x: 75, y: 70, width: 55, height: 20, text: "4006381333931" },
+          { op: "add_block", page: 2, type: "code39", name: "bc-39", x: 140, y: 70, width: 55, height: 20, text: "ABC 123" },
+          { op: "add_block", page: 2, type: "upca", name: "bc-upca", x: 10, y: 100, width: 55, height: 20, text: "012345678905" },
+          { op: "add_block", page: 2, type: "pdf417", name: "bc-417", x: 75, y: 100, width: 70, height: 25, text: "HELLO PDF417" },
+          { op: "add_block", page: 2, type: "checkbox", name: "chk-1", x: 10, y: 135, width: 8, height: 8, text: "true" },
+          { op: "set_text", block: "chk-1", text: "false" },
+          { op: "add_block", page: 2, type: "radioGroup", name: "rad-1", x: 25, y: 135, width: 8, height: 8, text: "false", group: "grpA" },
+          { op: "set_style", block: "rad-1", style: { color: "#0a0", group: "grpB" } },
+          { op: "add_block", page: 2, type: "date", name: "dt-1", x: 45, y: 135, width: 45, height: 10, text: "2026/12/08", format: "YYYY-MM-DD" },
+          { op: "set_style", block: "dt-1", style: { fontName: "NotoSans-Bold", fontSize: 12, format: "DD.MM.YYYY" } },
+          { op: "add_block", page: 2, type: "time", name: "tm-1", x: 100, y: 135, width: 35, height: 10, text: "09:45", format: "HH:mm" },
+          { op: "set_style", block: "tm-1", style: { fontColor: "#334", locale: "de" } },
+          {
+            op: "add_block",
+            page: 2,
+            type: "svg",
+            name: "svg-1",
+            x: 150,
+            y: 135,
+            width: 25,
+            height: 25,
+            text: '<svg viewBox="0 0 10 10" xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" fill="#00f"/></svg>',
+            link: "https://langdock.com/svg",
+          },
+          { op: "add_block", page: 2, type: "rectangle", name: "lay-1", x: 10, y: 180, width: 20, height: 10 },
+          { op: "add_block", page: 2, type: "rectangle", name: "lay-2", x: 50, y: 195, width: 30, height: 20 },
+          { op: "add_block", page: 2, type: "rectangle", name: "lay-3", x: 100, y: 210, width: 20, height: 10 },
+          { op: "align", blocks: ["lay-1", "lay-2", "lay-3"], alignment: "top" },
+          { op: "distribute", blocks: ["lay-1", "lay-2", "lay-3"], axis: "horizontal" },
+          { op: "reorder_block", block: "lay-1", order: "front" },
+          { op: "reorder_block", block: "lay-3", order: "back" },
+          { op: "duplicate_page", page: 2 },
+          { op: "move_page", page: 3, toPage: 1 },
+          { op: "delete_page", page: 1 },
+        ],
+      },
+    })) as ToolCallResult;
+    assert.ok(!applied.isError, firstText(applied));
+    assertNoLongBase64("apply_asset_edits (extended)", applied);
+    assert.equal(applied.structuredContent?.version, 2);
+    const opResults = applied.structuredContent?.results as Array<{ ok: boolean; op: string; message?: string }>;
+    assert.ok(opResults.every((r) => r.ok), JSON.stringify(opResults));
+
+    const getRes = (await client.callTool({ name: "get_asset", arguments: { docId } })) as ToolCallResult;
+    assert.ok(!getRes.isError, firstText(getRes));
+    assertNoLongBase64("get_asset (extended)", getRes);
+    const desc = getRes.structuredContent as unknown as DescribedAsset;
+    assert.equal(desc.pages.length, 2);
+
+    const p2Blocks = desc.pages[1]!.blocks;
+    const tbl = p2Blocks.find((b) => b.name === "price-table") as DescribedTableBlock;
+    assert.equal(tbl.type, "table");
+    assert.deepEqual(tbl.head, ["Product", "Count"]);
+    assert.deepEqual(tbl.body, [["Widget Pro", "4"]]);
+    assert.equal(tbl.repeatHead, true);
+    assert.deepEqual(tbl.headWidthPercentages, [75, 25]);
+    assert.equal(tbl.link, "https://langdock.com/pricing");
+
+    const bc128 = p2Blocks.find((b) => b.name === "bc-128") as DescribedLinearBarcodeBlock;
+    assert.equal(bc128.type, "code128");
+    assert.equal(bc128.content, "INV-9999");
+    assert.equal(bc128.barColor, "#000033");
+    assert.equal(bc128.textColor, "#111111");
+    assert.equal(bc128.includetext, false);
+    assert.equal((p2Blocks.find((b) => b.name === "bc-ean13") as DescribedLinearBarcodeBlock).type, "ean13");
+    assert.equal((p2Blocks.find((b) => b.name === "bc-39") as DescribedLinearBarcodeBlock).type, "code39");
+    assert.equal((p2Blocks.find((b) => b.name === "bc-upca") as DescribedLinearBarcodeBlock).type, "upca");
+    assert.equal((p2Blocks.find((b) => b.name === "bc-417") as DescribedLinearBarcodeBlock).type, "pdf417");
+
+    const chk = p2Blocks.find((b) => b.name === "chk-1") as DescribedCheckboxBlock;
+    assert.equal(chk.type, "checkbox");
+    assert.equal(chk.checked, false);
+
+    const rad = p2Blocks.find((b) => b.name === "rad-1") as DescribedRadioGroupBlock;
+    assert.equal(rad.type, "radioGroup");
+    assert.equal(rad.group, "grpB");
+    assert.equal(rad.color, "#00aa00");
+
+    const dt = p2Blocks.find((b) => b.name === "dt-1") as DescribedDateBlock;
+    assert.equal(dt.type, "date");
+    assert.equal(dt.fontName, "NotoSans-Bold");
+    assert.equal(dt.fontSize, 12);
+    assert.equal(dt.format, "DD.MM.YYYY");
+
+    const tm = p2Blocks.find((b) => b.name === "tm-1") as DescribedTimeBlock;
+    assert.equal(tm.type, "time");
+    assert.equal(tm.fontColor, "#333344");
+    assert.equal(tm.locale, "de");
+
+    const svg = p2Blocks.find((b) => b.name === "svg-1") as DescribedSvgBlock;
+    assert.equal(svg.type, "svg");
+    assert.ok(svg.bytes > 0);
+    assert.equal(svg.link, "https://langdock.com/svg");
+
+    const lay1 = p2Blocks.find((b) => b.name === "lay-1") as DescribedShapeBlock;
+    const lay2 = p2Blocks.find((b) => b.name === "lay-2") as DescribedShapeBlock;
+    const lay3 = p2Blocks.find((b) => b.name === "lay-3") as DescribedShapeBlock;
+    assert.equal(lay1.y, 180);
+    assert.equal(lay2.y, 180);
+    assert.equal(lay3.y, 180);
+    assert.equal(lay2.x, 50);
+    assert.equal(p2Blocks[0]!.name, "lay-3");
+    assert.equal(p2Blocks[p2Blocks.length - 1]!.name, "lay-1");
+
+    // Export and reopen losslessly
+    const exp = (await client.callTool({ name: "export_asset", arguments: { docId } })) as ToolCallResult;
+    assert.ok(!exp.isError, firstText(exp));
+    const link = (exp.content ?? []).find((c) => c.type === "resource_link");
+    const read = await client.readResource({ uri: link!.uri! });
+    const pdfBytes = new Uint8Array(Buffer.from((read.contents[0] as { blob: string }).blob, "base64"));
+
+    const reopened = (await client.callTool({
+      name: "open_asset_editor",
+      arguments: { file: fileArg(pdfBytes, "extended-roundtrip.pdf") },
+    })) as ToolCallResult;
+    assert.ok(!reopened.isError, firstText(reopened));
+    const reopenedGet = (await client.callTool({
+      name: "get_asset",
+      arguments: { docId: String(reopened.structuredContent?.docId) },
+    })) as ToolCallResult;
+    assert.deepEqual((reopenedGet.structuredContent as unknown as DescribedAsset).pages, desc.pages);
+  } finally {
+    await close();
+  }
+});
+
+test("MCP get_pdf_forms and apply_pdf_edits inspect forms, edit touch-up docs, and export PDF", async () => {
+  const formPdfBytes = await makeAcroFormPdfBytes();
+  const fixtureBytes = new Uint8Array(await fs.readFile(fixturePath));
+  const { client, close } = await connectTestClient();
+  try {
+    // 1. Inspect AcroForm directly from file
+    const directForms = (await client.callTool({
+      name: "get_pdf_forms",
+      arguments: { file: fileArg(formPdfBytes, "form.pdf") },
+    })) as ToolCallResult;
+    assert.ok(!directForms.isError, firstText(directForms));
+    assertNoLongBase64("get_pdf_forms (file)", directForms);
+    const directFields = directForms.structuredContent?.fields as Array<{ name: string; type: string }>;
+    assert.deepEqual(
+      directFields.map((f) => f.name).sort(),
+      ["agree", "country", "full_name", "plan"],
+    );
+
+    // 2. Reject design-mode docId in apply_pdf_edits
+    const designOpened = (await client.callTool({
+      name: "open_asset_editor",
+      arguments: { file: fileArg(fixtureBytes, "maverik-test.pdf") },
+    })) as ToolCallResult;
+    const designId = String(designOpened.structuredContent?.docId);
+    const wrongMode = (await client.callTool({
+      name: "apply_pdf_edits",
+      arguments: {
+        docId: designId,
+        ops: [{ op: "set_watermark", watermark: { text: "NOPE" } }],
+      },
+    })) as ToolCallResult;
+    assert.equal(wrongMode.isError, true);
+    assert.match(firstText(wrongMode), /design mode/i);
+    assert.match(firstText(wrongMode), /apply_asset_edits/);
+
+    // 3. Open AcroForm PDF in touch-up mode and inspect forms by docId
+    const opened = (await client.callTool({
+      name: "open_pdf_editor",
+      arguments: { file: fileArg(formPdfBytes, "form.pdf") },
+    })) as ToolCallResult;
+    assert.ok(!opened.isError, firstText(opened));
+    const docId = String(opened.structuredContent?.docId);
+
+    const docForms = (await client.callTool({
+      name: "get_pdf_forms",
+      arguments: { docId },
+    })) as ToolCallResult;
+    assert.ok(!docForms.isError, firstText(docForms));
+    assert.deepEqual(docForms.structuredContent?.formValues, {});
+    assert.equal(docForms.structuredContent?.flattenForms, false);
+
+    // 4. Apply comprehensive touch-up edits
+    const batch1 = (await client.callTool({
+      name: "apply_pdf_edits",
+      arguments: {
+        docId,
+        images: [imageFileArg(ONE_BY_ONE_PNG, "stamp.png")],
+        ops: [
+          { op: "set_form_values", values: { full_name: "Bob", agree: true, country: "US", plan: "pro" } },
+          { op: "set_flatten_forms", flatten: true },
+          { op: "set_watermark", watermark: { text: "CONFIDENTIAL", opacity: 0.25, fontSize: 40, color: "#c00", angle: -35 } },
+          { op: "set_metadata", metadata: { title: "Edited Form PDF", author: "Langdock QA", subject: "AcroForms", keywords: "forms, test" } },
+          { op: "set_header_footer", headerFooter: { headerCenter: "TOP HEADER", footerRight: "Page {page} of {pages}", pageNumbers: true } },
+          { op: "add_component", page: 1, type: "text", x: 50, y: 160, text: "Initial note", link: "https://langdock.com/initial" },
+          { op: "add_component", page: 1, type: "arrow", x: 50, y: 220, x2: 220, y2: 260, arrowhead: true, color: "#0044cc" },
+          { op: "add_component", page: 1, type: "pen", x: 50, y: 300, points: [{ x: 50, y: 300 }, { x: 80, y: 320 }, { x: 110, y: 305 }], strokeWidth: 2 },
+          { op: "add_component", page: 1, type: "image", x: 250, y: 220, width: 40, height: 40, image: 0 },
+          { op: "add_component", page: 1, type: "rect", x: 300, y: 300, width: 60, height: 30 },
+          { op: "crop_page", page: 1, cropBox: { x: 10, y: 10, width: 580, height: 780 } },
+          { op: "rotate_page", page: 2, by: 90 },
+          { op: "add_page", afterPage: 2, width: 500, height: 700 },
+          { op: "add_page", afterPage: 3, width: 400, height: 500 },
+          { op: "move_page", page: 4, toPage: 3 },
+          { op: "delete_page", page: 3 },
+        ],
+      },
+    })) as ToolCallResult;
+    assert.ok(!batch1.isError, firstText(batch1));
+    assertNoLongBase64("apply_pdf_edits (batch1)", batch1);
+    const results1 = batch1.structuredContent?.results as Array<{ index: number; op: string; ok: boolean; id?: string }>;
+    assert.ok(results1.every((r) => r.ok), JSON.stringify(results1));
+    const textCompId = results1[5]!.id!;
+    const rectCompId = results1[9]!.id!;
+
+    // Update and delete components in a follow-up batch
+    const batch2 = (await client.callTool({
+      name: "apply_pdf_edits",
+      arguments: {
+        docId,
+        ops: [
+          { op: "update_component", id: textCompId, text: "Updated note", link: "mailto:forms@langdock.com" },
+          { op: "delete_component", id: rectCompId },
+        ],
+      },
+    })) as ToolCallResult;
+    assert.ok(!batch2.isError, firstText(batch2));
+    const results2 = batch2.structuredContent?.results as Array<{ ok: boolean }>;
+    assert.ok(results2.every((r) => r.ok), JSON.stringify(results2));
+
+    // Verify staged form state via get_pdf_forms
+    const updatedForms = (await client.callTool({
+      name: "get_pdf_forms",
+      arguments: { docId },
+    })) as ToolCallResult;
+    assert.deepEqual(updatedForms.structuredContent?.formValues, {
+      full_name: "Bob",
+      agree: true,
+      country: "US",
+      plan: "pro",
+    });
+    assert.equal(updatedForms.structuredContent?.flattenForms, true);
+
+    // 5. Export via export_pdf and inspect output PDF structure
+    const exp = (await client.callTool({ name: "export_pdf", arguments: { docId } })) as ToolCallResult;
+    assert.ok(!exp.isError, firstText(exp));
+    assertNoLongBase64("export_pdf (touchup edits)", exp);
+    const link = (exp.content ?? []).find((c) => c.type === "resource_link");
+    assert.ok(link?.uri);
+    const read = await client.readResource({ uri: link!.uri! });
+    const exportedBytes = new Uint8Array(Buffer.from((read.contents[0] as { blob: string }).blob!, "base64"));
+
+    // Forms flattened
+    assert.deepEqual(await inspectPdfForms(exportedBytes), []);
+
+    const loaded = await PDFDocument.load(exportedBytes);
+    assert.equal(loaded.getPageCount(), 3);
+    assert.equal(loaded.getTitle(), "Edited Form PDF");
+    assert.equal(loaded.getAuthor(), "Langdock QA");
+    assert.equal(loaded.getSubject(), "AcroForms");
+    assert.match(loaded.getKeywords() ?? "", /forms/);
+    assert.deepEqual(loaded.getPage(0).getCropBox(), { x: 10, y: 10, width: 580, height: 780 });
+
+    const s0 = pageContentText(loaded, 0);
+    assert.ok(s0.includes("FlatWidget"), "flattened form widgets should appear in page content");
+    assert.ok(s0.includes("Tj") || s0.includes("TJ"), "watermark/header/text should draw text ops");
+
+    const annots = loaded.getPage(0).node.Annots();
+    assert.ok(annots, "expected Link annotation on page 1");
+    const uris: string[] = [];
+    for (let i = 0; i < annots.size(); i++) {
+      const dict = annots.lookupMaybe(i, PDFDict);
+      if (!dict) continue;
+      if (dict.get(PDFName.of("Subtype")) === PDFName.of("Link")) {
+        const action = dict.lookup(PDFName.of("A"), PDFDict);
+        uris.push(action.lookup(PDFName.of("URI"), PDFString).decodeText());
+      }
+    }
+    assert.deepEqual(uris, ["mailto:forms@langdock.com"]);
+  } finally {
+    await close();
+  }
+});
+
+test("MCP ocr_pdf adds searchable text layer to scanned PDF", async () => {
+  const scannedBytes = await makeScannedPdfBytes();
+  const { client, close } = await connectTestClient();
+  try {
+    const res = (await client.callTool({
+      name: "ocr_pdf",
+      arguments: {
+        file: fileArg(scannedBytes, "scanned-invoice.pdf"),
+        lang: "eng",
+      },
+    })) as ToolCallResult;
+    assert.ok(!res.isError, firstText(res));
+    assertNoLongBase64("ocr_pdf", res);
+    assert.equal(res.structuredContent?.mode, "touchup");
+    assert.deepEqual(res.structuredContent?.pagesProcessed, [1]);
+    assert.deepEqual(res.structuredContent?.pagesSkipped, []);
+    assert.ok(Number(res.structuredContent?.totalWords) > 0);
+    assert.ok(Number(res.structuredContent?.averageConfidence) > 50);
+    const ocrDocId = String(res.structuredContent?.docId);
+    assert.ok(ocrDocId.length > 0);
+
+    const link = (res.content ?? []).find((c) => c.type === "resource_link");
+    assert.equal(link?.uri, `file:///pdf/${ocrDocId}.pdf`);
+    const read = await client.readResource({ uri: link!.uri! });
+    const outBytes = new Uint8Array(Buffer.from((read.contents[0] as { blob: string }).blob!, "base64"));
+
+    const extracted = await readPdfTextWithPdfjs(outBytes, 1);
+    assert.equal(extracted.hasImageOp, true);
+    assert.match(extracted.fullText, /Invoice Total/);
+    assert.match(extracted.fullText, /ACME-99/);
+  } finally {
+    await close();
+  }
+});
+
+test("HTTP snapshot options and touch-up OCR, forms, and extract routes", async () => {
+  const formPdfBytes = await makeAcroFormPdfBytes();
+  const scannedBytes = await makeScannedPdfBytes();
+  const twoPageBytes = await twoPageTextPdfBytes();
+
+  const app = createApp();
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+  });
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    // 1. POST /api/snapshots (legacy PdfDoc + wrapped { doc, redactedPagePngs, flatten } + validation)
+    const legacyDoc = emptyDoc("Legacy Snapshot");
+    const legacySnapRes = await fetch(`${baseUrl}/api/snapshots`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(legacyDoc),
+    });
+    assert.equal(legacySnapRes.status, 200);
+    const legacySnap = (await legacySnapRes.json()) as { id: string; url: string };
+    assert.match(legacySnap.url, /\/download\//);
+    const legacyPdfRes = await fetch(legacySnap.url);
+    assert.equal(legacyPdfRes.status, 200);
+    const legacyPdfBuf = new Uint8Array(await legacyPdfRes.arrayBuffer());
+    assert.equal(Buffer.from(legacyPdfBuf.subarray(0, 5)).toString("latin1"), "%PDF-");
+
+    // Upload AcroForm PDF to create a backed touch-up doc, then snapshot with redactedPagePngs + flatten
+    const uploadFormRes = await fetch(`${baseUrl}/api/docs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName: "form.pdf", pdfBase64: Buffer.from(formPdfBytes).toString("base64") }),
+    });
+    assert.equal(uploadFormRes.status, 200);
+    const formDoc = (await uploadFormRes.json()) as PdfDoc;
+    const snapDoc: PdfDoc = structuredClone(formDoc);
+    snapDoc.pages[0]!.components.push(defaultComponent("whiteout", 20, 20));
+    snapDoc.formValues = { country: "UK" };
+
+    const wrappedSnapRes = await fetch(`${baseUrl}/api/snapshots`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        doc: snapDoc,
+        redactedPagePngs: { "0": `data:image/png;base64,${ONE_BY_ONE_PNG_BASE64}` },
+        flatten: true,
+      }),
+    });
+    assert.equal(wrappedSnapRes.status, 200);
+    const wrappedSnap = (await wrappedSnapRes.json()) as { id: string; url: string };
+    const wrappedPdfRes = await fetch(wrappedSnap.url);
+    assert.equal(wrappedPdfRes.status, 200);
+    const wrappedPdfBuf = new Uint8Array(await wrappedPdfRes.arrayBuffer());
+    assert.deepEqual(await inspectPdfForms(wrappedPdfBuf), [], "snapshot flatten:true should flatten AcroForms");
+    const wrappedLoaded = await PDFDocument.load(wrappedPdfBuf);
+    const redactedStream = pageContentText(wrappedLoaded, 0);
+    assert.ok(!redactedStream.includes("Form Page 1"), "original source text must be stripped on redacted page");
+    assert.match(redactedStream, /\bDo\b/, "redacted raster PNG should be drawn");
+
+    // Invalid snapshot payloads -> 400, unknown download -> 404
+    for (const badBody of [
+      { pages: [] },
+      { doc: legacyDoc, redactedPagePngs: [] },
+      { doc: legacyDoc, redactedPagePngs: { "-1": ONE_BY_ONE_PNG_BASE64 } },
+      { doc: legacyDoc, redactedPagePngs: { "0": "" } },
+      { doc: legacyDoc, redactedPagePngs: { "0": 123 } },
+    ]) {
+      const badRes = await fetch(`${baseUrl}/api/snapshots`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(badRes.status, 400);
+    }
+    assert.equal((await fetch(`${baseUrl}/download/does-not-exist`)).status, 404);
+
+    // 2. GET /api/docs/:id/forms
+    assert.equal((await fetch(`${baseUrl}/api/docs/does-not-exist/forms`)).status, 404);
+    const getForms1 = await fetch(`${baseUrl}/api/docs/${formDoc.id}/forms`);
+    assert.equal(getForms1.status, 200);
+    const formsBody1 = (await getForms1.json()) as { fields: Array<{ name: string }>; formValues: Record<string, unknown>; flattenForms: boolean };
+    assert.equal(formsBody1.fields.length, 4);
+    assert.deepEqual(formsBody1.formValues, {});
+    assert.equal(formsBody1.flattenForms, false);
+
+    await fetch(`${baseUrl}/api/docs/${formDoc.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...formDoc, formValues: { full_name: "Dana" }, flattenForms: true }),
+    });
+    const getForms2 = await fetch(`${baseUrl}/api/docs/${formDoc.id}/forms`);
+    const formsBody2 = (await getForms2.json()) as { formValues: Record<string, unknown>; flattenForms: boolean };
+    assert.deepEqual(formsBody2.formValues, { full_name: "Dana" });
+    assert.equal(formsBody2.flattenForms, true);
+
+    // 3. GET /api/docs/:id/scanned and POST /api/docs/:id/ocr
+    assert.equal((await fetch(`${baseUrl}/api/docs/does-not-exist/scanned`)).status, 404);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/docs/does-not-exist/ocr`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        })
+      ).status,
+      404,
+    );
+
+    const blankRes = await fetch(`${baseUrl}/api/docs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Blank" }),
+    });
+    const blankDoc = (await blankRes.json()) as PdfDoc;
+    const blankScanRes = await fetch(`${baseUrl}/api/docs/${blankDoc.id}/scanned`);
+    assert.equal(blankScanRes.status, 200);
+    const blankScanBody = (await blankScanRes.json()) as { totalPages: number; scannedPages: number[]; digitalPages: number[] };
+    assert.equal(blankScanBody.totalPages, 1);
+    assert.deepEqual(blankScanBody.scannedPages, []);
+    assert.deepEqual(blankScanBody.digitalPages, [1]);
+
+    const uploadScanRes = await fetch(`${baseUrl}/api/docs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName: "scan.pdf", pdfBase64: Buffer.from(scannedBytes).toString("base64") }),
+    });
+    const scanDoc = (await uploadScanRes.json()) as PdfDoc;
+    const scanCheckRes = await fetch(`${baseUrl}/api/docs/${scanDoc.id}/scanned`);
+    assert.equal(scanCheckRes.status, 200);
+    const scanCheckBody = (await scanCheckRes.json()) as { available: boolean; scannedPages: number[]; digitalPages: number[] };
+    assert.equal(scanCheckBody.available, true);
+    assert.deepEqual(scanCheckBody.scannedPages, [1]);
+    assert.deepEqual(scanCheckBody.digitalPages, []);
+
+    const ocrPostRes = await fetch(`${baseUrl}/api/docs/${scanDoc.id}/ocr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: "eng" }),
+    });
+    assert.equal(ocrPostRes.status, 200);
+    const ocrPostBody = (await ocrPostRes.json()) as {
+      doc: PdfDoc;
+      pagesProcessed: number[];
+      totalWords: number;
+      downloadUrl: string;
+    };
+    assert.deepEqual(ocrPostBody.pagesProcessed, [1]);
+    assert.ok(ocrPostBody.totalWords > 0);
+    const ocrPdfDownload = await fetch(ocrPostBody.downloadUrl);
+    assert.equal(ocrPdfDownload.status, 200);
+    const ocrPdfBuf = new Uint8Array(await ocrPdfDownload.arrayBuffer());
+    const ocrExtracted = await readPdfTextWithPdfjs(ocrPdfBuf, 1);
+    assert.match(ocrExtracted.fullText, /Invoice Total/);
+
+    // 4. POST /api/docs/:id/extract
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/docs/does-not-exist/extract`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pages: [1] }),
+        })
+      ).status,
+      404,
+    );
+
+    const uploadTwoRes = await fetch(`${baseUrl}/api/docs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName: "two-pages.pdf", pdfBase64: Buffer.from(twoPageBytes).toString("base64") }),
+    });
+    const twoPageDoc = (await uploadTwoRes.json()) as PdfDoc;
+
+    for (const badExtract of [{ pages: [] }, { pages: [0] }, { pages: [3] }, {}]) {
+      const badExtRes = await fetch(`${baseUrl}/api/docs/${twoPageDoc.id}/extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(badExtract),
+      });
+      assert.equal(badExtRes.status, 400);
+    }
+
+    const extractPagesRes = await fetch(`${baseUrl}/api/docs/${twoPageDoc.id}/extract`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pages: [2, 1], title: "Reversed Extract" }),
+    });
+    assert.equal(extractPagesRes.status, 200);
+    const extractPagesBody = (await extractPagesRes.json()) as { doc: PdfDoc; downloadUrl: string };
+    assert.equal(extractPagesBody.doc.title, "Reversed Extract");
+    assert.equal(extractPagesBody.doc.pages.length, 2);
+    const extPdfBuf = new Uint8Array(await (await fetch(extractPagesBody.downloadUrl)).arrayBuffer());
+    const extLoaded = await PDFDocument.load(extPdfBuf);
+    assert.equal(extLoaded.getPageCount(), 2);
+    assert.match((await readPdfTextWithPdfjs(extPdfBuf, 1)).fullText, /Page 2 sample text/);
+    assert.match((await readPdfTextWithPdfjs(extPdfBuf, 2)).fullText, /Page 1 sample text/);
+
+    const extractRangesRes = await fetch(`${baseUrl}/api/docs/${twoPageDoc.id}/extract`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ranges: ["2"] }),
+    });
+    assert.equal(extractRangesRes.status, 200);
+    const extractRangesBody = (await extractRangesRes.json()) as { doc: PdfDoc };
+    assert.equal(extractRangesBody.doc.pages.length, 1);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });

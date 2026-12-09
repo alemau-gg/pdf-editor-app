@@ -8,9 +8,11 @@ import { fileURLToPath } from "node:url";
 import { getFontRegistry } from "./src/asset/fonts.ts";
 import { assetStore, type PageMutationAction } from "./src/asset/store.ts";
 import type { AssetPage } from "./src/asset/types.ts";
+import { detectScannedPages, isOcrAvailable, ocrPdf } from "./src/ocr.ts";
 import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import type { CompressLevel } from "./src/pdf-compress.ts";
-import { docToPdf } from "./src/pdf-export.ts";
+import { docToPdf, type ExportPdfOptions } from "./src/pdf-export.ts";
+import { inspectPdfForms } from "./src/pdf-forms.ts";
 import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, MAX_PDF_BYTES } from "./src/store.ts";
 import type { PdfDoc } from "./src/types.ts";
@@ -52,6 +54,16 @@ function requireMcpAuth(req: Request, res: Response, next: () => void) {
 
 function fail(res: Response, error: unknown, status = 400) {
   res.status(status).json({ error: error instanceof Error ? error.message : "Invalid document" });
+}
+
+const SNAPSHOT_OPTIONS_TTL_MS = 15 * 60 * 1000;
+const snapshotOptions = new Map<string, { options: ExportPdfOptions; expires: number }>();
+
+function pruneSnapshotOptions() {
+  const now = Date.now();
+  for (const [key, entry] of snapshotOptions) {
+    if (entry.expires < now) snapshotOptions.delete(key);
+  }
 }
 
 export function createApp(options?: { requireEditorHtml?: boolean }): express.Express {
@@ -363,13 +375,193 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     }
   });
 
+  app.get("/api/docs/:id/scanned", async (req, res) => {
+    try {
+      const id = String(req.params.id);
+      const doc = docStore.get(id);
+      if (!doc) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+      const avail = await isOcrAvailable();
+      const source = docStore.getSource(id);
+      const scanResult = source
+        ? await detectScannedPages(source)
+        : {
+            totalPages: doc.pages.length,
+            scannedPages: [] as number[],
+            digitalPages: Array.from({ length: doc.pages.length }, (_, i) => i + 1),
+          };
+      res.json({
+        available: avail.available,
+        tesseractVersion: avail.tesseractVersion,
+        languages: avail.languages,
+        ...scanResult,
+      });
+    } catch (error) {
+      fail(res, error, 500);
+    }
+  });
+
+  app.post("/api/docs/:id/ocr", async (req, res) => {
+    try {
+      const id = String(req.params.id);
+      const existing = docStore.get(id);
+      if (!existing) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+      const avail = await isOcrAvailable();
+      if (!avail.available) {
+        res.status(503).json({ error: "OCR is unavailable on this server (missing tesseract or pdftoppm)" });
+        return;
+      }
+      const doc = bodyDoc(req) ?? existing;
+      const source = docStore.getSource(doc.id);
+      const bytes = source ?? (await docToPdf(doc, null));
+      const ocrRes = await ocrPdf(bytes, {
+        pages: req.body?.pages,
+        lang: typeof req.body?.lang === "string" ? req.body.lang : undefined,
+        dpi: req.body?.dpi !== undefined ? Number(req.body.dpi) : undefined,
+        force: req.body?.force !== undefined ? Boolean(req.body.force) : undefined,
+        autoRotate: req.body?.autoRotate !== undefined ? Boolean(req.body.autoRotate) : undefined,
+      });
+      const ocrDoc = await docStore.createFromPdf(
+        ocrRes.bytes,
+        doc.fileName ?? "document.pdf",
+        "user",
+        `${doc.title} (OCR)`,
+      );
+      res.json({
+        doc: ocrDoc,
+        pagesProcessed: ocrRes.pagesProcessed,
+        pagesSkipped: ocrRes.pagesSkipped,
+        totalWords: ocrRes.totalWords,
+        averageConfidence: ocrRes.averageConfidence,
+        language: ocrRes.language,
+        warnings: ocrRes.warnings,
+        downloadUrl: downloadLink(req, ocrDoc),
+      });
+    } catch (error) {
+      fail(res, error);
+    }
+  });
+
+  app.get("/api/docs/:id/forms", async (req, res) => {
+    try {
+      const id = String(req.params.id);
+      const doc = docStore.get(id);
+      if (!doc) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+      const source = docStore.getSource(id);
+      const fields = source ? await inspectPdfForms(source) : [];
+      res.json({
+        fields,
+        formValues: doc.formValues ?? {},
+        flattenForms: !!doc.flattenForms,
+      });
+    } catch (error) {
+      fail(res, error, 500);
+    }
+  });
+
+  app.post("/api/docs/:id/extract", async (req, res) => {
+    try {
+      const id = String(req.params.id);
+      const existing = docStore.get(id);
+      if (!existing && !req.body?.doc?.pages?.length) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+      const doc = bodyDoc(req) ?? existing;
+      if (!doc) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
+
+      let indices: number[];
+      if (Array.isArray(req.body?.pages)) {
+        if (req.body.pages.length === 0) throw new Error("pages must not be empty");
+        indices = req.body.pages.map((p: unknown) => {
+          if (typeof p !== "number" || !Number.isInteger(p) || p < 1 || p > doc.pages.length) {
+            throw new Error(`Invalid page number ${String(p)} (expected 1-${doc.pages.length})`);
+          }
+          return p - 1;
+        });
+      } else if (Array.isArray(req.body?.ranges) && req.body.ranges.length > 0) {
+        indices = parseRanges(req.body.ranges.map(String), doc.pages.length).flat();
+      } else {
+        throw new Error("Expected pages (1-based integer array) or ranges");
+      }
+
+      const title =
+        typeof req.body?.title === "string" && req.body.title.trim()
+          ? req.body.title.trim()
+          : `${doc.title} (extracted)`;
+      const extracted = await docStore.createFromPages(doc, indices, title, "user");
+      res.json({
+        doc: extracted,
+        downloadUrl: downloadLink(req, extracted),
+      });
+    } catch (error) {
+      fail(res, error);
+    }
+  });
+
   // Download of an exact snapshot: the editor posts the doc it has on screen,
   // gets a short-lived id back, and opens /download/:id in a new tab. Needed
   // because the MCP host sandbox blocks <a download> inside the iframe.
   app.post("/api/snapshots", (req, res) => {
     try {
-      if (!req.body?.pages?.length) throw new Error("Document needs at least one page");
-      const id = docStore.snapshot(req.body);
+      const body = req.body as Record<string, unknown> | undefined;
+      const isWrapped = Boolean(body && typeof body === "object" && "doc" in body && body.doc && typeof body.doc === "object");
+      const doc = (isWrapped ? body!.doc : body) as PdfDoc | undefined;
+      if (!doc?.pages?.length) throw new Error("Document needs at least one page");
+
+      let redactedPagePngs: Map<number, Uint8Array> | undefined;
+      const rawRedacted = body?.redactedPagePngs;
+      if (rawRedacted !== undefined && rawRedacted !== null) {
+        if (typeof rawRedacted !== "object" || Array.isArray(rawRedacted)) {
+          throw new Error("redactedPagePngs must be an object mapping 0-based page indices to base64 strings");
+        }
+        redactedPagePngs = new Map<number, Uint8Array>();
+        for (const [key, value] of Object.entries(rawRedacted as Record<string, unknown>)) {
+          if (!/^(0|[1-9]\d*)$/.test(key)) {
+            throw new Error(`Invalid redactedPagePngs page index "${key}"`);
+          }
+          const pageIndex = Number(key);
+          if (!Number.isSafeInteger(pageIndex) || pageIndex < 0) {
+            throw new Error(`Invalid redactedPagePngs page index "${key}"`);
+          }
+          if (typeof value !== "string") {
+            throw new Error(`redactedPagePngs[${key}] must be a base64 string`);
+          }
+          const cleaned = value.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
+          if (!cleaned) {
+            throw new Error(`redactedPagePngs[${key}] must not be empty`);
+          }
+          const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
+          if (bytes.length === 0) {
+            throw new Error(`redactedPagePngs[${key}] decoded to empty bytes`);
+          }
+          redactedPagePngs.set(pageIndex, bytes);
+        }
+      }
+
+      const flatten = Boolean(body?.flatten);
+      const id = docStore.snapshot(doc);
+      if (redactedPagePngs || flatten) {
+        pruneSnapshotOptions();
+        snapshotOptions.set(id, {
+          options: {
+            ...(redactedPagePngs ? { redactedPagePngs } : {}),
+            ...(flatten ? { flatten: true } : {}),
+          },
+          expires: Date.now() + SNAPSHOT_OPTIONS_TTL_MS,
+        });
+      }
       res.json({ id, url: `${publicBaseUrl(req)}/download/${id}` });
     } catch (error) {
       fail(res, error);
@@ -377,13 +569,16 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
   });
 
   app.get("/download/:id", async (req, res) => {
-    const snapshot = docStore.readSnapshot(String(req.params.id));
+    const snapshotId = String(req.params.id);
+    const snapshot = docStore.readSnapshot(snapshotId);
     if (!snapshot) {
       res.status(404).type("text/plain").send("This download link has expired. Press Download in the editor again.\n");
       return;
     }
+    pruneSnapshotOptions();
+    const cachedOptions = snapshotOptions.get(snapshotId)?.options;
     try {
-      const bytes = await docToPdf(snapshot.doc, snapshot.source);
+      const bytes = await docToPdf(snapshot.doc, snapshot.source, cachedOptions);
       res.setHeader("Content-Disposition", `attachment; filename="${fileSlug(snapshot.doc.title)}.pdf"`);
       res.setHeader("Cache-Control", "no-store");
       res.type("application/pdf").send(Buffer.from(bytes));

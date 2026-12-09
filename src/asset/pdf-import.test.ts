@@ -3,7 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { degrees, PDFDocument, rgb, StandardFonts } from "@pdfme/pdf-lib";
+import {
+  beginText,
+  degrees,
+  endText,
+  PDFDocument,
+  popGraphicsState,
+  pushGraphicsState,
+  rgb,
+  setFontAndSize,
+  setTextMatrix,
+  setTextRenderingMode,
+  showText,
+  StandardFonts,
+  TextRenderingMode,
+} from "@pdfme/pdf-lib";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import sharp from "sharp";
 import { importPdf } from "./pdf-import.ts";
@@ -224,4 +238,80 @@ test("importPdf returns designMode=false for blank/vector-only, rotated, or corr
 
   // Non-PDF bytes -> must throw
   await assert.rejects(() => importPdf(new TextEncoder().encode("not a pdf at all")), /not a valid PDF/i);
+});
+
+test("importPdf ignores invisible Tr=3 OCR text while keeping visible text and preserving Tr=3 in background", async () => {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([595.28, 841.89]);
+  const helv = await doc.embedFont(StandardFonts.Helvetica);
+
+  // Visible text
+  page.drawText("Visible Heading", { x: 50, y: 760, size: 18, font: helv, color: rgb(0, 0, 0) });
+
+  // Invisible OCR text (Tr = 3)
+  const fontKey = page.node.newFontDictionary(helv.name, helv.ref);
+  page.pushOperators(
+    pushGraphicsState(),
+    beginText(),
+    setTextRenderingMode(TextRenderingMode.Invisible),
+    setFontAndSize(fontKey, 12),
+    setTextMatrix(1, 0, 0, 1, 50, 700),
+    showText(helv.encodeText("Hidden OCR layer")),
+    endText(),
+    popGraphicsState(),
+  );
+
+  const bytes = await doc.save();
+  const { pages, background, report } = await importPdf(bytes);
+
+  assert.equal(report.designMode, true);
+  assert.equal(report.textBlocks, 1);
+  const textBlocks = pages[0].blocks.filter((b): b is TextBlock => b.type === "text");
+  assert.equal(textBlocks.length, 1);
+  assert.equal(textBlocks[0].content, "Visible Heading");
+
+  const bgInfo = await inspectPdfWithPdfjs(background);
+  assert.equal(bgInfo.numPages, 1);
+  assert.ok(bgInfo.pageTexts[0].includes("Hidden OCR layer"));
+  assert.ok(!bgInfo.pageTexts[0].includes("Visible Heading"));
+});
+
+test("importPdf falls back to touch-up mode for full-page scanned image PDFs (with or without Tr=3 OCR text)", async () => {
+  const scanPng = await sharp({
+    create: { width: 200, height: 280, channels: 3, background: { r: 245, g: 245, b: 245 } },
+  })
+    .png()
+    .toBuffer();
+
+  // Case 1: full-page scan image without any text
+  const scanOnlyDoc = await PDFDocument.create();
+  const p1 = scanOnlyDoc.addPage([595.28, 841.89]);
+  const img1 = await scanOnlyDoc.embedPng(scanPng);
+  p1.drawImage(img1, { x: 0, y: 0, width: 595.28, height: 841.89 });
+  const scanOnlyRes = await importPdf(await scanOnlyDoc.save());
+  assert.equal(scanOnlyRes.report.designMode, false);
+  assert.match(scanOnlyRes.report.reason ?? "", /scanned image/i);
+  assert.deepEqual(scanOnlyRes.pages, []);
+
+  // Case 2: full-page scan image with invisible Tr=3 OCR text layer
+  const ocrDoc = await PDFDocument.create();
+  const p2 = ocrDoc.addPage([595.28, 841.89]);
+  const img2 = await ocrDoc.embedPng(scanPng);
+  p2.drawImage(img2, { x: 10, y: 10, width: 575, height: 820 }); // >93% coverage
+  const helv = await ocrDoc.embedFont(StandardFonts.Helvetica);
+  const fontKey = p2.node.newFontDictionary(helv.name, helv.ref);
+  p2.pushOperators(
+    pushGraphicsState(),
+    beginText(),
+    setTextRenderingMode(TextRenderingMode.Invisible),
+    setFontAndSize(fontKey, 12),
+    setTextMatrix(1, 0, 0, 1, 50, 700),
+    showText(helv.encodeText("Scanned OCR text")),
+    endText(),
+    popGraphicsState(),
+  );
+  const ocrRes = await importPdf(await ocrDoc.save());
+  assert.equal(ocrRes.report.designMode, false);
+  assert.match(ocrRes.report.reason ?? "", /scanned image/i);
+  assert.deepEqual(ocrRes.pages, []);
 });

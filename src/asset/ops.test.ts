@@ -1,7 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyOps, normalizeHexColor } from "./ops.ts";
-import type { AssetOp, AssetPage, EllipseBlock, ImageBlock, LineBlock, OpImage, QrcodeBlock, RectangleBlock, TextBlock } from "./types.ts";
+import { applyOps, applyOpsWithPlan, normalizeHexColor } from "./ops.ts";
+import type {
+  AssetOp,
+  AssetPage,
+  CheckboxBlock,
+  DateBlock,
+  EllipseBlock,
+  ImageBlock,
+  LineBlock,
+  LinearBarcodeBlock,
+  OpImage,
+  QrcodeBlock,
+  RadioGroupBlock,
+  RectangleBlock,
+  SvgBlock,
+  TableBlock,
+  TextBlock,
+  TimeBlock,
+} from "./types.ts";
 
 // Minimal valid 1x1 PNG and minimal JPEG SOI+APP0 header bytes for unit tests.
 const VALID_PNG_BYTES = Buffer.from(
@@ -537,4 +554,261 @@ test("validation rejects mismatched style properties, invalid values, and wrong 
     assert.equal(r.ok, false, `expected op ${r.index} (${r.op}) to fail, but it succeeded`);
     assert.ok(r.message && r.message.length > 0);
   }
+});
+
+test("add_block, set_text, set_style, set_table, and set_link work on barcodes, table, fields, and svg", () => {
+  const { pages, results } = applyOps(
+    makePages(),
+    [
+      { op: "add_block", page: 1, type: "code128", name: "bc128", x: 10, y: 120, width: 50, height: 20, text: "INV-2026" },
+      { op: "add_block", page: 1, type: "ean13", name: "bce13", x: 70, y: 120, width: 50, height: 20, text: "4006381333931" },
+      { op: "add_block", page: 1, type: "code39", name: "bc39", x: 130, y: 120, width: 50, height: 20, text: "ABC 123" },
+      { op: "add_block", page: 1, type: "upca", name: "bcupc", x: 10, y: 145, width: 50, height: 20, text: "012345678905" },
+      { op: "add_block", page: 1, type: "pdf417", name: "bc417", x: 70, y: 145, width: 60, height: 25, text: "HELLO PDF417" },
+      {
+        op: "add_block",
+        page: 1,
+        type: "table",
+        name: "tbl1",
+        x: 10,
+        y: 175,
+        width: 160,
+        height: 40,
+        table: { head: ["Item", "Qty"], body: [["Pen", "2"], ["Pad", "5"]] },
+      },
+      { op: "add_block", page: 1, type: "checkbox", name: "chk1", x: 10, y: 225, width: 8, height: 8, text: "true" },
+      {
+        op: "add_block",
+        page: 1,
+        type: "radioGroup",
+        name: "rad1",
+        x: 25,
+        y: 225,
+        width: 8,
+        height: 8,
+        text: "false",
+        group: "grpA",
+      },
+      {
+        op: "add_block",
+        page: 1,
+        type: "date",
+        name: "dt1",
+        x: 40,
+        y: 225,
+        width: 45,
+        height: 10,
+        text: "2026/12/08",
+        format: "YYYY-MM-DD",
+      },
+      {
+        op: "add_block",
+        page: 1,
+        type: "time",
+        name: "tm1",
+        x: 90,
+        y: 225,
+        width: 35,
+        height: 10,
+        text: "09:45",
+        format: "HH:mm",
+      },
+      {
+        op: "add_block",
+        page: 1,
+        type: "svg",
+        name: "svg1",
+        x: 135,
+        y: 225,
+        width: 25,
+        height: 25,
+        text: "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#00f\"/></svg>",
+        link: "https://langdock.com",
+      },
+      { op: "set_text", block: "bc128", text: "INV-9999" },
+      { op: "set_style", block: "bc128", style: { barColor: "#003", backgroundColor: "#fff", textColor: "#111", includetext: false } },
+      { op: "set_text", block: "chk1", text: "false" },
+      { op: "set_style", block: "rad1", style: { color: "#0a0", group: "grpB" } },
+      { op: "set_style", block: "dt1", style: { fontName: "NotoSans-Bold", fontSize: 12, format: "DD.MM.YYYY" } },
+      { op: "set_style", block: "tm1", style: { fontColor: "#334", locale: "de" } },
+      {
+        op: "set_table",
+        block: "tbl1",
+        head: ["Product", "Count"],
+        body: [["Notebook", "3"]],
+        showHead: true,
+        repeatHead: true,
+        headWidthPercentages: [70, 30],
+        tableStyles: { borderColor: "#222", borderWidth: 0.5 },
+        headStyles: { fontName: "NotoSans-Bold", backgroundColor: "#eef" },
+        bodyStyles: { alternateBackgroundColor: "#fafafa" },
+      },
+      { op: "set_link", block: "p1-t1", link: "mailto:hello@example.com" },
+      { op: "set_link", block: "svg1", link: "" },
+    ],
+    [],
+    FONTS,
+  );
+
+  assert.ok(results.every((r) => r.ok), JSON.stringify(results));
+
+  const bc128 = pages[0]!.blocks.find((b) => b.name === "bc128") as LinearBarcodeBlock;
+  assert.equal(bc128.content, "INV-9999");
+  assert.equal(bc128.barColor, "#000033");
+  assert.equal(bc128.textColor, "#111111");
+  assert.equal(bc128.includetext, false);
+
+  const tbl1 = pages[0]!.blocks.find((b) => b.name === "tbl1") as TableBlock;
+  assert.deepEqual(tbl1.head, ["Product", "Count"]);
+  assert.equal(tbl1.content, JSON.stringify([["Notebook", "3"]]));
+  assert.equal(tbl1.repeatHead, true);
+  assert.deepEqual(tbl1.headWidthPercentages, [70, 30]);
+  assert.equal(tbl1.tableStyles.borderColor, "#222222");
+  assert.equal(tbl1.headStyles.fontName, "NotoSans-Bold");
+  assert.equal(tbl1.bodyStyles.alternateBackgroundColor, "#fafafa");
+
+  const chk1 = pages[0]!.blocks.find((b) => b.name === "chk1") as CheckboxBlock;
+  assert.equal(chk1.content, "false");
+
+  const rad1 = pages[0]!.blocks.find((b) => b.name === "rad1") as RadioGroupBlock;
+  assert.equal(rad1.group, "grpB");
+  assert.equal(rad1.color, "#00aa00");
+
+  const dt1 = pages[0]!.blocks.find((b) => b.name === "dt1") as DateBlock;
+  assert.equal(dt1.fontName, "NotoSans-Bold");
+  assert.equal(dt1.fontSize, 12);
+  assert.equal(dt1.format, "DD.MM.YYYY");
+
+  const tm1 = pages[0]!.blocks.find((b) => b.name === "tm1") as TimeBlock;
+  assert.equal(tm1.fontColor, "#333344");
+  assert.equal(tm1.locale, "de");
+
+  const svg1 = pages[0]!.blocks.find((b) => b.name === "svg1") as SvgBlock;
+  assert.equal(svg1.link, undefined);
+
+  const t1 = pages[0]!.blocks.find((b) => b.name === "p1-t1") as TextBlock;
+  assert.equal(t1.link, "mailto:hello@example.com");
+});
+
+test("validation rejects invalid barcodes, table, fields, svg, and links", () => {
+  const seed = applyOps(
+    makePages(),
+    [
+      { op: "add_block", page: 1, type: "table", name: "tbl1", x: 10, y: 120, width: 100, height: 30, table: { head: ["A", "B"], body: [["1", "2"]] } },
+    ],
+    [],
+    FONTS,
+  ).pages;
+
+  const { results } = applyOps(
+    seed,
+    [
+      { op: "add_block", page: 1, type: "ean13", x: 10, y: 10, width: 40, height: 15, text: "bad-ean" },
+      { op: "add_block", page: 1, type: "upca", x: 10, y: 10, width: 40, height: 15, text: "123" },
+      { op: "add_block", page: 1, type: "code39", x: 10, y: 10, width: 40, height: 15, text: "lowercase" },
+      { op: "add_block", page: 1, type: "date", x: 10, y: 10, width: 40, height: 10, text: "not-a-date" },
+      { op: "add_block", page: 1, type: "time", x: 10, y: 10, width: 40, height: 10, text: "99:99" },
+      { op: "add_block", page: 1, type: "svg", x: 10, y: 10, width: 20, height: 20, text: "<svg><script>alert(1)</script></svg>" },
+      { op: "add_block", page: 1, type: "checkbox", x: 10, y: 10, width: 10, height: 10, text: "maybe" },
+      { op: "set_text", block: "tbl1", text: "nope" },
+      { op: "set_table", block: "p1-t1", head: ["X"] },
+      { op: "set_table", block: "tbl1", body: [["only-one-col"]] },
+      { op: "set_link", block: "p1-t1", link: "javascript:alert(1)" },
+    ],
+    [],
+    FONTS,
+  );
+
+  for (const r of results) {
+    assert.equal(r.ok, false, `expected op ${r.index} (${r.op}) to fail`);
+    assert.ok(r.message && r.message.length > 0);
+  }
+});
+
+test("align, distribute, and reorder_block update geometry and z-order", () => {
+  const seed = applyOps(
+    makePages(),
+    [
+      { op: "add_block", page: 1, type: "rectangle", name: "b1", x: 10, y: 120, width: 20, height: 10 },
+      { op: "add_block", page: 1, type: "rectangle", name: "b2", x: 50, y: 140, width: 30, height: 20 },
+      { op: "add_block", page: 1, type: "rectangle", name: "b3", x: 100, y: 180, width: 20, height: 10 },
+      { op: "add_block", page: 2, type: "rectangle", name: "p2b", x: 10, y: 10, width: 20, height: 10 },
+    ],
+    [],
+    FONTS,
+  ).pages;
+
+  const { pages, results } = applyOps(
+    seed,
+    [
+      { op: "align", blocks: ["b1", "b2", "b3"], alignment: "top" },
+      { op: "distribute", blocks: ["b1", "b2", "b3"], axis: "horizontal" },
+      { op: "reorder_block", block: "b1", order: "front" },
+      { op: "reorder_block", block: "b3", order: "back" },
+      // Rejections: cross-page align, too few blocks for distribute
+      { op: "align", blocks: ["b1", "p2b"], alignment: "left" },
+      { op: "distribute", blocks: ["b1", "b2"], axis: "horizontal" },
+    ],
+    [],
+    FONTS,
+  );
+
+  assert.deepEqual(
+    results.map((r) => r.ok),
+    [true, true, true, true, false, false],
+  );
+  const b1 = pages[0]!.blocks.find((b) => b.name === "b1")!;
+  const b2 = pages[0]!.blocks.find((b) => b.name === "b2")!;
+  const b3 = pages[0]!.blocks.find((b) => b.name === "b3")!;
+  assert.equal(b1.position.y, 120);
+  assert.equal(b2.position.y, 120);
+  assert.equal(b3.position.y, 120);
+  // b1 at 10..30, b3 at 100..120 -> remaining gap = 70 - 30 = 40 -> 20 each -> b2.x = 50
+  assert.equal(b2.position.x, 50);
+
+  const names = pages[0]!.blocks.map((b) => b.name);
+  assert.equal(names[0], "b3");
+  assert.equal(names[names.length - 1], "b1");
+});
+
+test("applyOpsWithPlan supports page ops and builds bgPlan while sync applyOps rejects page ops", () => {
+  const { pages, results, bgPlan } = applyOpsWithPlan(
+    makePages(),
+    [
+      { op: "add_page", afterPage: 1, width: 100, height: 150 },
+      { op: "duplicate_page", page: 1 },
+      { op: "move_page", page: 3, toPage: 1 },
+      { op: "delete_page", page: 4 },
+    ],
+    [],
+    FONTS,
+    { allowPageOps: true },
+  );
+
+  assert.ok(results.every((r) => r.ok), JSON.stringify(results));
+  assert.equal(pages.length, 3);
+  assert.deepEqual(bgPlan, [
+    { kind: "blank", width: 100, height: 150 },
+    { kind: "existing", index: 0 },
+    { kind: "existing", index: 0 },
+  ]);
+
+  // Duplicated page has unique block names
+  const allNames = pages.flatMap((p) => p.blocks.map((b) => b.name));
+  assert.equal(new Set(allNames).size, allNames.length);
+
+  // Sync applyOps rejects page ops
+  const syncRes = applyOps(
+    makePages(),
+    [
+      { op: "add_page" },
+      { op: "duplicate_page", page: 1 },
+      { op: "delete_page", page: 2 },
+      { op: "move_page", page: 1, toPage: 2 },
+    ],
+    [],
+    FONTS,
+  );
+  assert.ok(syncRes.results.every((r) => !r.ok && r.message?.includes("applyEdits")));
+  assert.equal(syncRes.pages.length, 2);
 });

@@ -1440,16 +1440,44 @@ button.btn.danger:hover {
 }
 
 #design-snap-grid[aria-pressed="true"],
-#design-snap-grid.active {
+#design-snap-grid.active,
+#design-insert-btn[aria-expanded="true"] {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
   color: var(--text);
 }
 
+#design-app .design-insert-btn .caret {
+  width: 12px;
+  height: 12px;
+  opacity: 0.75;
+}
+
+#design-app .design-zoom-controls {
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+
+#design-app .design-zoom-controls .btn {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+
+#design-app .design-zoom-controls .btn.icon {
+  width: 24px;
+  padding: 0;
+}
+
+#design-app .design-zoom-reset {
+  min-width: 44px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 1340px) {
-  #design-app .design-shape-btn .label {
-    display: none;
-  }
   #design-app .topbar-actions .btn {
     padding: 0 7px;
     font-size: 12px;
@@ -1458,10 +1486,12 @@ button.btn.danger:hover {
     padding: 0;
     width: 28px;
   }
-  #design-app .design-page-controls .btn {
+  #design-app .design-page-controls .btn,
+  #design-app .design-zoom-controls .btn {
     padding: 0 6px;
   }
-  #design-app .design-page-controls .btn.icon {
+  #design-app .design-page-controls .btn.icon,
+  #design-app .design-zoom-controls .btn.icon {
     width: 24px;
     padding: 0;
   }
@@ -1602,6 +1632,196 @@ button.btn.danger:hover {
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
+}
+
+/* + Insert popover menu */
+#design-insert-menu {
+  position: fixed;
+  z-index: 65;
+  width: 316px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 8px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+#design-insert-menu[hidden] {
+  display: none;
+}
+
+#design-insert-menu .design-insert-section + .design-insert-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+#design-insert-menu .design-insert-heading {
+  padding: 2px 6px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+#design-insert-menu .design-insert-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+}
+
+#design-insert-menu .design-insert-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+}
+
+#design-insert-menu .design-insert-item:hover,
+#design-insert-menu .design-insert-item:focus-visible {
+  background: var(--panel-2);
+  border-color: var(--line-hover);
+  outline: none;
+}
+
+#design-insert-menu .design-insert-item svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+/* Design mode dialogs (SVG & Block Link) */
+#design-app .design-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--overlay);
+}
+
+#design-app .design-modal-backdrop[hidden] {
+  display: none;
+}
+
+#design-app .design-modal {
+  width: min(480px, 100%);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+#design-app .design-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+#design-app .design-modal-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+#design-app .design-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  overflow-y: auto;
+}
+
+#design-app .design-modal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#design-svg-input,
+#design-link-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+#design-svg-input {
+  min-height: 150px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#design-svg-input:focus,
+#design-link-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+#design-app .design-modal-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+#design-app .design-modal-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+#design-app .design-modal-error[hidden] {
+  display: none;
+}
+
+#design-app .design-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+#design-link-clear {
+  margin-right: auto;
+  color: var(--danger);
 }
 
 /* ==== Context menu (src/context-menu.ts) ==== */

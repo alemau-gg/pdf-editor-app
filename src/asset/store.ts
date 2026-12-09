@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { PDFDocument } from "pdf-lib";
 import { MAX_PDF_BYTES, titleFromFileName } from "../store.ts";
 import { getFontRegistry } from "./fonts.ts";
-import { applyOps as runOps, type DecodedOpImage } from "./ops.ts";
+import { applyOps as runOps, applyOpsWithPlan, type DecodedOpImage } from "./ops.ts";
 import { exportAssetPdf, readEmbeddedSource } from "./pdf-export.ts";
 import { importPdf } from "./pdf-import.ts";
 import type { AssetDoc, AssetOp, AssetPage, ImportReport, OpResult } from "./types.ts";
@@ -241,6 +241,70 @@ export const assetStore = {
       pages: nextPages,
     };
     return { ok: true, doc: put(updated), results };
+  },
+
+  async applyEdits(
+    id: string,
+    baseVersion: number,
+    ops: AssetOp[],
+    images: ReadonlyArray<DecodedOpImage>,
+  ): Promise<
+    | { ok: true; doc: AssetDoc; results: OpResult[] }
+    | { ok: false; reason: "unknown" | "conflict"; doc?: AssetDoc }
+  > {
+    pruneAll();
+    const existing = docs.get(id)?.value;
+    const background = backgrounds.get(id)?.value;
+    if (!existing) return { ok: false, reason: "unknown" };
+    if (existing.version !== baseVersion) {
+      return { ok: false, reason: "conflict", doc: structuredClone(existing) };
+    }
+
+    const { pages: nextPages, results, bgPlan } = applyOpsWithPlan(existing.pages, ops, images, getFontRegistry(), {
+      allowPageOps: true,
+    });
+    const bgPlanIsIdentity =
+      bgPlan.length === existing.pages.length &&
+      bgPlan.every((entry, idx) => entry.kind === "existing" && entry.index === idx);
+
+    if (bgPlanIsIdentity && isDeepStrictEqual(existing.pages, nextPages)) {
+      return { ok: true, doc: put(existing), results };
+    }
+
+    let nextBackground: Uint8Array | undefined;
+    if (!bgPlanIsIdentity) {
+      if (!background) {
+        return { ok: false, reason: "unknown" };
+      }
+      const srcBg = await PDFDocument.load(background, { ignoreEncryption: true, updateMetadata: false });
+      const outBg = await PDFDocument.create();
+      for (const entry of bgPlan) {
+        if (entry.kind === "existing") {
+          const [copied] = await outBg.copyPages(srcBg, [entry.index]);
+          outBg.addPage(copied!);
+        } else {
+          outBg.addPage([entry.width * MM2PT, entry.height * MM2PT]);
+        }
+      }
+      nextBackground = new Uint8Array(await outBg.save());
+    }
+
+    const latest = docs.get(id)?.value;
+    if (!latest) {
+      return { ok: false, reason: "unknown" };
+    }
+    if (latest.version !== baseVersion) {
+      return { ok: false, reason: "conflict", doc: structuredClone(latest) };
+    }
+
+    const updated: AssetDoc = {
+      ...latest,
+      version: latest.version + 1,
+      updatedAt: new Date().toISOString(),
+      lastEditedBy: "agent",
+      pages: nextPages,
+    };
+    return { ok: true, doc: put(updated, nextBackground), results };
   },
 
   async mutatePages(id: string, input: MutatePagesInput): Promise<MutatePagesResult> {

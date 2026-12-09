@@ -59,6 +59,7 @@ interface ShowTextEvent {
   font: string;
   fsize: number;
   inForm: boolean;
+  invisible: boolean;
 }
 
 interface RawImageDraw {
@@ -89,6 +90,7 @@ interface ExtractedTextItem {
   pdfFont: string;
   fontKey: string;
   inForm: boolean;
+  invisible: boolean;
 }
 
 interface LineSegment {
@@ -831,6 +833,53 @@ function widenTextBoxes(
   });
 }
 
+function computeClippedUnionArea(
+  rects: Array<{ x0: number; y0: number; x1: number; y1: number }>,
+  pageW: number,
+  pageH: number,
+): number {
+  const clipped: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+  for (const r of rects) {
+    const x0 = Math.max(0, Math.min(pageW, r.x0));
+    const y0 = Math.max(0, Math.min(pageH, r.y0));
+    const x1 = Math.max(0, Math.min(pageW, r.x1));
+    const y1 = Math.max(0, Math.min(pageH, r.y1));
+    if (x1 > x0 && y1 > y0) clipped.push({ x0, y0, x1, y1 });
+  }
+  if (clipped.length === 0) return 0;
+
+  const xs = [...new Set(clipped.flatMap((r) => [r.x0, r.x1]))].sort((a, b) => a - b);
+  let area = 0;
+  for (let i = 0; i < xs.length - 1; i++) {
+    const dx = xs[i + 1] - xs[i];
+    if (dx <= 0) continue;
+    const intervals: Array<[number, number]> = [];
+    for (const r of clipped) {
+      if (r.x0 <= xs[i] && r.x1 >= xs[i + 1]) {
+        intervals.push([r.y0, r.y1]);
+      }
+    }
+    if (intervals.length === 0) continue;
+    intervals.sort((a, b) => a[0] - b[0]);
+    let coveredY = 0;
+    let curStart = intervals[0][0];
+    let curEnd = intervals[0][1];
+    for (let k = 1; k < intervals.length; k++) {
+      const [s, e] = intervals[k];
+      if (s <= curEnd) {
+        if (e > curEnd) curEnd = e;
+      } else {
+        coveredY += curEnd - curStart;
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    coveredY += curEnd - curStart;
+    area += dx * coveredY;
+  }
+  return area;
+}
+
 function failReport(bytes: Uint8Array, reason: string, pages = 0, warnings: string[] = []): {
   pages: AssetPage[];
   background: Uint8Array;
@@ -904,6 +953,8 @@ export async function importPdf(
   const pages: AssetPage[] = [];
   let totalTextBlocks = 0;
   let totalImages = 0;
+  let contentPages = 0;
+  let fullPageScanPages = 0;
 
   try {
     const numPages = pdfjsDoc.numPages;
@@ -938,9 +989,16 @@ export async function importPdf(
       let fill = "#000000";
       let font = "";
       let fsize = 0;
+      let textRenderingMode = 0;
       let ctm: Matrix = [1, 0, 0, 1, 0, 0];
       let formDepth = 0;
-      const stateStack: Array<{ fill: string; font: string; fsize: number; ctm: Matrix }> = [];
+      const stateStack: Array<{
+        fill: string;
+        font: string;
+        fsize: number;
+        textRenderingMode: number;
+        ctm: Matrix;
+      }> = [];
       const events: ShowTextEvent[] = [];
       const rawImages: RawImageDraw[] = [];
       const unhandledColorOps = new Set<string>();
@@ -950,18 +1008,18 @@ export async function importPdf(
         const a = ol.argsArray[i] ?? [];
         switch (op) {
           case OPS.save:
-            stateStack.push({ fill, font, fsize, ctm: [...ctm] as Matrix });
+            stateStack.push({ fill, font, fsize, textRenderingMode, ctm: [...ctm] as Matrix });
             break;
           case OPS.restore: {
             const s = stateStack.pop();
-            if (s) ({ fill, font, fsize, ctm } = s);
+            if (s) ({ fill, font, fsize, textRenderingMode, ctm } = s);
             break;
           }
           case OPS.transform:
             if (a.length >= 6) ctm = mulMatrix(ctm, a.slice(0, 6) as Matrix);
             break;
           case OPS.paintFormXObjectBegin:
-            stateStack.push({ fill, font, fsize, ctm: [...ctm] as Matrix });
+            stateStack.push({ fill, font, fsize, textRenderingMode, ctm: [...ctm] as Matrix });
             formDepth++;
             if (Array.isArray(a[0]) && a[0].length >= 6) {
               ctm = mulMatrix(ctm, a[0].slice(0, 6) as Matrix);
@@ -970,9 +1028,12 @@ export async function importPdf(
           case OPS.paintFormXObjectEnd: {
             formDepth = Math.max(0, formDepth - 1);
             const s = stateStack.pop();
-            if (s) ({ fill, font, fsize, ctm } = s);
+            if (s) ({ fill, font, fsize, textRenderingMode, ctm } = s);
             break;
           }
+          case OPS.setTextRenderingMode:
+            textRenderingMode = typeof a[0] === "number" ? a[0] : 0;
+            break;
           case OPS.setFillRGBColor: {
             const parsed = parseRgbColor(a);
             if (parsed) fill = parsed;
@@ -1001,7 +1062,7 @@ export async function importPdf(
               .filter((x): x is { unicode?: string } => Boolean(x) && typeof x === "object")
               .map((x) => x.unicode ?? "")
               .join("");
-            events.push({ str, fill, font, fsize, inForm: formDepth > 0 });
+            events.push({ str, fill, font, fsize, inForm: formDepth > 0, invisible: textRenderingMode === 3 });
             break;
           }
           case OPS.paintImageXObject: {
@@ -1138,6 +1199,7 @@ export async function importPdf(
           pdfFont,
           fontKey: resolved.fontKey,
           inForm: e.inForm,
+          invisible: e.invisible,
         });
       }
 
@@ -1155,6 +1217,9 @@ export async function importPdf(
       let rotatedTextCount = 0;
       const editableItems: ExtractedTextItem[] = [];
       for (const item of alignedItems) {
+        if (item.invisible) {
+          continue;
+        }
         if (item.inForm) {
           formTextCount++;
           continue;
@@ -1255,7 +1320,8 @@ export async function importPdf(
       // Stage D: strip upright BT..ET blocks and imported image Do calls from this page's stream.
       const cuts: Array<[number, number]> = [];
       let dCtm: Matrix = [1, 0, 0, 1, 0, 0];
-      const dStack: Matrix[] = [];
+      let dTrMode = 0;
+      const dStack: Array<{ ctm: Matrix; trMode: number }> = [];
       let keptTextBlocks = 0;
       const keptXObjectNames = new Set<string>();
 
@@ -1264,32 +1330,49 @@ export async function importPdf(
         if (tk.k !== "tok") continue;
 
         if (tk.t === "q") {
-          dStack.push([...dCtm] as Matrix);
+          dStack.push({ ctm: [...dCtm] as Matrix, trMode: dTrMode });
         } else if (tk.t === "Q") {
           const prev = dStack.pop();
-          if (prev) dCtm = prev;
+          if (prev) {
+            dCtm = prev.ctm;
+            dTrMode = prev.trMode;
+          }
         } else if (tk.t === "cm") {
           const m = parseSixNumbers(tokens, i);
           if (m) dCtm = mulMatrix(dCtm, m);
+        } else if (tk.t === "Tr") {
+          if (i > 0 && tokens[i - 1].k === "tok") {
+            const v = Number(tokens[i - 1].t);
+            if (Number.isFinite(v)) dTrMode = v;
+          }
         } else if (tk.t === "BT") {
           let j = i + 1;
           let tm: Matrix = [1, 0, 0, 1, 0, 0];
           let hasRotatedText = false;
+          let hasInvisibleText = false;
           while (j < tokens.length && !(tokens[j].t === "ET" && tokens[j].k === "tok")) {
             if (tokens[j].k === "tok") {
               if (tokens[j].t === "Tm") {
                 const m = parseSixNumbers(tokens, j);
                 if (m) tm = m;
+              } else if (tokens[j].t === "Tr") {
+                if (j > 0 && tokens[j - 1].k === "tok") {
+                  const v = Number(tokens[j - 1].t);
+                  if (Number.isFinite(v)) dTrMode = v;
+                }
               } else if (tokens[j].t === "Tj" || tokens[j].t === "TJ" || tokens[j].t === "'" || tokens[j].t === "\"") {
                 if (isRotatedOrSkewedMatrix(mulMatrix(dCtm, tm))) {
                   hasRotatedText = true;
+                }
+                if (dTrMode === 3) {
+                  hasInvisibleText = true;
                 }
               }
             }
             j++;
           }
           if (j < tokens.length) {
-            if (hasRotatedText) {
+            if (hasRotatedText || hasInvisibleText) {
               keptTextBlocks++;
             } else {
               cuts.push([tokens[i].st, tokens[j].en]);
@@ -1409,6 +1492,13 @@ export async function importPdf(
         pageBlocks.push(imgBlock);
       });
 
+      if (textSpecs.length > 0 || rawImages.length > 0) {
+        contentPages++;
+        if (textSpecs.length === 0 && computeClippedUnionArea(rawImages, pageW, pageH) >= 0.85 * pageW * pageH) {
+          fullPageScanPages++;
+        }
+      }
+
       totalTextBlocks += textSpecs.length;
       totalImages += importedImages.length;
 
@@ -1417,6 +1507,15 @@ export async function importPdf(
         height: r2(pageH * PT2MM),
         blocks: pageBlocks,
       });
+    }
+
+    if (totalTextBlocks === 0 && contentPages > 0 && fullPageScanPages === contentPages) {
+      return failReport(
+        bytes,
+        "This PDF appears to be a scanned image without editable vector text. Opening in Touch-Up mode (where you can run OCR to make text searchable and editable).",
+        numPages,
+        warnings,
+      );
     }
 
     if (totalTextBlocks === 0 && totalImages === 0) {

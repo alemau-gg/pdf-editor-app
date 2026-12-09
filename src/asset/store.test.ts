@@ -421,3 +421,107 @@ test("POST /api/assets/:id/pages returns 200, 409, 404, and 400 as expected", as
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });
+
+test("applyEdits supports atomic block and page ops with background PDF sync and lossless export", async () => {
+  const created = await assetStore.createFromPdf(await multiPageDesignPdf(), "edits-pages.pdf");
+  assert.ok(created.doc);
+  const { id } = created.doc;
+
+  // Batch: add blank page after page 1, add block to that new page 2, duplicate page 1 -> page 2, move page 4 -> page 1, delete page 3
+  const res = await assetStore.applyEdits(
+    id,
+    1,
+    [
+      { op: "add_page", afterPage: 1, width: 150, height: 200 },
+      { op: "add_block", page: 2, type: "text", name: "p2-note", x: 10, y: 15, width: 100, height: 12, text: "Blank page note" },
+      { op: "duplicate_page", page: 1 },
+      { op: "move_page", page: 4, toPage: 1 },
+      { op: "delete_page", page: 3 },
+    ],
+    [],
+  );
+
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.equal(res.doc.version, 2);
+  assert.equal(res.doc.lastEditedBy, "agent");
+  assert.ok(res.results.every((r) => r.ok), JSON.stringify(res.results));
+  assert.equal(res.doc.pages.length, 3);
+  // Page 0 is moved original page 1 (595.28pt -> ~210mm)
+  assert.ok(Math.abs(res.doc.pages[0]!.width - 595.28 * PT2MM) < 0.1);
+  // Page 1 is original page 0 (400pt -> ~141.1mm)
+  assert.ok(Math.abs(res.doc.pages[1]!.width - 400 * PT2MM) < 0.1);
+  // Page 2 is the added blank 150x200 mm page with the added block
+  assert.ok(Math.abs(res.doc.pages[2]!.width - 150) < 0.1);
+  assert.ok(Math.abs(res.doc.pages[2]!.height - 200) < 0.1);
+  assert.equal(res.doc.pages[2]!.blocks[0]?.name, "p2-note");
+  const allNames = res.doc.pages.flatMap((p) => p.blocks.map((b) => b.name));
+  assert.equal(new Set(allNames).size, allNames.length);
+
+  const bgDoc = await PDFDocument.load(assetStore.getBackground(id)!);
+  assert.equal(bgDoc.getPageCount(), 3);
+  assert.ok(Math.abs(bgDoc.getPage(0).getSize().width - 595.28) < 0.5);
+  assert.ok(Math.abs(bgDoc.getPage(1).getSize().width - 400) < 0.5);
+  assert.ok(Math.abs(bgDoc.getPage(2).getSize().width * PT2MM - 150) < 0.5);
+
+  const exported = await assetStore.exportPdf(id);
+  const reopened = await assetStore.createFromPdf(exported, "edits-reopened.pdf");
+  assert.ok(reopened.doc);
+  assert.equal(reopened.doc.version, 2);
+  assert.deepEqual(reopened.doc.pages, res.doc.pages);
+});
+
+test("applyEdits handles no-op, unknown id, stale baseVersion, concurrent conflict, and sync applyOps rejects page ops", async () => {
+  const created = await assetStore.createFromPdf(await multiPageDesignPdf(), "edits-edge.pdf");
+  assert.ok(created.doc);
+  const { id, pages } = created.doc;
+  const firstText = pages[0]!.blocks.find((b): b is TextBlock => b.type === "text")!;
+
+  // Unknown id
+  assert.deepEqual(await assetStore.applyEdits("missing-doc", 1, [], []), { ok: false, reason: "unknown" });
+
+  // No-op keeps version 1
+  const noop = await assetStore.applyEdits(
+    id,
+    1,
+    [
+      { op: "set_text", block: firstText.name, text: firstText.content },
+      { op: "move_page", page: 1, toPage: 1 },
+    ],
+    [],
+  );
+  assert.equal(noop.ok, true);
+  if (noop.ok) assert.equal(noop.doc.version, 1);
+
+  // Sync applyOps rejects page ops without modifying pages or background
+  const syncPageOp = assetStore.applyOps(id, 1, [{ op: "add_page" }], []);
+  assert.equal(syncPageOp.ok, true);
+  if (syncPageOp.ok) {
+    assert.equal(syncPageOp.results[0]!.ok, false);
+    assert.match(syncPageOp.results[0]!.message!, /applyEdits/);
+    assert.equal(syncPageOp.doc.version, 1);
+    assert.equal(syncPageOp.doc.pages.length, 2);
+  }
+
+  // Concurrent modification while applyEdits awaits PDF rebuild triggers conflict check after await
+  const pendingEdit = assetStore.applyEdits(id, 1, [{ op: "add_page" }], []);
+  const syncWin = assetStore.applyOps(id, 1, [{ op: "set_text", block: firstText.name, text: "Sync wins" }], []);
+  assert.equal(syncWin.ok, true);
+  if (syncWin.ok) assert.equal(syncWin.doc.version, 2);
+
+  const raceResult = await pendingEdit;
+  assert.equal(raceResult.ok, false);
+  if (!raceResult.ok) {
+    assert.equal(raceResult.reason, "conflict");
+    assert.equal(raceResult.doc?.version, 2);
+  }
+  assert.equal(assetStore.get(id)!.pages.length, 2);
+
+  // Stale baseVersion before work also returns conflict
+  const stale = await assetStore.applyEdits(id, 1, [{ op: "add_page" }], []);
+  assert.equal(stale.ok, false);
+  if (!stale.ok) {
+    assert.equal(stale.reason, "conflict");
+    assert.equal(stale.doc?.version, 2);
+  }
+});

@@ -16,15 +16,24 @@ import {
 } from "./src/asset/ops.ts";
 import { assetStore } from "./src/asset/store.ts";
 import type { AssetDoc, AssetOp } from "./src/asset/types.ts";
-import { base64DecodedLength } from "./src/asset/validate.ts";
+import { base64DecodedLength, validateLinkUrl } from "./src/asset/validate.ts";
 
 export { MAX_OP_IMAGE_BYTES, MAX_OP_IMAGES_PER_CALL, MAX_OP_IMAGES_TOTAL_BYTES };
+import { isOcrAvailable, ocrPdf } from "./src/ocr.ts";
 import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import { docToPdf } from "./src/pdf-export.ts";
+import { inspectPdfForms } from "./src/pdf-forms.ts";
 import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, titleFromFileName } from "./src/store.ts";
-import type { PdfDoc } from "./src/types.ts";
-import { docSummary, fileSlug } from "./src/types.ts";
+import type {
+  Component,
+  ComponentType,
+  HeaderFooterConfig,
+  PdfDoc,
+  PdfMetadata,
+  WatermarkConfig,
+} from "./src/types.ts";
+import { blankPage, clampComponent, defaultComponent, docSummary, fileSlug, rotatedSize } from "./src/types.ts";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const EDITOR_URI = "ui://pdf-editor/editor.html";
@@ -45,6 +54,11 @@ const docSchema = z.object({
   updatedAt: z.string().optional(),
   fileName: z.string().optional(),
   hasSource: z.boolean().optional(),
+  watermark: z.record(z.string(), z.unknown()).nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+  headerFooter: z.record(z.string(), z.unknown()).nullable().optional(),
+  formValues: z.record(z.string(), z.union([z.string(), z.boolean()])).optional(),
+  flattenForms: z.boolean().optional(),
   pages: z.array(z.record(z.string(), z.unknown())),
 });
 
@@ -83,28 +97,107 @@ const assetDocIdSchema = z.string().describe("Asset id returned by open_asset_ed
 
 const textStyleSchema = z
   .object({
-    fontName: z.string().optional().describe("Font key from the server font registry, e.g. NotoSans-Regular or NotoSans-Bold (text)."),
-    fontSize: z.number().optional().describe("Font size in pt (1–400, text)."),
-    fontColor: z.string().optional().describe("Hex colour as #rrggbb or #rgb (text)."),
+    fontName: z.string().optional().describe("Font key from the server font registry, e.g. NotoSans-Regular or NotoSans-Bold (text/date/time)."),
+    fontSize: z.number().optional().describe("Font size in pt (1–400, text/date/time)."),
+    fontColor: z.string().optional().describe("Hex colour as #rrggbb or #rgb (text/date/time)."),
     lineHeight: z.number().optional().describe("Line height multiplier (> 0, text)."),
-    alignment: z.enum(["left", "center", "right", "justify"]).optional().describe("Horizontal text alignment (text)."),
+    alignment: z.enum(["left", "center", "right", "justify"]).optional().describe("Horizontal alignment (text/date/time)."),
     verticalAlignment: z.enum(["top", "middle", "bottom"]).optional().describe("Vertical text alignment (text)."),
-    characterSpacing: z.number().optional().describe("Extra letter spacing in pt (text)."),
+    characterSpacing: z.number().optional().describe("Extra letter spacing in pt (text/date/time)."),
     opacity: z.number().optional().describe("Opacity between 0 and 1 (all styled blocks)."),
     borderWidth: z.number().optional().describe("Border width in mm >= 0 (rectangle/ellipse)."),
     borderColor: z.string().optional().describe("Border hex colour #rrggbb/#rgb or empty string for none (rectangle/ellipse)."),
-    color: z.string().optional().describe("Fill hex colour #rrggbb/#rgb or empty string for transparent (rectangle/ellipse), or line hex colour (line)."),
+    color: z.string().optional().describe("Fill hex colour #rrggbb/#rgb or empty string for transparent (rectangle/ellipse), line colour (line), or check colour (checkbox/radioGroup)."),
     radius: z.number().optional().describe("Corner radius in mm >= 0 (rectangle/ellipse)."),
-    backgroundColor: z.string().optional().describe("Background hex colour #rrggbb/#rgb (qrcode, or text with empty string allowed)."),
-    barColor: z.string().optional().describe("QR bar hex colour #rrggbb or #rgb (qrcode)."),
+    backgroundColor: z.string().optional().describe("Background hex colour #rrggbb/#rgb (barcodes, or text/date/time with empty string allowed)."),
+    barColor: z.string().optional().describe("Barcode bar hex colour #rrggbb or #rgb (qrcode and linear barcodes)."),
+    textColor: z.string().optional().describe("Human-readable text hex colour #rrggbb or #rgb (linear barcodes)."),
+    includetext: z.boolean().optional().describe("Whether to display human-readable text under linear barcodes."),
+    group: z.string().optional().describe("Radio group name (radioGroup)."),
+    format: z.string().optional().describe("Date/time display format string, e.g. yyyy/MM/dd or HH:mm (date/time)."),
+    locale: z.string().optional().describe("Locale code, e.g. en or de (date/time)."),
+    link: z.string().optional().describe("Clickable URI (http:, https:, or mailto:) or empty string to clear."),
   })
-  .describe("Style fields to update (text, rectangle, ellipse, line, or qrcode).");
+  .describe("Style and metadata fields to update on a block.");
+
+const tableBoxDimensionSchema = z.union([
+  z.number(),
+  z.object({
+    top: z.number().optional(),
+    right: z.number().optional(),
+    bottom: z.number().optional(),
+    left: z.number().optional(),
+  }),
+]);
+
+const tableCellStylePatchSchema = z.object({
+  fontName: z.string().optional(),
+  alignment: z.enum(["left", "center", "right", "justify"]).optional(),
+  verticalAlignment: z.enum(["top", "middle", "bottom"]).optional(),
+  fontSize: z.number().optional(),
+  lineHeight: z.number().optional(),
+  characterSpacing: z.number().optional(),
+  fontColor: z.string().optional(),
+  backgroundColor: z.string().optional(),
+  borderColor: z.string().optional(),
+  borderWidth: tableBoxDimensionSchema.optional(),
+  padding: tableBoxDimensionSchema.optional(),
+});
+
+const tableBodyStylePatchSchema = tableCellStylePatchSchema.extend({
+  alternateBackgroundColor: z.string().optional(),
+});
+
+const tableColumnStylesSchema = z.object({
+  alignment: z.record(z.string(), z.enum(["left", "center", "right", "justify"])).optional(),
+  verticalAlignment: z.record(z.string(), z.enum(["top", "middle", "bottom"])).optional(),
+  cellType: z.record(z.string(), z.enum(["text", "image"])).optional(),
+  imageHeightMode: z.record(z.string(), z.enum(["fixed", "auto"])).optional(),
+  imageHeight: z.record(z.string(), z.number()).optional(),
+});
+
+const tablePatchSchema = z.object({
+  head: z.array(z.string()).optional().describe("Table header row labels."),
+  body: z.array(z.array(z.string())).optional().describe("Table body rows (2D string array)."),
+  showHead: z.boolean().optional(),
+  repeatHead: z.boolean().optional(),
+  headWidthPercentages: z.array(z.number()).optional().describe("Column width percentages summing to 100."),
+  tableStyles: z
+    .object({
+      borderColor: z.string().optional(),
+      borderWidth: z.number().optional(),
+    })
+    .optional(),
+  headStyles: tableCellStylePatchSchema.optional(),
+  bodyStyles: tableBodyStylePatchSchema.optional(),
+  columnStyles: tableColumnStylesSchema.optional(),
+});
+
+const assetBlockTypeEnum = z.enum([
+  "text",
+  "image",
+  "rectangle",
+  "ellipse",
+  "line",
+  "qrcode",
+  "code128",
+  "ean13",
+  "code39",
+  "upca",
+  "pdf417",
+  "table",
+  "checkbox",
+  "radioGroup",
+  "date",
+  "time",
+  "svg",
+]);
 
 const assetOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("set_text"),
-    block: z.string().describe("Text or qrcode block name from get_asset, e.g. p1-t1 or p1-qr1."),
-    text: z.string().describe("New full text or QR payload content for the block."),
+    block: z.string().describe("Block name from get_asset (text, barcode, checkbox, radioGroup, date, time, or svg)."),
+    text: z.string().describe('New content for the block (use "true"/"false" for checkbox/radioGroup, SVG markup for svg).'),
   }),
   z.object({
     op: z.literal("set_image"),
@@ -113,8 +206,18 @@ const assetOpSchema = z.discriminatedUnion("op", [
   }),
   z.object({
     op: z.literal("set_style"),
-    block: z.string().describe("Block name from get_asset (text, rectangle, ellipse, line, or qrcode)."),
+    block: z.string().describe("Block name from get_asset."),
     style: textStyleSchema,
+  }),
+  z.object({
+    op: z.literal("set_table"),
+    block: z.string().describe("Table block name from get_asset."),
+    ...tablePatchSchema.shape,
+  }),
+  z.object({
+    op: z.literal("set_link"),
+    block: z.string().describe("Block name from get_asset."),
+    link: z.string().describe("Clickable URI (http:, https:, or mailto:) or empty string to remove."),
   }),
   z.object({
     op: z.literal("move"),
@@ -133,19 +236,211 @@ const assetOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("add_block"),
     page: z.number().int().describe("1-based page number."),
-    type: z.enum(["text", "image", "rectangle", "ellipse", "line", "qrcode"]).describe("Block type: text, image, rectangle, ellipse, line, or qrcode."),
+    type: assetBlockTypeEnum.describe("Block type: text, image, rectangle, ellipse, line, qrcode, code128, ean13, code39, upca, pdf417, table, checkbox, radioGroup, date, time, or svg."),
     x: z.number().describe("Left coordinate in mm from the page's left edge."),
     y: z.number().describe("Top coordinate in mm from the page's top edge."),
     width: z.number().describe("Width in mm (> 0)."),
     height: z.number().describe("Height in mm (> 0)."),
-    text: z.string().optional().describe("Initial content (for type 'text' or 'qrcode')."),
-    style: textStyleSchema.optional().describe("Optional style overrides for text, rectangle, ellipse, line, or qrcode."),
+    text: z.string().optional().describe("Initial content (for text, barcodes, checkbox, radioGroup, date, time, or svg)."),
+    style: textStyleSchema.optional().describe("Optional style overrides matching the block type."),
     image: z.number().int().min(0).optional().describe("0-based index into `images` (required for type 'image', JPEG/PNG only)."),
     name: z.string().optional().describe("Optional unique block name; auto-generated as p{page}-{prefix}{n} if omitted."),
+    group: z.string().optional().describe("Radio group name (for type 'radioGroup')."),
+    format: z.string().optional().describe("Date/time display format (for type 'date' or 'time')."),
+    link: z.string().optional().describe("Optional clickable URI (http:, https:, or mailto:)."),
+    table: tablePatchSchema.optional().describe("Initial table structure and styling (for type 'table')."),
   }),
   z.object({
     op: z.literal("delete_block"),
     block: z.string().describe("Block name from get_asset to remove."),
+  }),
+  z.object({
+    op: z.literal("add_page"),
+    afterPage: z.number().int().optional().describe("1-based page after which to insert (0 = before page 1; defaults to end)."),
+    width: z.number().optional().describe("New page width in mm (> 0; defaults to adjacent page or 210 mm)."),
+    height: z.number().optional().describe("New page height in mm (> 0; defaults to adjacent page or 297 mm)."),
+  }),
+  z.object({
+    op: z.literal("duplicate_page"),
+    page: z.number().int().describe("1-based page number to duplicate."),
+  }),
+  z.object({
+    op: z.literal("delete_page"),
+    page: z.number().int().describe("1-based page number to delete (cannot delete the only page)."),
+  }),
+  z.object({
+    op: z.literal("move_page"),
+    page: z.number().int().describe("1-based source page number."),
+    toPage: z.number().int().describe("1-based destination page number."),
+  }),
+  z.object({
+    op: z.literal("align"),
+    blocks: z.array(z.string()).describe("At least 2 distinct block names on the same page to align."),
+    alignment: z.enum(["left", "center", "right", "top", "middle", "bottom"]).describe("Alignment edge or axis."),
+  }),
+  z.object({
+    op: z.literal("distribute"),
+    blocks: z.array(z.string()).describe("At least 3 distinct block names on the same page to distribute evenly."),
+    axis: z.enum(["horizontal", "vertical"]).describe("Distribution axis."),
+  }),
+  z.object({
+    op: z.literal("reorder_block"),
+    block: z.string().describe("Block name from get_asset to reorder in z-order."),
+    order: z.enum(["front", "back", "forward", "backward"]).describe("Z-order movement within its page."),
+  }),
+]);
+
+const pdfEditOpSchema = z.discriminatedUnion("op", [
+  z.object({
+    op: z.literal("set_watermark"),
+    watermark: z
+      .object({
+        text: z.string().describe("Watermark text; empty string clears the watermark."),
+        opacity: z.number().min(0).max(1).optional(),
+        fontSize: z.number().min(4).max(200).optional(),
+        color: z.string().optional(),
+        angle: z.number().optional(),
+      })
+      .nullable()
+      .describe("Diagonal watermark config, or null to remove."),
+  }),
+  z.object({
+    op: z.literal("set_metadata"),
+    metadata: z
+      .object({
+        title: z.string().optional(),
+        author: z.string().optional(),
+        subject: z.string().optional(),
+        keywords: z.string().optional(),
+      })
+      .nullable()
+      .describe("PDF metadata fields, or null to clear."),
+  }),
+  z.object({
+    op: z.literal("set_header_footer"),
+    headerFooter: z
+      .object({
+        headerLeft: z.string().optional(),
+        headerCenter: z.string().optional(),
+        headerRight: z.string().optional(),
+        footerLeft: z.string().optional(),
+        footerCenter: z.string().optional(),
+        footerRight: z.string().optional(),
+        fontSize: z.number().min(4).max(48).optional(),
+        color: z.string().optional(),
+        pageNumbers: z.boolean().optional(),
+        startPage: z.number().int().min(1).optional(),
+      })
+      .nullable()
+      .describe("Repeating header/footer and page number configuration, or null to remove."),
+  }),
+  z.object({
+    op: z.literal("set_form_values"),
+    values: z
+      .record(z.string(), z.union([z.string(), z.boolean(), z.null()]))
+      .describe("AcroForm field values keyed by field name (string for text/dropdown/radio/optionList, boolean for checkbox, null to clear)."),
+  }),
+  z.object({
+    op: z.literal("set_flatten_forms"),
+    flatten: z.boolean().describe("When true, flatten AcroForm fields into static page content on export."),
+  }),
+  z.object({
+    op: z.literal("rotate_page"),
+    page: z.number().int().describe("1-based page number."),
+    by: z.union([z.literal(90), z.literal(-90), z.literal(180), z.literal(270)]).describe("Rotation increment in degrees."),
+  }),
+  z.object({
+    op: z.literal("crop_page"),
+    page: z.number().int().describe("1-based page number."),
+    cropBox: z
+      .object({
+        x: z.number().min(0),
+        y: z.number().min(0),
+        width: z.number().positive(),
+        height: z.number().positive(),
+      })
+      .nullable()
+      .describe("Crop box in displayed page points (top-left origin), or null to clear."),
+  }),
+  z.object({
+    op: z.literal("delete_page"),
+    page: z.number().int().describe("1-based page number to delete (cannot delete the only page)."),
+  }),
+  z.object({
+    op: z.literal("move_page"),
+    page: z.number().int().describe("1-based source page number."),
+    toPage: z.number().int().describe("1-based destination page number."),
+  }),
+  z.object({
+    op: z.literal("add_page"),
+    afterPage: z.number().int().optional().describe("1-based page after which to insert (0 = before page 1; defaults to end)."),
+    width: z.number().positive().optional().describe("Page width in pt (defaults to adjacent page or A4)."),
+    height: z.number().positive().optional().describe("Page height in pt (defaults to adjacent page or A4)."),
+  }),
+  z.object({
+    op: z.literal("add_component"),
+    page: z.number().int().describe("1-based page number."),
+    type: z.enum(["text", "image", "rect", "arrow", "pen", "highlight", "whiteout", "stamp"]),
+    x: z.number().describe("Left coordinate in displayed page pt."),
+    y: z.number().describe("Top coordinate in displayed page pt."),
+    width: z.number().positive().optional(),
+    height: z.number().positive().optional(),
+    name: z.string().optional(),
+    text: z.string().optional(),
+    fontSize: z.number().positive().optional(),
+    fontWeight: z.number().optional(),
+    fontFamily: z.string().optional(),
+    color: z.string().optional(),
+    textAlign: z.enum(["left", "center", "right"]).optional(),
+    lineHeight: z.number().positive().optional(),
+    background: z.string().optional(),
+    borderRadius: z.number().min(0).optional(),
+    border: z.string().optional(),
+    padding: z.number().min(0).optional(),
+    opacity: z.number().min(0).max(1).optional(),
+    role: z.enum(["whiteout", "highlight", "signature", "stamp"]).optional(),
+    blend: z.literal("multiply").optional(),
+    image: z.number().int().min(0).optional().describe("0-based index into `images` (required for type 'image')."),
+    objectFit: z.enum(["cover", "contain", "fill"]).optional(),
+    points: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+    x2: z.number().optional(),
+    y2: z.number().optional(),
+    strokeWidth: z.number().positive().optional(),
+    arrowhead: z.boolean().optional(),
+    link: z.string().optional().describe("Optional clickable URI (http:, https:, or mailto:)."),
+  }),
+  z.object({
+    op: z.literal("update_component"),
+    id: z.string().describe("Component id to update."),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    width: z.number().positive().optional(),
+    height: z.number().positive().optional(),
+    name: z.string().optional(),
+    text: z.string().optional(),
+    fontSize: z.number().positive().optional(),
+    fontWeight: z.number().optional(),
+    fontFamily: z.string().optional(),
+    color: z.string().optional(),
+    textAlign: z.enum(["left", "center", "right"]).optional(),
+    lineHeight: z.number().positive().optional(),
+    background: z.string().optional(),
+    borderRadius: z.number().min(0).optional(),
+    border: z.string().optional(),
+    padding: z.number().min(0).optional(),
+    opacity: z.number().min(0).max(1).optional(),
+    image: z.number().int().min(0).optional(),
+    objectFit: z.enum(["cover", "contain", "fill"]).optional(),
+    points: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+    x2: z.number().optional(),
+    y2: z.number().optional(),
+    strokeWidth: z.number().positive().optional(),
+    arrowhead: z.boolean().optional(),
+    link: z.string().optional().describe("Clickable URI (http:, https:, or mailto:) or empty string to remove."),
+  }),
+  z.object({
+    op: z.literal("delete_component"),
+    id: z.string().describe("Component id to delete."),
   }),
 ]);
 
@@ -342,11 +637,12 @@ export function createServer(baseUrl = ""): McpServer {
     {
       instructions: [
         "PDF editor with two modes:",
-        "1. Design mode (open_asset_editor): use for editing the content and layout of generated PDF assets (text blocks, typography, moving/resizing, replacing images). It imports the PDF into editable blocks (or restores the editable source embedded in a previously exported PDF) and opens a visual editor where the user and you edit the same live document. If a PDF cannot be imported cleanly, open_asset_editor falls back to touch-up mode automatically.",
-        "2. Touch-up mode (open_pdf_editor): use for annotating, signing, redacting/whiting out, highlighting, or reordering/rotating/deleting pages of arbitrary PDFs.",
+        "1. Design mode (open_asset_editor): use for editing the content and layout of generated PDF assets (text blocks, tables, barcodes, checkboxes/radios, dates/times, SVGs, shapes, links, typography, moving/resizing/aligning/distributing, replacing images, and adding/duplicating/deleting/reordering pages). It imports the PDF into editable blocks (or restores the editable source embedded in a previously exported PDF) and opens a visual editor where the user and you edit the same live document. If a PDF cannot be imported cleanly (including scanned-image PDFs), open_asset_editor falls back to touch-up mode automatically.",
+        "2. Touch-up mode (open_pdf_editor): use for annotating, drawing arrows/freehand pen, signing, redacting/whiting out, highlighting, filling AcroForm fields, adding watermarks/headers/footers/metadata, cropping, or reordering/rotating/deleting pages of arbitrary PDFs. Programmatic touch-up edits can also be applied via apply_pdf_edits(docId, ops, images?), and interactive AcroForm fields can be inspected via get_pdf_forms.",
+        "3. OCR (ocr_pdf): converts scanned-image PDFs into searchable PDFs with an invisible text layer (and optional auto-rotation).",
         "Read-before-write rule for design mode: always call get_asset(docId) first to read exact block names, mm geometry, text, and current version, then call apply_asset_edits(docId, baseVersion, ops, images?). On a version conflict (the user edited the document in the UI), call get_asset again and retry with the new version. Never guess block names or baseVersion.",
         "When the user asks for the finished file or a download, call export_asset (design mode) or export_pdf (works for both modes) and read the returned resource link to attach the PDF.",
-        "For file operations use split_pdf, merge_pdfs, and compress_pdf; each accepts attached files, touch-up docIds, or design-mode asset docIds.",
+        "For file operations use split_pdf, merge_pdfs, compress_pdf, ocr_pdf, and get_pdf_forms; each accepts attached files, touch-up docIds, or design-mode asset docIds.",
         "Pass attached PDFs directly in `file` without reading the file first. Do not call save_doc; the editor UI does that.",
       ].join(" "),
     },
@@ -461,7 +757,8 @@ export function createServer(baseUrl = ""): McpServer {
       description: [
         "Apply one or more structured edits to a design-mode asset. Call get_asset first to obtain block names and `baseVersion`.",
         "Units: positions and sizes (x, y, dx, dy, width, height) are in millimetres (top-left origin); fontSize and characterSpacing are in points (1–400 pt).",
-        "Rules: set_text applies to text and qrcode blocks; set_style applies to text, rectangle, ellipse, line, and qrcode blocks (with properties matching the block type); set_image applies only to image blocks (keeps box, JPEG/PNG only); fontName must be a registered font key; hex colours must be #rrggbb or #rgb; width/height must be > 0; blocks may partially overlap page edges but cannot be completely outside their page.",
+        "Supported ops: set_text (text, qrcode, code128, ean13, code39, upca, pdf417, checkbox, radioGroup, date, time, svg), set_image (image blocks, JPEG/PNG only), set_style (matching block properties + link), set_table (table head/body/styles/columns), set_link (http/https/mailto URI or empty string), move, resize, add_block (all 17 types), delete_block, add_page, duplicate_page, delete_page, move_page, align, distribute, reorder_block.",
+        "Rules: fontName must be a registered font key; hex colours must be #rrggbb or #rgb; width/height must be > 0; blocks may partially overlap page edges but cannot be completely outside their page.",
         "Valid ops in the batch apply even if another op is rejected; the open editor updates live. On a version conflict, call get_asset and retry with the new version.",
       ].join(" "),
       inputSchema: {
@@ -495,7 +792,7 @@ export function createServer(baseUrl = ""): McpServer {
           decodedImages.push(await decodeImageFile(rawImages[idx]!, idx));
         }
 
-        const result = assetStore.applyOps(input.docId, input.baseVersion, input.ops as AssetOp[], decodedImages);
+        const result = await assetStore.applyEdits(input.docId, input.baseVersion, input.ops as AssetOp[], decodedImages);
         if (!result.ok) {
           if (result.reason === "unknown") {
             if (docStore.get(input.docId)) {
@@ -817,6 +1114,527 @@ export function createServer(baseUrl = ""): McpServer {
             fileLink(compressed, "The compressed PDF"),
           ],
           structuredContent: { docId: compressed.id, sourceDocId, before: result.before, after: result.after, images: result.images },
+        };
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+
+  server.registerTool(
+    "ocr_pdf",
+    {
+      title: "OCR scanned PDF",
+      description: [
+        "Run Tesseract OCR on a scanned PDF (or selected pages) to add an invisible searchable text layer while keeping page visuals untouched.",
+        "Takes the attached PDF in `file` or an existing `docId` (touch-up or design-mode asset). Returns a new searchable touch-up document with a resource link.",
+      ].join(" "),
+      inputSchema: {
+        file: fileSchema.optional(),
+        docId: docIdSchema.optional(),
+        pages: z.array(z.number().int().min(1)).optional().describe("1-based page numbers to OCR. Defaults to scanned pages only (unless force=true)."),
+        lang: z.string().optional().describe("Tesseract language code(s), e.g. 'eng', 'deu', or 'eng+deu'. Defaults to 'eng'."),
+        dpi: z.number().int().min(72).max(600).optional().describe("Rasterization DPI (72–600). Defaults to 200."),
+        force: z.boolean().optional().describe("Set true to OCR pages that already have digital text."),
+        autoRotate: z.boolean().optional().describe("Set true to detect and rotate sideways/upside-down scanned pages."),
+        title: z.string().optional().describe("Title for the searchable output PDF."),
+      },
+    },
+    async (input) => {
+      try {
+        const avail = await isOcrAvailable();
+        if (!avail.available) {
+          return errorResult("OCR is unavailable on this server (missing tesseract or pdftoppm).");
+        }
+
+        let sourceBytes: Uint8Array;
+        let sourceTitle: string;
+        if (input.docId) {
+          const touchupDoc = docStore.get(input.docId);
+          if (touchupDoc) {
+            sourceBytes = await docToPdf(touchupDoc, docStore.getSource(touchupDoc.id));
+            sourceTitle = touchupDoc.title;
+          } else {
+            const asset = assetStore.get(input.docId);
+            if (!asset) return unknownDoc(input.docId);
+            sourceBytes = await assetStore.exportPdf(asset.id);
+            sourceTitle = asset.title;
+          }
+        } else if (input.file) {
+          sourceBytes = decodePdfFile(input.file);
+          sourceTitle = titleFromFileName(input.file.fileName);
+        } else {
+          return errorResult("Pass either `docId` (from open_asset_editor or open_pdf_editor) or the attached PDF in `file`.");
+        }
+
+        const ocrRes = await ocrPdf(sourceBytes, {
+          pages: input.pages,
+          lang: input.lang,
+          dpi: input.dpi,
+          force: input.force,
+          autoRotate: input.autoRotate,
+        });
+
+        const outTitle = input.title?.trim() || `${sourceTitle} (OCR)`;
+        const ocrDoc = await docStore.createFromPdf(ocrRes.bytes, `${fileSlug(outTitle)}.pdf`, "agent", outTitle);
+        const warningNote = ocrRes.warnings.length ? `\nWarnings: ${ocrRes.warnings.join(" ")}` : "";
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `OCR completed for "${sourceTitle}" (language: ${ocrRes.language}): processed ${ocrRes.pagesProcessed.length} page(s) [${ocrRes.pagesProcessed.join(", ") || "none"}], skipped ${ocrRes.pagesSkipped.length} page(s), ${ocrRes.totalWords} words (avg confidence ${ocrRes.averageConfidence.toFixed(1)}%).\ndocId: ${ocrDoc.id}. Read the linked resource to attach the searchable PDF.${warningNote}`,
+            },
+            fileLink(ocrDoc, "The OCR-processed searchable PDF"),
+          ],
+          structuredContent: {
+            docId: ocrDoc.id,
+            mode: "touchup" as const,
+            doc: ocrDoc,
+            pagesProcessed: ocrRes.pagesProcessed,
+            pagesSkipped: ocrRes.pagesSkipped,
+            totalWords: ocrRes.totalWords,
+            averageConfidence: ocrRes.averageConfidence,
+            language: ocrRes.language,
+            warnings: ocrRes.warnings,
+          },
+        };
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_pdf_forms",
+    {
+      title: "Inspect PDF AcroForm fields",
+      description: [
+        "List interactive AcroForm fields (name, type, current value, options, readOnly, widget rectangles) in a PDF.",
+        "Takes either `file` (attached PDF) or `docId` (touch-up or design-mode asset). For touch-up docs, also returns any staged formValues and flattenForms setting.",
+      ].join(" "),
+      inputSchema: {
+        file: fileSchema.optional(),
+        docId: docIdSchema.optional(),
+      },
+    },
+    async (input) => {
+      try {
+        let bytes: Uint8Array;
+        let touchupDoc: PdfDoc | undefined;
+        if (input.docId) {
+          touchupDoc = docStore.get(input.docId);
+          if (touchupDoc) {
+            bytes = docStore.getSource(touchupDoc.id) ?? (await docToPdf(touchupDoc, undefined));
+          } else {
+            const asset = assetStore.get(input.docId);
+            if (!asset) return unknownDoc(input.docId);
+            bytes = await assetStore.exportPdf(asset.id);
+          }
+        } else if (input.file) {
+          bytes = decodePdfFile(input.file);
+        } else {
+          return errorResult("Pass either `docId` (from open_asset_editor or open_pdf_editor) or the attached PDF in `file`.");
+        }
+
+        const fields = await inspectPdfForms(bytes);
+        const lines = fields.length
+          ? fields.map((f) => {
+              const opts = f.options?.length ? ` options=[${f.options.join(", ")}]` : "";
+              const ro = f.readOnly ? " [readOnly]" : "";
+              return `- ${f.name} (${f.type}): ${JSON.stringify(f.value)}${opts}${ro}`;
+            })
+          : ["No interactive AcroForm fields found."];
+
+        return {
+          content: [{ type: "text" as const, text: `Found ${fields.length} form field(s):\n${lines.join("\n")}` }],
+          structuredContent: {
+            ...(input.docId ? { docId: input.docId } : {}),
+            fields,
+            ...(touchupDoc
+              ? {
+                  formValues: touchupDoc.formValues ?? {},
+                  flattenForms: !!touchupDoc.flattenForms,
+                }
+              : {}),
+          },
+        };
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "apply_pdf_edits",
+    {
+      title: "Apply edits to a touch-up PDF document",
+      description: [
+        "Apply one or more touch-up edits to a document opened in touch-up mode: watermarks, metadata, headers/footers/page numbers, AcroForm values & flattening, page rotate/crop/delete/move/add, and annotation/signature/whiteout/highlight/stamp/arrow/pen/link components.",
+        "Requires a touch-up `docId` (from open_pdf_editor, ocr_pdf, merge_pdfs, or touch-up fallback of open_asset_editor). For design-mode assets, use apply_asset_edits instead.",
+      ].join(" "),
+      inputSchema: {
+        docId: docIdSchema,
+        ops: z.array(pdfEditOpSchema).min(1).describe("Ordered list of touch-up edits to apply."),
+        images: z
+          .array(imageFileSchema)
+          .optional()
+          .describe("Optional JPEG or PNG images referenced by 0-based index from add_component (type 'image') or update_component."),
+      },
+    },
+    async (input) => {
+      try {
+        const existing = docStore.get(input.docId);
+        if (!existing) {
+          if (assetStore.get(input.docId)) {
+            return errorResult(`Document "${input.docId}" is open in design mode, not touch-up mode; use apply_asset_edits instead of apply_pdf_edits.`);
+          }
+          return unknownDoc(input.docId);
+        }
+
+        const rawImages = input.images ?? [];
+        if (rawImages.length > MAX_OP_IMAGES_PER_CALL) {
+          return errorResult(`Too many images (${rawImages.length}, limit ${MAX_OP_IMAGES_PER_CALL} per call).`);
+        }
+        let totalImageBytes = 0;
+        for (const file of rawImages) {
+          totalImageBytes += base64DecodedLength(file.base64.replace(/\s+/g, ""));
+        }
+        if (totalImageBytes > MAX_OP_IMAGES_TOTAL_BYTES) {
+          const actualMb = Math.round((totalImageBytes / (1024 * 1024)) * 10) / 10;
+          const limitMb = Math.round((MAX_OP_IMAGES_TOTAL_BYTES / (1024 * 1024)) * 10) / 10;
+          return errorResult(`Total size of images is too large (${actualMb} MB, limit ${limitMb} MB per call).`);
+        }
+
+        const decodedImages: DecodedOpImage[] = [];
+        for (let idx = 0; idx < rawImages.length; idx++) {
+          decodedImages.push(await decodeImageFile(rawImages[idx]!, idx));
+        }
+
+        const nextDoc: PdfDoc = structuredClone(existing);
+        const results: Array<{ index: number; op: string; ok: boolean; id?: string; page?: number; message?: string }> = [];
+
+        const findComponent = (compId: string): { pageIndex: number; compIndex: number; component: Component } | null => {
+          for (let p = 0; p < nextDoc.pages.length; p++) {
+            const comps = nextDoc.pages[p]!.components;
+            const c = comps.findIndex((item) => item.id === compId);
+            if (c !== -1) return { pageIndex: p, compIndex: c, component: comps[c]! };
+          }
+          return null;
+        };
+
+        for (let index = 0; index < input.ops.length; index++) {
+          const op = input.ops[index]!;
+          switch (op.op) {
+            case "set_watermark": {
+              if (!op.watermark || !op.watermark.text.trim()) {
+                nextDoc.watermark = null;
+              } else {
+                const wm: WatermarkConfig = {
+                  text: op.watermark.text,
+                  ...(op.watermark.opacity !== undefined ? { opacity: op.watermark.opacity } : {}),
+                  ...(op.watermark.fontSize !== undefined ? { fontSize: op.watermark.fontSize } : {}),
+                  ...(op.watermark.color !== undefined ? { color: op.watermark.color } : {}),
+                  ...(op.watermark.angle !== undefined ? { angle: op.watermark.angle } : {}),
+                };
+                nextDoc.watermark = wm;
+              }
+              results.push({ index, op: op.op, ok: true });
+              break;
+            }
+            case "set_metadata": {
+              if (!op.metadata) {
+                nextDoc.metadata = null;
+              } else {
+                const md: PdfMetadata = {
+                  ...(nextDoc.metadata ?? {}),
+                  ...op.metadata,
+                };
+                nextDoc.metadata = md;
+              }
+              results.push({ index, op: op.op, ok: true });
+              break;
+            }
+            case "set_header_footer": {
+              if (!op.headerFooter) {
+                nextDoc.headerFooter = null;
+              } else {
+                const hf: HeaderFooterConfig = {
+                  ...(nextDoc.headerFooter ?? {}),
+                  ...op.headerFooter,
+                };
+                nextDoc.headerFooter = hf;
+              }
+              results.push({ index, op: op.op, ok: true });
+              break;
+            }
+            case "set_form_values": {
+              const merged: Record<string, string | boolean> = { ...(nextDoc.formValues ?? {}) };
+              for (const [k, v] of Object.entries(op.values)) {
+                if (v === null) {
+                  delete merged[k];
+                } else {
+                  merged[k] = v;
+                }
+              }
+              nextDoc.formValues = merged;
+              results.push({ index, op: op.op, ok: true });
+              break;
+            }
+            case "set_flatten_forms": {
+              nextDoc.flattenForms = op.flatten;
+              results.push({ index, op: op.op, ok: true });
+              break;
+            }
+            case "rotate_page": {
+              if (!Number.isInteger(op.page) || op.page < 1 || op.page > nextDoc.pages.length) {
+                results.push({ index, op: op.op, page: op.page, ok: false, message: `Page ${op.page} is out of range (1-${nextDoc.pages.length}).` });
+                break;
+              }
+              const targetPage = nextDoc.pages[op.page - 1]!;
+              const steps: Array<90 | -90> =
+                op.by === -90 ? [-90] : op.by === 180 ? [90, 90] : op.by === 270 ? [-90] : [90];
+              for (const step of steps) {
+                const old = { width: targetPage.width, height: targetPage.height };
+                const { width, height, rotation } = rotatedSize(targetPage, step);
+                targetPage.components = targetPage.components.map((c) => {
+                  const rotRect =
+                    step === 90
+                      ? { x: old.height - (c.y + c.height), y: c.x, width: c.height, height: c.width }
+                      : { x: c.y, y: old.width - (c.x + c.width), width: c.height, height: c.width };
+                  return { ...c, ...rotRect };
+                });
+                targetPage.width = width;
+                targetPage.height = height;
+                targetPage.rotation = rotation;
+                targetPage.cropBox = null;
+              }
+              results.push({ index, op: op.op, page: op.page, ok: true });
+              break;
+            }
+            case "crop_page": {
+              if (!Number.isInteger(op.page) || op.page < 1 || op.page > nextDoc.pages.length) {
+                results.push({ index, op: op.op, page: op.page, ok: false, message: `Page ${op.page} is out of range (1-${nextDoc.pages.length}).` });
+                break;
+              }
+              const targetPage = nextDoc.pages[op.page - 1]!;
+              if (op.cropBox === null) {
+                targetPage.cropBox = null;
+              } else {
+                if (op.cropBox.x + op.cropBox.width > targetPage.width + 0.01 || op.cropBox.y + op.cropBox.height > targetPage.height + 0.01) {
+                  results.push({
+                    index,
+                    op: op.op,
+                    page: op.page,
+                    ok: false,
+                    message: `cropBox exceeds page ${op.page} dimensions (${targetPage.width.toFixed(1)}×${targetPage.height.toFixed(1)} pt).`,
+                  });
+                  break;
+                }
+                targetPage.cropBox = {
+                  x: op.cropBox.x,
+                  y: op.cropBox.y,
+                  width: Math.min(op.cropBox.width, targetPage.width - op.cropBox.x),
+                  height: Math.min(op.cropBox.height, targetPage.height - op.cropBox.y),
+                };
+              }
+              results.push({ index, op: op.op, page: op.page, ok: true });
+              break;
+            }
+            case "delete_page": {
+              if (nextDoc.pages.length <= 1) {
+                results.push({ index, op: op.op, page: op.page, ok: false, message: "Cannot delete the only remaining page." });
+                break;
+              }
+              if (!Number.isInteger(op.page) || op.page < 1 || op.page > nextDoc.pages.length) {
+                results.push({ index, op: op.op, page: op.page, ok: false, message: `Page ${op.page} is out of range (1-${nextDoc.pages.length}).` });
+                break;
+              }
+              nextDoc.pages.splice(op.page - 1, 1);
+              results.push({ index, op: op.op, page: op.page, ok: true });
+              break;
+            }
+            case "move_page": {
+              if (!Number.isInteger(op.page) || op.page < 1 || op.page > nextDoc.pages.length) {
+                results.push({ index, op: op.op, page: op.page, ok: false, message: `Page ${op.page} is out of range (1-${nextDoc.pages.length}).` });
+                break;
+              }
+              if (!Number.isInteger(op.toPage) || op.toPage < 1 || op.toPage > nextDoc.pages.length) {
+                results.push({ index, op: op.op, page: op.toPage, ok: false, message: `Target page ${op.toPage} is out of range (1-${nextDoc.pages.length}).` });
+                break;
+              }
+              const [moved] = nextDoc.pages.splice(op.page - 1, 1);
+              nextDoc.pages.splice(op.toPage - 1, 0, moved!);
+              results.push({ index, op: op.op, page: op.toPage, ok: true });
+              break;
+            }
+            case "add_page": {
+              if (op.afterPage !== undefined && (!Number.isInteger(op.afterPage) || op.afterPage < 0 || op.afterPage > nextDoc.pages.length)) {
+                results.push({ index, op: op.op, ok: false, message: `afterPage ${op.afterPage} is out of range (0-${nextDoc.pages.length}).` });
+                break;
+              }
+              const insertAt = op.afterPage !== undefined ? op.afterPage : nextDoc.pages.length;
+              const refPage = op.afterPage !== undefined && op.afterPage >= 1 ? nextDoc.pages[op.afterPage - 1] : nextDoc.pages[nextDoc.pages.length - 1];
+              const w = op.width ?? refPage?.width;
+              const h = op.height ?? refPage?.height;
+              nextDoc.pages.splice(insertAt, 0, blankPage(w, h, `Page ${insertAt + 1}`));
+              results.push({ index, op: op.op, page: insertAt + 1, ok: true });
+              break;
+            }
+            case "add_component": {
+              if (!Number.isInteger(op.page) || op.page < 1 || op.page > nextDoc.pages.length) {
+                results.push({ index, op: op.op, page: op.page, ok: false, message: `Page ${op.page} is out of range (1-${nextDoc.pages.length}).` });
+                break;
+              }
+              const targetPage = nextDoc.pages[op.page - 1]!;
+              if (op.link !== undefined) {
+                const lc = validateLinkUrl(op.link);
+                if (!lc.ok) {
+                  results.push({ index, op: op.op, page: op.page, ok: false, message: lc.message });
+                  break;
+                }
+              }
+              let imgDataUrl: string | undefined;
+              if (op.type === "image") {
+                if (op.image === undefined || op.image < 0 || op.image >= decodedImages.length) {
+                  results.push({ index, op: op.op, page: op.page, ok: false, message: `Image index ${String(op.image)} is out of range (0-${Math.max(0, decodedImages.length - 1)}).` });
+                  break;
+                }
+                const decoded = decodedImages[op.image]!;
+                if (decoded.error) {
+                  results.push({ index, op: op.op, page: op.page, ok: false, message: decoded.error });
+                  break;
+                }
+                imgDataUrl = decoded.dataUrl;
+              }
+
+              const comp = defaultComponent(op.type as ComponentType | "highlight" | "whiteout" | "stamp", op.x, op.y);
+              if (op.width !== undefined) comp.width = op.width;
+              if (op.height !== undefined) comp.height = op.height;
+              if (op.name !== undefined) comp.name = op.name;
+              if (op.text !== undefined) comp.text = op.text;
+              if (op.fontSize !== undefined) comp.fontSize = op.fontSize;
+              if (op.fontWeight !== undefined) comp.fontWeight = op.fontWeight;
+              if (op.fontFamily !== undefined) comp.fontFamily = op.fontFamily;
+              if (op.color !== undefined) comp.color = op.color;
+              if (op.textAlign !== undefined) comp.textAlign = op.textAlign;
+              if (op.lineHeight !== undefined) comp.lineHeight = op.lineHeight;
+              if (op.background !== undefined) comp.background = op.background;
+              if (op.borderRadius !== undefined) comp.borderRadius = op.borderRadius;
+              if (op.border !== undefined) comp.border = op.border;
+              if (op.padding !== undefined) comp.padding = op.padding;
+              if (op.opacity !== undefined) comp.opacity = op.opacity;
+              if (op.role !== undefined) comp.role = op.role;
+              if (op.blend !== undefined) comp.blend = op.blend;
+              if (imgDataUrl !== undefined) comp.src = imgDataUrl;
+              if (op.objectFit !== undefined) comp.objectFit = op.objectFit;
+              if (op.points !== undefined) comp.points = op.points;
+              if (op.x2 !== undefined) comp.x2 = op.x2;
+              if (op.y2 !== undefined) comp.y2 = op.y2;
+              if ((op.x2 !== undefined || op.y2 !== undefined) && op.points === undefined) {
+                delete comp.points;
+              }
+              if (op.strokeWidth !== undefined) comp.strokeWidth = op.strokeWidth;
+              if (op.arrowhead !== undefined) comp.arrowhead = op.arrowhead;
+              if (op.link !== undefined && op.link.trim() !== "") comp.link = op.link.trim();
+
+              const clamped = clampComponent(comp, targetPage);
+              targetPage.components.push(clamped);
+              results.push({ index, op: op.op, ok: true, id: clamped.id, page: op.page });
+              break;
+            }
+            case "update_component": {
+              const found = findComponent(op.id);
+              if (!found) {
+                results.push({ index, op: op.op, id: op.id, ok: false, message: `Unknown component id "${op.id}".` });
+                break;
+              }
+              if (op.link !== undefined) {
+                const lc = validateLinkUrl(op.link);
+                if (!lc.ok) {
+                  results.push({ index, op: op.op, id: op.id, ok: false, message: lc.message });
+                  break;
+                }
+              }
+              let imgDataUrl: string | undefined;
+              if (op.image !== undefined) {
+                if (op.image < 0 || op.image >= decodedImages.length) {
+                  results.push({ index, op: op.op, id: op.id, ok: false, message: `Image index ${op.image} is out of range.` });
+                  break;
+                }
+                const decoded = decodedImages[op.image]!;
+                if (decoded.error) {
+                  results.push({ index, op: op.op, id: op.id, ok: false, message: decoded.error });
+                  break;
+                }
+                imgDataUrl = decoded.dataUrl;
+              }
+
+              const targetPage = nextDoc.pages[found.pageIndex]!;
+              const updated: Component = { ...found.component };
+              if (op.x !== undefined) updated.x = op.x;
+              if (op.y !== undefined) updated.y = op.y;
+              if (op.width !== undefined) updated.width = op.width;
+              if (op.height !== undefined) updated.height = op.height;
+              if (op.name !== undefined) updated.name = op.name;
+              if (op.text !== undefined) updated.text = op.text;
+              if (op.fontSize !== undefined) updated.fontSize = op.fontSize;
+              if (op.fontWeight !== undefined) updated.fontWeight = op.fontWeight;
+              if (op.fontFamily !== undefined) updated.fontFamily = op.fontFamily;
+              if (op.color !== undefined) updated.color = op.color;
+              if (op.textAlign !== undefined) updated.textAlign = op.textAlign;
+              if (op.lineHeight !== undefined) updated.lineHeight = op.lineHeight;
+              if (op.background !== undefined) updated.background = op.background;
+              if (op.borderRadius !== undefined) updated.borderRadius = op.borderRadius;
+              if (op.border !== undefined) updated.border = op.border;
+              if (op.padding !== undefined) updated.padding = op.padding;
+              if (op.opacity !== undefined) updated.opacity = op.opacity;
+              if (imgDataUrl !== undefined) updated.src = imgDataUrl;
+              if (op.objectFit !== undefined) updated.objectFit = op.objectFit;
+              if (op.points !== undefined) updated.points = op.points;
+              if (op.x2 !== undefined) updated.x2 = op.x2;
+              if (op.y2 !== undefined) updated.y2 = op.y2;
+              if ((op.x2 !== undefined || op.y2 !== undefined) && op.points === undefined) {
+                delete updated.points;
+              }
+              if (op.strokeWidth !== undefined) updated.strokeWidth = op.strokeWidth;
+              if (op.arrowhead !== undefined) updated.arrowhead = op.arrowhead;
+              if (op.link !== undefined) {
+                if (op.link.trim() === "") delete updated.link;
+                else updated.link = op.link.trim();
+              }
+
+              targetPage.components[found.compIndex] = clampComponent(updated, targetPage);
+              results.push({ index, op: op.op, id: op.id, page: found.pageIndex + 1, ok: true });
+              break;
+            }
+            case "delete_component": {
+              const found = findComponent(op.id);
+              if (!found) {
+                results.push({ index, op: op.op, id: op.id, ok: false, message: `Unknown component id "${op.id}".` });
+                break;
+              }
+              nextDoc.pages[found.pageIndex]!.components.splice(found.compIndex, 1);
+              results.push({ index, op: op.op, id: op.id, page: found.pageIndex + 1, ok: true });
+              break;
+            }
+          }
+        }
+
+        const anyOk = results.some((r) => r.ok);
+        const saved = anyOk ? docStore.save(nextDoc, "agent") : existing;
+        const okCount = results.filter((r) => r.ok).length;
+        const failLines = results.filter((r) => !r.ok).map((r) => `op[${r.index}] (${r.op}): ${r.message}`);
+        const summary = `Applied ${okCount}/${results.length} touch-up op(s) to ${docSummary(saved)}.${failLines.length ? `\nFailed:\n${failLines.join("\n")}` : ""}`;
+        return {
+          content: [{ type: "text" as const, text: summary }],
+          structuredContent: {
+            docId: saved.id,
+            mode: "touchup" as const,
+            changed: anyOk,
+            results,
+            doc: saved,
+          },
         };
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error));

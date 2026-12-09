@@ -2,19 +2,43 @@ import type {
   Alignment,
   AssetOp,
   AssetPage,
+  BarcodeType,
   Block,
+  BlockAlignment,
+  BlockOrder,
+  CheckboxBlock,
+  DateBlock,
+  DistributeAxis,
   EllipseBlock,
   ImageBlock,
   LineBlock,
+  LinearBarcodeBlock,
+  LinearBarcodeType,
   OpImage,
   OpResult,
   QrcodeBlock,
+  RadioGroupBlock,
   RectangleBlock,
+  SvgBlock,
+  TableBlock,
+  TableBoxDimension,
+  TableCellStyle,
+  TableColumnStyles,
+  TablePatch,
   TextBlock,
   TextStyle,
+  TimeBlock,
   VerticalAlignment,
 } from "./types.ts";
-import { validateImageDataUrl } from "./validate.ts";
+import {
+  validateBarcodeContent,
+  validateDateContent,
+  validateImageDataUrl,
+  validateLinkUrl,
+  validateSvgContent,
+  validateTableContent,
+  validateTimeContent,
+} from "./validate.ts";
 
 export interface OpsFontLookup {
   has(key: string): boolean;
@@ -32,12 +56,35 @@ export const MAX_OP_IMAGES_TOTAL_BYTES = 40 * 1024 * 1024;
 /** An OpImage that may carry a pre-validation error from sharp decoding. */
 export type DecodedOpImage = OpImage & { error?: string };
 
+/** Background PDF page source plan produced alongside `pages` by `applyOpsWithPlan`. */
+export type BgPageSource =
+  | { kind: "existing"; index: number }
+  | { kind: "blank"; width: number; height: number };
+
 const ALIGNMENTS = new Set<Alignment>(["left", "center", "right", "justify"]);
 const VERTICAL_ALIGNMENTS = new Set<VerticalAlignment>(["top", "middle", "bottom"]);
+const BLOCK_ALIGNMENTS = new Set<BlockAlignment>(["left", "center", "right", "top", "middle", "bottom"]);
+const DISTRIBUTE_AXES = new Set<DistributeAxis>(["horizontal", "vertical"]);
+const BLOCK_ORDERS = new Set<BlockOrder>(["front", "back", "forward", "backward"]);
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
 const DEFAULT_FONT_KEY = "NotoSans-Regular";
 const MAX_LISTED_BLOCKS = 20;
+
+const LINEAR_BARCODE_TYPES = new Set<LinearBarcodeType>(["code128", "ean13", "code39", "upca", "pdf417"]);
+const BARCODE_TYPES = new Set<BarcodeType>(["qrcode", ...LINEAR_BARCODE_TYPES]);
+
+const DEFAULT_BARCODE_CONTENT: Record<BarcodeType, string> = {
+  qrcode: "https://pdfme.com/",
+  code128: "This is Code 128!",
+  ean13: "2112345678900",
+  code39: "THIS IS CODE 39",
+  upca: "416000336108",
+  pdf417: "This is PDF417!",
+};
+
+const DEFAULT_SVG_CONTENT =
+  '<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><rect width="100" height="100" fill="#000000"/></svg>';
 
 export function normalizeHexColor(value: string): string | null {
   const match = HEX_COLOR_RE.exec(value);
@@ -138,6 +185,17 @@ function defaultFontKey(fonts: OpsFontLookup): string {
   return DEFAULT_FONT_KEY;
 }
 
+function uniqueBlockName(baseName: string, used: Set<string>): string {
+  const trimmed = baseName.trim() || "block";
+  let candidate = `${trimmed}-copy`;
+  let n = 2;
+  while (used.has(candidate)) {
+    candidate = `${trimmed}-copy${n++}`;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
 const ALLOWED_STYLE_KEYS: Record<Block["type"], ReadonlySet<keyof TextStyle>> = {
   text: new Set([
     "fontName",
@@ -149,12 +207,46 @@ const ALLOWED_STYLE_KEYS: Record<Block["type"], ReadonlySet<keyof TextStyle>> = 
     "characterSpacing",
     "opacity",
     "backgroundColor",
+    "link",
   ]),
-  image: new Set(),
-  rectangle: new Set(["borderWidth", "borderColor", "color", "radius", "opacity"]),
-  ellipse: new Set(["borderWidth", "borderColor", "color", "radius", "opacity"]),
-  line: new Set(["color", "opacity"]),
-  qrcode: new Set(["backgroundColor", "barColor", "opacity"]),
+  image: new Set(["opacity", "link"]),
+  rectangle: new Set(["borderWidth", "borderColor", "color", "radius", "opacity", "link"]),
+  ellipse: new Set(["borderWidth", "borderColor", "color", "radius", "opacity", "link"]),
+  line: new Set(["color", "opacity", "link"]),
+  qrcode: new Set(["backgroundColor", "barColor", "opacity", "link"]),
+  code128: new Set(["backgroundColor", "barColor", "textColor", "includetext", "opacity", "link"]),
+  ean13: new Set(["backgroundColor", "barColor", "textColor", "includetext", "opacity", "link"]),
+  code39: new Set(["backgroundColor", "barColor", "textColor", "includetext", "opacity", "link"]),
+  upca: new Set(["backgroundColor", "barColor", "textColor", "includetext", "opacity", "link"]),
+  pdf417: new Set(["backgroundColor", "barColor", "opacity", "link"]),
+  table: new Set(["opacity", "link"]),
+  checkbox: new Set(["color", "opacity", "link"]),
+  radioGroup: new Set(["color", "group", "opacity", "link"]),
+  date: new Set([
+    "fontName",
+    "fontSize",
+    "fontColor",
+    "alignment",
+    "characterSpacing",
+    "backgroundColor",
+    "format",
+    "locale",
+    "opacity",
+    "link",
+  ]),
+  time: new Set([
+    "fontName",
+    "fontSize",
+    "fontColor",
+    "alignment",
+    "characterSpacing",
+    "backgroundColor",
+    "format",
+    "locale",
+    "opacity",
+    "link",
+  ]),
+  svg: new Set(["opacity", "link"]),
 };
 
 function validateStyle(
@@ -163,6 +255,9 @@ function validateStyle(
   blockType: Block["type"],
   requireNonEmpty: boolean,
 ): { ok: true; patch: TextStyle } | { ok: false; message: string } {
+  if (!style || typeof style !== "object" || Array.isArray(style)) {
+    return { ok: false, message: "style must be an object." };
+  }
   const allowed = ALLOWED_STYLE_KEYS[blockType];
   for (const [key, value] of Object.entries(style)) {
     if (value !== undefined && !allowed.has(key as keyof TextStyle)) {
@@ -261,9 +356,9 @@ function validateStyle(
         return {
           ok: false,
           message:
-            blockType === "line"
-              ? `color must be #rrggbb or #rgb (got "${String(style.color)}").`
-              : `color must be #rrggbb, #rgb, or "" (got "${String(style.color)}").`,
+            blockType === "rectangle" || blockType === "ellipse"
+              ? `color must be #rrggbb, #rgb, or "" (got "${String(style.color)}").`
+              : `color must be #rrggbb or #rgb (got "${String(style.color)}").`,
         };
       }
       patch.color = normalized;
@@ -278,17 +373,17 @@ function validateStyle(
     count++;
   }
   if (style.backgroundColor !== undefined) {
-    if (style.backgroundColor === "" && blockType === "text") {
+    const allowEmpty = blockType === "text" || blockType === "date" || blockType === "time";
+    if (style.backgroundColor === "" && allowEmpty) {
       patch.backgroundColor = "";
     } else {
       const normalized = typeof style.backgroundColor === "string" ? normalizeHexColor(style.backgroundColor) : null;
       if (!normalized) {
         return {
           ok: false,
-          message:
-            blockType === "text"
-              ? `backgroundColor must be #rrggbb, #rgb, or "" (got "${String(style.backgroundColor)}").`
-              : `backgroundColor must be #rrggbb or #rgb (got "${String(style.backgroundColor)}").`,
+          message: allowEmpty
+            ? `backgroundColor must be #rrggbb, #rgb, or "" (got "${String(style.backgroundColor)}").`
+            : `backgroundColor must be #rrggbb or #rgb (got "${String(style.backgroundColor)}").`,
         };
       }
       patch.backgroundColor = normalized;
@@ -303,11 +398,456 @@ function validateStyle(
     patch.barColor = normalized;
     count++;
   }
+  if (style.textColor !== undefined) {
+    const normalized = typeof style.textColor === "string" ? normalizeHexColor(style.textColor) : null;
+    if (!normalized) {
+      return { ok: false, message: `textColor must be #rrggbb or #rgb (got "${String(style.textColor)}").` };
+    }
+    patch.textColor = normalized;
+    count++;
+  }
+  if (style.includetext !== undefined) {
+    if (typeof style.includetext !== "boolean") {
+      return { ok: false, message: `includetext must be a boolean (got ${String(style.includetext)}).` };
+    }
+    patch.includetext = style.includetext;
+    count++;
+  }
+  if (style.group !== undefined) {
+    if (typeof style.group !== "string" || !style.group.trim()) {
+      return { ok: false, message: "group must be a non-empty string." };
+    }
+    patch.group = style.group.trim();
+    count++;
+  }
+  if (style.format !== undefined) {
+    if (typeof style.format !== "string" || !style.format.trim()) {
+      return { ok: false, message: "format must be a non-empty string." };
+    }
+    patch.format = style.format.trim();
+    count++;
+  }
+  if (style.locale !== undefined) {
+    if (typeof style.locale !== "string") {
+      return { ok: false, message: "locale must be a string." };
+    }
+    patch.locale = style.locale.trim();
+    count++;
+  }
+  if (style.link !== undefined) {
+    const linkCheck = validateLinkUrl(style.link);
+    if (!linkCheck.ok) {
+      return { ok: false, message: linkCheck.message };
+    }
+    patch.link = linkCheck.link;
+    count++;
+  }
 
   if (requireNonEmpty && count === 0) {
     return { ok: false, message: "style must set at least one property." };
   }
   return { ok: true, patch };
+}
+
+function applyStylePatchToBlock(block: Block, patch: TextStyle): void {
+  const { link, locale, ...rest } = patch;
+  Object.assign(block, rest);
+  if (locale !== undefined) {
+    if (locale === "") {
+      delete (block as unknown as Record<string, unknown>).locale;
+    } else {
+      (block as unknown as Record<string, unknown>).locale = locale;
+    }
+  }
+  if (link !== undefined) {
+    if (link === "") {
+      delete block.link;
+    } else {
+      block.link = link;
+    }
+  }
+}
+
+function defaultBox(val: number): TableBoxDimension {
+  return { top: val, right: val, bottom: val, left: val };
+}
+
+function createDefaultTableBlock(
+  name: string,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  fallbackFont: string,
+): TableBlock {
+  return {
+    name,
+    type: "table",
+    position: { x, y },
+    width,
+    height,
+    content: "[]",
+    showHead: true,
+    repeatHead: false,
+    head: ["Column 1", "Column 2", "Column 3"],
+    headWidthPercentages: [33.33, 33.33, 33.34],
+    tableStyles: {
+      borderColor: "#000000",
+      borderWidth: 0.3,
+    },
+    headStyles: {
+      fontName: fallbackFont,
+      alignment: "left",
+      verticalAlignment: "middle",
+      fontSize: 13,
+      lineHeight: 1,
+      characterSpacing: 0,
+      fontColor: "#ffffff",
+      backgroundColor: "#2980ba",
+      borderColor: "",
+      borderWidth: defaultBox(0),
+      padding: defaultBox(5),
+    },
+    bodyStyles: {
+      fontName: fallbackFont,
+      alignment: "left",
+      verticalAlignment: "middle",
+      fontSize: 13,
+      lineHeight: 1,
+      characterSpacing: 0,
+      fontColor: "#000000",
+      backgroundColor: "",
+      borderColor: "#888888",
+      borderWidth: defaultBox(0.1),
+      padding: defaultBox(5),
+      alternateBackgroundColor: "#f5f5f5",
+    },
+    columnStyles: {},
+  };
+}
+
+function patchBoxDimension(
+  current: TableBoxDimension,
+  patch: Partial<TableBoxDimension> | number,
+  label: string,
+): { ok: true; value: TableBoxDimension } | { ok: false; message: string } {
+  if (typeof patch === "number") {
+    if (!Number.isFinite(patch) || patch < 0) {
+      return { ok: false, message: `${label} must be >= 0.` };
+    }
+    return { ok: true, value: defaultBox(patch) };
+  }
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    return { ok: false, message: `${label} must be a number or { top, right, bottom, left }.` };
+  }
+  const next: TableBoxDimension = { ...current };
+  for (const side of ["top", "right", "bottom", "left"] as const) {
+    if (patch[side] !== undefined) {
+      if (!isFiniteNum(patch[side]) || patch[side]! < 0) {
+        return { ok: false, message: `${label}.${side} must be a non-negative finite number.` };
+      }
+      next[side] = patch[side]!;
+    }
+  }
+  return { ok: true, value: next };
+}
+
+function patchTableCellStyle<T extends TableCellStyle>(
+  current: T,
+  patch: Record<string, unknown>,
+  label: string,
+  fonts: OpsFontLookup,
+  allowAlternateBg: boolean,
+): { ok: true; value: T } | { ok: false; message: string } {
+  const next = { ...current } as Record<string, unknown>;
+  if (patch.fontName !== undefined) {
+    if (patch.fontName === "") {
+      next.fontName = "";
+    } else if (typeof patch.fontName !== "string" || !fonts.has(patch.fontName)) {
+      return { ok: false, message: `${label}.fontName uses unknown font "${String(patch.fontName)}"${fontListHint(fonts)}.` };
+    } else {
+      next.fontName = patch.fontName;
+    }
+  }
+  if (patch.alignment !== undefined) {
+    if (!ALIGNMENTS.has(patch.alignment as Alignment)) {
+      return { ok: false, message: `${label}.alignment must be left, center, right, or justify.` };
+    }
+    next.alignment = patch.alignment;
+  }
+  if (patch.verticalAlignment !== undefined) {
+    if (!VERTICAL_ALIGNMENTS.has(patch.verticalAlignment as VerticalAlignment)) {
+      return { ok: false, message: `${label}.verticalAlignment must be top, middle, or bottom.` };
+    }
+    next.verticalAlignment = patch.verticalAlignment;
+  }
+  if (patch.fontSize !== undefined) {
+    if (!isFiniteNum(patch.fontSize) || patch.fontSize < 1 || patch.fontSize > 400) {
+      return { ok: false, message: `${label}.fontSize must be between 1 and 400.` };
+    }
+    next.fontSize = patch.fontSize;
+  }
+  if (patch.lineHeight !== undefined) {
+    if (!isFiniteNum(patch.lineHeight) || patch.lineHeight <= 0 || patch.lineHeight > 10) {
+      return { ok: false, message: `${label}.lineHeight must be > 0 and <= 10.` };
+    }
+    next.lineHeight = patch.lineHeight;
+  }
+  if (patch.characterSpacing !== undefined) {
+    if (!isFiniteNum(patch.characterSpacing)) {
+      return { ok: false, message: `${label}.characterSpacing must be a finite number.` };
+    }
+    next.characterSpacing = patch.characterSpacing;
+  }
+  if (patch.fontColor !== undefined) {
+    const norm = typeof patch.fontColor === "string" ? normalizeHexColor(patch.fontColor) : null;
+    if (!norm) {
+      return { ok: false, message: `${label}.fontColor must be #rrggbb or #rgb.` };
+    }
+    next.fontColor = norm;
+  }
+  for (const colorKey of ["backgroundColor", "borderColor"] as const) {
+    const raw = patch[colorKey];
+    if (raw !== undefined) {
+      if (raw === "") {
+        next[colorKey] = "";
+      } else {
+        const norm = typeof raw === "string" ? normalizeHexColor(raw) : null;
+        if (!norm) {
+          return { ok: false, message: `${label}.${colorKey} must be #rrggbb, #rgb, or "".` };
+        }
+        next[colorKey] = norm;
+      }
+    }
+  }
+  if (allowAlternateBg && patch.alternateBackgroundColor !== undefined) {
+    if (patch.alternateBackgroundColor === "") {
+      next.alternateBackgroundColor = "";
+    } else {
+      const norm =
+        typeof patch.alternateBackgroundColor === "string" ? normalizeHexColor(patch.alternateBackgroundColor) : null;
+      if (!norm) {
+        return { ok: false, message: `${label}.alternateBackgroundColor must be #rrggbb, #rgb, or "".` };
+      }
+      next.alternateBackgroundColor = norm;
+    }
+  }
+  if (patch.borderWidth !== undefined) {
+    const checked = patchBoxDimension(
+      current.borderWidth,
+      patch.borderWidth as Partial<TableBoxDimension> | number,
+      `${label}.borderWidth`,
+    );
+    if (!checked.ok) return checked;
+    next.borderWidth = checked.value;
+  }
+  if (patch.padding !== undefined) {
+    const checked = patchBoxDimension(
+      current.padding,
+      patch.padding as Partial<TableBoxDimension> | number,
+      `${label}.padding`,
+    );
+    if (!checked.ok) return checked;
+    next.padding = checked.value;
+  }
+  return { ok: true, value: next as T };
+}
+
+function validateAndMergeColumnStyles(
+  current: TableColumnStyles,
+  patch: TableColumnStyles,
+  numCols: number,
+): { ok: true; value: TableColumnStyles } | { ok: false; message: string } {
+  const next: TableColumnStyles = structuredClone(current);
+  const checkIndex = (key: string) => {
+    const n = Number(key);
+    return Number.isInteger(n) && n >= 0 && n < numCols;
+  };
+  if (patch.alignment) {
+    next.alignment = { ...(next.alignment ?? {}) };
+    for (const [col, val] of Object.entries(patch.alignment)) {
+      if (!checkIndex(col) || !ALIGNMENTS.has(val)) {
+        return { ok: false, message: `columnStyles.alignment has invalid entry (${col}: ${String(val)}).` };
+      }
+      next.alignment[Number(col)] = val;
+    }
+  }
+  if (patch.verticalAlignment) {
+    next.verticalAlignment = { ...(next.verticalAlignment ?? {}) };
+    for (const [col, val] of Object.entries(patch.verticalAlignment)) {
+      if (!checkIndex(col) || !VERTICAL_ALIGNMENTS.has(val)) {
+        return { ok: false, message: `columnStyles.verticalAlignment has invalid entry (${col}: ${String(val)}).` };
+      }
+      next.verticalAlignment[Number(col)] = val;
+    }
+  }
+  if (patch.cellType) {
+    next.cellType = { ...(next.cellType ?? {}) };
+    for (const [col, val] of Object.entries(patch.cellType)) {
+      if (!checkIndex(col) || (val !== "text" && val !== "image")) {
+        return { ok: false, message: `columnStyles.cellType has invalid entry (${col}: ${String(val)}).` };
+      }
+      next.cellType[Number(col)] = val;
+    }
+  }
+  if (patch.imageHeightMode) {
+    next.imageHeightMode = { ...(next.imageHeightMode ?? {}) };
+    for (const [col, val] of Object.entries(patch.imageHeightMode)) {
+      if (!checkIndex(col) || (val !== "fixed" && val !== "auto")) {
+        return { ok: false, message: `columnStyles.imageHeightMode has invalid entry (${col}: ${String(val)}).` };
+      }
+      next.imageHeightMode[Number(col)] = val;
+    }
+  }
+  if (patch.imageHeight) {
+    next.imageHeight = { ...(next.imageHeight ?? {}) };
+    for (const [col, val] of Object.entries(patch.imageHeight)) {
+      if (!checkIndex(col) || !isFiniteNum(val) || val <= 0) {
+        return { ok: false, message: `columnStyles.imageHeight has invalid entry (${col}: ${String(val)}).` };
+      }
+      next.imageHeight[Number(col)] = val;
+    }
+  }
+  return { ok: true, value: next };
+}
+
+function applyTablePatch(
+  block: TableBlock,
+  patch: TablePatch,
+  fonts: OpsFontLookup,
+  requireNonEmpty: boolean,
+): { ok: true; next: TableBlock } | { ok: false; message: string } {
+  const next = structuredClone(block);
+  let touched = 0;
+
+  if (patch.head !== undefined) {
+    if (!Array.isArray(patch.head) || patch.head.length === 0 || !patch.head.every((h) => typeof h === "string")) {
+      return { ok: false, message: "head must be a non-empty array of strings." };
+    }
+    next.head = [...patch.head];
+    touched++;
+  }
+
+  let bodyRows: string[][];
+  if (patch.body !== undefined) {
+    if (!Array.isArray(patch.body)) {
+      return { ok: false, message: "body must be an array of string arrays." };
+    }
+    for (let r = 0; r < patch.body.length; r++) {
+      const row = patch.body[r];
+      if (!Array.isArray(row) || !row.every((c) => typeof c === "string")) {
+        return { ok: false, message: `body row ${r + 1} must be an array of strings.` };
+      }
+    }
+    bodyRows = patch.body.map((r) => [...r]);
+    next.content = JSON.stringify(bodyRows);
+    touched++;
+  } else {
+    const parsed = validateTableContent(next.content);
+    bodyRows = parsed.ok ? parsed.rows : [];
+  }
+
+  for (let r = 0; r < bodyRows.length; r++) {
+    if (bodyRows[r]!.length !== next.head.length) {
+      return {
+        ok: false,
+        message: `Table row ${r + 1} has ${bodyRows[r]!.length} column(s), expected ${next.head.length} to match head.`,
+      };
+    }
+  }
+
+  if (patch.headWidthPercentages !== undefined) {
+    if (
+      !Array.isArray(patch.headWidthPercentages) ||
+      patch.headWidthPercentages.length !== next.head.length ||
+      !patch.headWidthPercentages.every((w) => isFiniteNum(w) && w > 0)
+    ) {
+      return {
+        ok: false,
+        message: `headWidthPercentages must be ${next.head.length} positive numbers matching head length.`,
+      };
+    }
+    next.headWidthPercentages = [...patch.headWidthPercentages];
+    touched++;
+  } else if (patch.head !== undefined && next.headWidthPercentages.length !== next.head.length) {
+    const n = next.head.length;
+    const even = Math.floor((100 / n) * 100) / 100;
+    const widths = Array.from({ length: n }, () => even);
+    widths[n - 1] = Math.round((100 - even * (n - 1)) * 100) / 100;
+    next.headWidthPercentages = widths;
+  }
+
+  if (patch.showHead !== undefined) {
+    if (typeof patch.showHead !== "boolean") {
+      return { ok: false, message: "showHead must be a boolean." };
+    }
+    next.showHead = patch.showHead;
+    touched++;
+  }
+  if (patch.repeatHead !== undefined) {
+    if (typeof patch.repeatHead !== "boolean") {
+      return { ok: false, message: "repeatHead must be a boolean." };
+    }
+    next.repeatHead = patch.repeatHead;
+    touched++;
+  }
+  if (patch.tableStyles !== undefined) {
+    if (!patch.tableStyles || typeof patch.tableStyles !== "object" || Array.isArray(patch.tableStyles)) {
+      return { ok: false, message: "tableStyles must be an object." };
+    }
+    if (patch.tableStyles.borderColor !== undefined) {
+      if (patch.tableStyles.borderColor === "") {
+        next.tableStyles.borderColor = "";
+      } else {
+        const norm =
+          typeof patch.tableStyles.borderColor === "string" ? normalizeHexColor(patch.tableStyles.borderColor) : null;
+        if (!norm) {
+          return { ok: false, message: "tableStyles.borderColor must be #rrggbb, #rgb, or \"\"." };
+        }
+        next.tableStyles.borderColor = norm;
+      }
+      touched++;
+    }
+    if (patch.tableStyles.borderWidth !== undefined) {
+      if (!isFiniteNum(patch.tableStyles.borderWidth) || patch.tableStyles.borderWidth < 0) {
+        return { ok: false, message: "tableStyles.borderWidth must be >= 0." };
+      }
+      next.tableStyles.borderWidth = patch.tableStyles.borderWidth;
+      touched++;
+    }
+  }
+  if (patch.headStyles !== undefined) {
+    if (!patch.headStyles || typeof patch.headStyles !== "object" || Array.isArray(patch.headStyles)) {
+      return { ok: false, message: "headStyles must be an object." };
+    }
+    const checked = patchTableCellStyle(next.headStyles, patch.headStyles as Record<string, unknown>, "headStyles", fonts, false);
+    if (!checked.ok) return checked;
+    next.headStyles = checked.value;
+    touched++;
+  }
+  if (patch.bodyStyles !== undefined) {
+    if (!patch.bodyStyles || typeof patch.bodyStyles !== "object" || Array.isArray(patch.bodyStyles)) {
+      return { ok: false, message: "bodyStyles must be an object." };
+    }
+    const checked = patchTableCellStyle(next.bodyStyles, patch.bodyStyles as Record<string, unknown>, "bodyStyles", fonts, true);
+    if (!checked.ok) return checked;
+    next.bodyStyles = checked.value;
+    touched++;
+  }
+  if (patch.columnStyles !== undefined) {
+    if (!patch.columnStyles || typeof patch.columnStyles !== "object" || Array.isArray(patch.columnStyles)) {
+      return { ok: false, message: "columnStyles must be an object." };
+    }
+    const checked = validateAndMergeColumnStyles(next.columnStyles, patch.columnStyles, next.head.length);
+    if (!checked.ok) return checked;
+    next.columnStyles = checked.value;
+    touched++;
+  }
+
+  if (requireNonEmpty && touched === 0) {
+    return { ok: false, message: "set_table must provide at least one table field to update." };
+  }
+  return { ok: true, next };
 }
 
 const BLOCK_PREFIX: Record<Block["type"], string> = {
@@ -317,6 +857,17 @@ const BLOCK_PREFIX: Record<Block["type"], string> = {
   ellipse: "ell",
   line: "line",
   qrcode: "qr",
+  code128: "bc",
+  ean13: "bc",
+  code39: "bc",
+  upca: "bc",
+  pdf417: "bc",
+  table: "tbl",
+  checkbox: "cb",
+  radioGroup: "rg",
+  date: "date",
+  time: "time",
+  svg: "svg",
 };
 
 function nextBlockName(pages: AssetPage[], pageNumber: number, type: Block["type"]): string {
@@ -329,27 +880,73 @@ function nextBlockName(pages: AssetPage[], pageNumber: number, type: Block["type
 
 function applySingleOp(
   pages: AssetPage[],
+  bgPlan: BgPageSource[],
   op: AssetOp,
   index: number,
   images: ReadonlyArray<DecodedOpImage>,
   fonts: OpsFontLookup,
+  allowPageOps: boolean,
 ): OpResult {
   switch (op.op) {
     case "set_text": {
       const found = findBlock(pages, op.block);
       if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
-      if (found.block.type !== "text" && found.block.type !== "qrcode") {
-        const label = found.block.type === "image" ? "an image" : `a ${found.block.type}`;
-        return {
-          index,
-          op: op.op,
-          block: op.block,
-          ok: false,
-          message: `Block "${op.block}" is ${label} block; set_text only applies to text and qrcode blocks.`,
-        };
+      const block = found.block;
+      if (block.type === "text") {
+        if (typeof op.text !== "string") {
+          return { index, op: op.op, block: op.block, ok: false, message: "text must be a string." };
+        }
+        block.content = op.text;
+        return { index, op: op.op, block: op.block, ok: true };
       }
-      found.block.content = op.text;
-      return { index, op: op.op, block: op.block, ok: true };
+      if (BARCODE_TYPES.has(block.type as BarcodeType)) {
+        const bcCheck = validateBarcodeContent(block.type as BarcodeType, op.text);
+        if (!bcCheck.ok) return { index, op: op.op, block: op.block, ok: false, message: bcCheck.message };
+        block.content = bcCheck.content;
+        return { index, op: op.op, block: op.block, ok: true };
+      }
+      if (block.type === "checkbox" || block.type === "radioGroup") {
+        if (op.text !== "true" && op.text !== "false") {
+          return {
+            index,
+            op: op.op,
+            block: op.block,
+            ok: false,
+            message: `${block.type} content must be "true" or "false" (got ${JSON.stringify(op.text)}).`,
+          };
+        }
+        block.content = op.text;
+        return { index, op: op.op, block: op.block, ok: true };
+      }
+      if (block.type === "date") {
+        const dtCheck = validateDateContent(op.text);
+        if (!dtCheck.ok) return { index, op: op.op, block: op.block, ok: false, message: dtCheck.message };
+        block.content = dtCheck.content;
+        return { index, op: op.op, block: op.block, ok: true };
+      }
+      if (block.type === "time") {
+        const tmCheck = validateTimeContent(op.text);
+        if (!tmCheck.ok) return { index, op: op.op, block: op.block, ok: false, message: tmCheck.message };
+        block.content = tmCheck.content;
+        return { index, op: op.op, block: op.block, ok: true };
+      }
+      if (block.type === "svg") {
+        const svgCheck = validateSvgContent(op.text);
+        if (!svgCheck.ok) return { index, op: op.op, block: op.block, ok: false, message: svgCheck.message };
+        block.content = svgCheck.content;
+        return { index, op: op.op, block: op.block, ok: true };
+      }
+      const label = block.type === "image" ? "an image" : `a ${block.type}`;
+      return {
+        index,
+        op: op.op,
+        block: op.block,
+        ok: false,
+        message:
+          block.type === "table"
+            ? `Block "${op.block}" is a table block; use set_table instead of set_text.`
+            : `Block "${op.block}" is ${label} block; set_text does not apply to ${block.type} blocks.`,
+      };
     }
 
     case "set_image": {
@@ -373,18 +970,41 @@ function applySingleOp(
     case "set_style": {
       const found = findBlock(pages, op.block);
       if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
-      if (found.block.type === "image") {
+      const checked = validateStyle(op.style, fonts, found.block.type, true);
+      if (!checked.ok) return { index, op: op.op, block: op.block, ok: false, message: checked.message };
+      applyStylePatchToBlock(found.block, checked.patch);
+      return { index, op: op.op, block: op.block, ok: true };
+    }
+
+    case "set_table": {
+      const found = findBlock(pages, op.block);
+      if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
+      if (found.block.type !== "table") {
         return {
           index,
           op: op.op,
           block: op.block,
           ok: false,
-          message: `Block "${op.block}" is an image block; set_style does not apply to image blocks.`,
+          message: `Block "${op.block}" is a ${found.block.type} block; set_table only applies to table blocks.`,
         };
       }
-      const checked = validateStyle(op.style, fonts, found.block.type, true);
+      const { op: _op, block: _blockName, ...patch } = op;
+      const checked = applyTablePatch(found.block, patch, fonts, true);
       if (!checked.ok) return { index, op: op.op, block: op.block, ok: false, message: checked.message };
-      Object.assign(found.block, checked.patch);
+      found.page.blocks[found.blockIndex] = checked.next;
+      return { index, op: op.op, block: op.block, ok: true };
+    }
+
+    case "set_link": {
+      const found = findBlock(pages, op.block);
+      if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
+      const checked = validateLinkUrl(op.link);
+      if (!checked.ok) return { index, op: op.op, block: op.block, ok: false, message: checked.message };
+      if (checked.link === "") {
+        delete found.block.link;
+      } else {
+        found.block.link = checked.link;
+      }
       return { index, op: op.op, block: op.block, ok: true };
     }
 
@@ -455,6 +1075,15 @@ function applySingleOp(
           message: `Page ${String(op.page)} is out of range (valid: 1-${pages.length}).`,
         };
       }
+      if (!BLOCK_PREFIX[op.type]) {
+        return {
+          index,
+          op: op.op,
+          block: op.name,
+          ok: false,
+          message: `Unsupported block type "${String(op.type)}".`,
+        };
+      }
       const page = pages[op.page - 1]!;
       if (!isFiniteNum(op.x) || !isFiniteNum(op.y)) {
         return { index, op: op.op, block: op.name, ok: false, message: "x and y must be finite numbers (in mm)." };
@@ -493,6 +1122,14 @@ function applySingleOp(
         stylePatch = checked.patch;
       }
 
+      let resolvedLink = stylePatch.link;
+      if (op.link !== undefined) {
+        const linkCheck = validateLinkUrl(op.link);
+        if (!linkCheck.ok) return { index, op: op.op, block: name, ok: false, message: linkCheck.message };
+        resolvedLink = linkCheck.link;
+      }
+      const linkProp = resolvedLink ? { link: resolvedLink } : {};
+
       if (op.type === "text") {
         const block: TextBlock = {
           name,
@@ -510,6 +1147,7 @@ function applySingleOp(
           ...(stylePatch.characterSpacing !== undefined ? { characterSpacing: stylePatch.characterSpacing } : {}),
           ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
           ...(stylePatch.backgroundColor !== undefined ? { backgroundColor: stylePatch.backgroundColor } : {}),
+          ...linkProp,
         };
         page.blocks.push(block);
         return { index, op: op.op, block: name, ok: true };
@@ -528,6 +1166,7 @@ function applySingleOp(
           radius: stylePatch.radius ?? 0,
           readOnly: true,
           ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
         };
         page.blocks.push(block);
         return { index, op: op.op, block: name, ok: true };
@@ -543,29 +1182,185 @@ function applySingleOp(
           color: stylePatch.color ?? "#000000",
           readOnly: true,
           ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
         };
         page.blocks.push(block);
         return { index, op: op.op, block: name, ok: true };
       }
 
       if (op.type === "qrcode") {
+        const rawContent = op.text ?? DEFAULT_BARCODE_CONTENT.qrcode;
+        const bcCheck = validateBarcodeContent("qrcode", rawContent);
+        if (!bcCheck.ok) return { index, op: op.op, block: name, ok: false, message: bcCheck.message };
         const block: QrcodeBlock = {
           name,
           type: "qrcode",
           position: { x: op.x, y: op.y },
           width: op.width,
           height: op.height,
-          content: op.text ?? "https://pdfme.com/",
+          content: bcCheck.content,
           backgroundColor: stylePatch.backgroundColor ?? "#ffffff",
           barColor: stylePatch.barColor ?? "#000000",
           ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
         };
         page.blocks.push(block);
         return { index, op: op.op, block: name, ok: true };
       }
 
+      if (LINEAR_BARCODE_TYPES.has(op.type as LinearBarcodeType)) {
+        const bcType = op.type as LinearBarcodeType;
+        const rawContent = op.text ?? DEFAULT_BARCODE_CONTENT[bcType];
+        const bcCheck = validateBarcodeContent(bcType, rawContent);
+        if (!bcCheck.ok) return { index, op: op.op, block: name, ok: false, message: bcCheck.message };
+        const block: LinearBarcodeBlock = {
+          name,
+          type: bcType,
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          content: bcCheck.content,
+          backgroundColor: stylePatch.backgroundColor ?? "#ffffff",
+          barColor: stylePatch.barColor ?? "#000000",
+          ...(bcType !== "pdf417"
+            ? {
+                textColor: stylePatch.textColor ?? "#000000",
+                includetext: stylePatch.includetext ?? true,
+              }
+            : {}),
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "checkbox") {
+        const content = op.text ?? "false";
+        if (content !== "true" && content !== "false") {
+          return {
+            index,
+            op: op.op,
+            block: name,
+            ok: false,
+            message: `checkbox content must be "true" or "false" (got ${JSON.stringify(content)}).`,
+          };
+        }
+        const block: CheckboxBlock = {
+          name,
+          type: "checkbox",
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          content,
+          color: stylePatch.color ?? "#000000",
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "radioGroup") {
+        const content = op.text ?? "false";
+        if (content !== "true" && content !== "false") {
+          return {
+            index,
+            op: op.op,
+            block: name,
+            ok: false,
+            message: `radioGroup content must be "true" or "false" (got ${JSON.stringify(content)}).`,
+          };
+        }
+        const group = (op.group ?? stylePatch.group ?? "Group1").trim();
+        if (!group) {
+          return { index, op: op.op, block: name, ok: false, message: "radioGroup group must be a non-empty string." };
+        }
+        const block: RadioGroupBlock = {
+          name,
+          type: "radioGroup",
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          content,
+          group,
+          color: stylePatch.color ?? "#000000",
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "date" || op.type === "time") {
+        const rawFormat = op.format ?? stylePatch.format ?? (op.type === "date" ? "yyyy/MM/dd" : "HH:mm");
+        if (typeof rawFormat !== "string" || !rawFormat.trim()) {
+          return { index, op: op.op, block: name, ok: false, message: `${op.type} format must be a non-empty string.` };
+        }
+        const rawContent = op.text ?? (op.type === "date" ? "2026/12/08" : "12:00");
+        const checked = op.type === "date" ? validateDateContent(rawContent) : validateTimeContent(rawContent);
+        if (!checked.ok) return { index, op: op.op, block: name, ok: false, message: checked.message };
+        const block: DateBlock | TimeBlock = {
+          name,
+          type: op.type,
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          content: checked.content,
+          format: rawFormat.trim(),
+          fontName: stylePatch.fontName ?? defaultFontKey(fonts),
+          alignment: stylePatch.alignment ?? "left",
+          fontSize: stylePatch.fontSize ?? 13,
+          characterSpacing: stylePatch.characterSpacing ?? 0,
+          fontColor: stylePatch.fontColor ?? "#000000",
+          backgroundColor: stylePatch.backgroundColor ?? "",
+          ...(stylePatch.locale ? { locale: stylePatch.locale } : {}),
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "svg") {
+        const rawSvg = op.text ?? DEFAULT_SVG_CONTENT;
+        const svgCheck = validateSvgContent(rawSvg);
+        if (!svgCheck.ok) return { index, op: op.op, block: name, ok: false, message: svgCheck.message };
+        const block: SvgBlock = {
+          name,
+          type: "svg",
+          position: { x: op.x, y: op.y },
+          width: op.width,
+          height: op.height,
+          content: svgCheck.content,
+          ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+          ...linkProp,
+        };
+        page.blocks.push(block);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
+      if (op.type === "table") {
+        let base = createDefaultTableBlock(name, op.x, op.y, op.width, op.height, defaultFontKey(fonts));
+        const patch: TablePatch = op.table ? structuredClone(op.table) : {};
+        if (op.text !== undefined && patch.body === undefined) {
+          const parsed = validateTableContent(op.text);
+          if (!parsed.ok) return { index, op: op.op, block: name, ok: false, message: parsed.message };
+          patch.body = parsed.rows;
+        }
+        if (Object.keys(patch).length > 0) {
+          const checked = applyTablePatch(base, patch, fonts, false);
+          if (!checked.ok) return { index, op: op.op, block: name, ok: false, message: checked.message };
+          base = checked.next;
+        }
+        if (stylePatch.opacity !== undefined) base.opacity = stylePatch.opacity;
+        if (resolvedLink) base.link = resolvedLink;
+        page.blocks.push(base);
+        return { index, op: op.op, block: name, ok: true };
+      }
+
       if (op.image === undefined) {
-        return { index, op: op.op, block: name, ok: false, message: "add_block with type \"image\" requires an image index." };
+        return { index, op: op.op, block: name, ok: false, message: 'add_block with type "image" requires an image index.' };
       }
       const checked = validateOpImage(op.image, images);
       if (!checked.ok) return { index, op: op.op, block: name, ok: false, message: checked.message };
@@ -576,6 +1371,8 @@ function applySingleOp(
         width: op.width,
         height: op.height,
         content: checked.dataUrl,
+        ...(stylePatch.opacity !== undefined ? { opacity: stylePatch.opacity } : {}),
+        ...linkProp,
       };
       page.blocks.push(block);
       return { index, op: op.op, block: name, ok: true };
@@ -587,7 +1384,345 @@ function applySingleOp(
       found.page.blocks.splice(found.blockIndex, 1);
       return { index, op: op.op, block: op.block, ok: true };
     }
+
+    case "align": {
+      if (!BLOCK_ALIGNMENTS.has(op.alignment)) {
+        return {
+          index,
+          op: op.op,
+          ok: false,
+          message: `alignment must be one of left, center, right, top, middle, bottom (got "${String(op.alignment)}").`,
+        };
+      }
+      if (!Array.isArray(op.blocks) || op.blocks.length < 2) {
+        return { index, op: op.op, ok: false, message: "align requires at least 2 block names." };
+      }
+      const uniqueNames = new Set(op.blocks);
+      if (uniqueNames.size < 2 || uniqueNames.size !== op.blocks.length) {
+        return { index, op: op.op, ok: false, message: "align requires at least 2 distinct block names." };
+      }
+      const resolved = op.blocks.map((name) => ({ name, found: findBlock(pages, name) }));
+      const missing = resolved.find((r) => !r.found);
+      if (missing) {
+        return { index, op: op.op, block: missing.name, ok: false, message: unknownBlockMessage(missing.name, pages) };
+      }
+      const pageIndices = new Set(resolved.map((r) => r.found!.pageIndex));
+      if (pageIndices.size !== 1) {
+        return { index, op: op.op, ok: false, message: "align requires all blocks to be on the same page." };
+      }
+      const targetPageIndex = resolved[0]!.found!.pageIndex;
+      const targetPage = resolved[0]!.found!.page;
+      const blocks = resolved.map((r) => r.found!.block);
+
+      const minX = Math.min(...blocks.map((b) => b.position.x));
+      const maxX = Math.max(...blocks.map((b) => b.position.x + b.width));
+      const minY = Math.min(...blocks.map((b) => b.position.y));
+      const maxY = Math.max(...blocks.map((b) => b.position.y + b.height));
+      const centerX = (minX + maxX) / 2;
+      const middleY = (minY + maxY) / 2;
+
+      const nextPositions = blocks.map((b) => {
+        let nx = b.position.x;
+        let ny = b.position.y;
+        switch (op.alignment) {
+          case "left":
+            nx = minX;
+            break;
+          case "center":
+            nx = centerX - b.width / 2;
+            break;
+          case "right":
+            nx = maxX - b.width;
+            break;
+          case "top":
+            ny = minY;
+            break;
+          case "middle":
+            ny = middleY - b.height / 2;
+            break;
+          case "bottom":
+            ny = maxY - b.height;
+            break;
+        }
+        return { block: b, x: nx, y: ny };
+      });
+
+      for (const nextPos of nextPositions) {
+        if (!overlapsPage(nextPos.x, nextPos.y, nextPos.block.width, nextPos.block.height, targetPage)) {
+          return {
+            index,
+            op: op.op,
+            block: nextPos.block.name,
+            page: targetPageIndex + 1,
+            ok: false,
+            message: `Aligning "${nextPos.block.name}" ${op.alignment} puts it completely outside page ${targetPageIndex + 1}.`,
+          };
+        }
+      }
+      for (const nextPos of nextPositions) {
+        nextPos.block.position = { x: nextPos.x, y: nextPos.y };
+      }
+      return { index, op: op.op, block: op.blocks.join(", "), page: targetPageIndex + 1, ok: true };
+    }
+
+    case "distribute": {
+      if (!DISTRIBUTE_AXES.has(op.axis)) {
+        return {
+          index,
+          op: op.op,
+          ok: false,
+          message: `axis must be "horizontal" or "vertical" (got "${String(op.axis)}").`,
+        };
+      }
+      if (!Array.isArray(op.blocks) || op.blocks.length < 3) {
+        return { index, op: op.op, ok: false, message: "distribute requires at least 3 block names." };
+      }
+      const uniqueNames = new Set(op.blocks);
+      if (uniqueNames.size < 3 || uniqueNames.size !== op.blocks.length) {
+        return { index, op: op.op, ok: false, message: "distribute requires at least 3 distinct block names." };
+      }
+      const resolved = op.blocks.map((name) => ({ name, found: findBlock(pages, name) }));
+      const missing = resolved.find((r) => !r.found);
+      if (missing) {
+        return { index, op: op.op, block: missing.name, ok: false, message: unknownBlockMessage(missing.name, pages) };
+      }
+      const pageIndices = new Set(resolved.map((r) => r.found!.pageIndex));
+      if (pageIndices.size !== 1) {
+        return { index, op: op.op, ok: false, message: "distribute requires all blocks to be on the same page." };
+      }
+      const targetPageIndex = resolved[0]!.found!.pageIndex;
+      const targetPage = resolved[0]!.found!.page;
+      const blocks = resolved.map((r) => r.found!.block);
+
+      const sorted = [...blocks].sort((a, b) =>
+        op.axis === "horizontal" ? a.position.x - b.position.x : a.position.y - b.position.y,
+      );
+
+      const nextPositions: Array<{ block: Block; x: number; y: number }> = [];
+      if (op.axis === "horizontal") {
+        const first = sorted[0]!;
+        const last = sorted[sorted.length - 1]!;
+        const totalSpan = last.position.x + last.width - first.position.x;
+        const totalWidths = sorted.reduce((sum, b) => sum + b.width, 0);
+        const gap = (totalSpan - totalWidths) / (sorted.length - 1);
+        let cursor = first.position.x;
+        for (let i = 0; i < sorted.length; i++) {
+          const b = sorted[i]!;
+          const nx = i === 0 ? first.position.x : i === sorted.length - 1 ? last.position.x : cursor;
+          nextPositions.push({ block: b, x: nx, y: b.position.y });
+          cursor = nx + b.width + gap;
+        }
+      } else {
+        const first = sorted[0]!;
+        const last = sorted[sorted.length - 1]!;
+        const totalSpan = last.position.y + last.height - first.position.y;
+        const totalHeights = sorted.reduce((sum, b) => sum + b.height, 0);
+        const gap = (totalSpan - totalHeights) / (sorted.length - 1);
+        let cursor = first.position.y;
+        for (let i = 0; i < sorted.length; i++) {
+          const b = sorted[i]!;
+          const ny = i === 0 ? first.position.y : i === sorted.length - 1 ? last.position.y : cursor;
+          nextPositions.push({ block: b, x: b.position.x, y: ny });
+          cursor = ny + b.height + gap;
+        }
+      }
+
+      for (const nextPos of nextPositions) {
+        if (!overlapsPage(nextPos.x, nextPos.y, nextPos.block.width, nextPos.block.height, targetPage)) {
+          return {
+            index,
+            op: op.op,
+            block: nextPos.block.name,
+            page: targetPageIndex + 1,
+            ok: false,
+            message: `Distributing "${nextPos.block.name}" puts it completely outside page ${targetPageIndex + 1}.`,
+          };
+        }
+      }
+      for (const nextPos of nextPositions) {
+        nextPos.block.position = { x: nextPos.x, y: nextPos.y };
+      }
+      return { index, op: op.op, block: op.blocks.join(", "), page: targetPageIndex + 1, ok: true };
+    }
+
+    case "reorder_block": {
+      if (!BLOCK_ORDERS.has(op.order)) {
+        return {
+          index,
+          op: op.op,
+          block: op.block,
+          ok: false,
+          message: `order must be one of front, back, forward, backward (got "${String(op.order)}").`,
+        };
+      }
+      const found = findBlock(pages, op.block);
+      if (!found) return { index, op: op.op, block: op.block, ok: false, message: unknownBlockMessage(op.block, pages) };
+      const list = found.page.blocks;
+      const i = found.blockIndex;
+      if (op.order === "front" && i < list.length - 1) {
+        const [item] = list.splice(i, 1);
+        list.push(item!);
+      } else if (op.order === "back" && i > 0) {
+        const [item] = list.splice(i, 1);
+        list.unshift(item!);
+      } else if (op.order === "forward" && i < list.length - 1) {
+        [list[i], list[i + 1]] = [list[i + 1]!, list[i]!];
+      } else if (op.order === "backward" && i > 0) {
+        [list[i - 1], list[i]] = [list[i]!, list[i - 1]!];
+      }
+      return { index, op: op.op, block: op.block, page: found.pageIndex + 1, ok: true };
+    }
+
+    case "add_page": {
+      if (!allowPageOps) {
+        return {
+          index,
+          op: op.op,
+          ok: false,
+          message: 'Page operation "add_page" requires applyEdits (cannot run via applyOps).',
+        };
+      }
+      if (op.afterPage !== undefined && (!Number.isInteger(op.afterPage) || op.afterPage < 0 || op.afterPage > pages.length)) {
+        return {
+          index,
+          op: op.op,
+          ok: false,
+          message: `afterPage ${String(op.afterPage)} is out of range (valid: 0-${pages.length}).`,
+        };
+      }
+      if (op.width !== undefined && (!isFiniteNum(op.width) || op.width <= 0)) {
+        return { index, op: op.op, ok: false, message: `width must be > 0 mm (got ${String(op.width)}).` };
+      }
+      if (op.height !== undefined && (!isFiniteNum(op.height) || op.height <= 0)) {
+        return { index, op: op.op, ok: false, message: `height must be > 0 mm (got ${String(op.height)}).` };
+      }
+      const insertIndex = op.afterPage !== undefined ? op.afterPage : pages.length;
+      const refPage =
+        op.afterPage !== undefined && op.afterPage >= 1
+          ? pages[op.afterPage - 1]
+          : pages[pages.length - 1];
+      const width = op.width ?? refPage?.width ?? 210;
+      const height = op.height ?? refPage?.height ?? 297;
+      pages.splice(insertIndex, 0, { width, height, blocks: [] });
+      bgPlan.splice(insertIndex, 0, { kind: "blank", width, height });
+      return { index, op: op.op, page: insertIndex + 1, ok: true };
+    }
+
+    case "duplicate_page": {
+      if (!allowPageOps) {
+        return {
+          index,
+          op: op.op,
+          page: op.page,
+          ok: false,
+          message: 'Page operation "duplicate_page" requires applyEdits (cannot run via applyOps).',
+        };
+      }
+      if (!Number.isInteger(op.page) || op.page < 1 || op.page > pages.length) {
+        return {
+          index,
+          op: op.op,
+          page: op.page,
+          ok: false,
+          message: `Page ${String(op.page)} is out of range (valid: 1-${pages.length}).`,
+        };
+      }
+      const idx = op.page - 1;
+      const usedNames = new Set(allBlockNames(pages));
+      const clonedPage = structuredClone(pages[idx]!);
+      for (const block of clonedPage.blocks) {
+        block.name = uniqueBlockName(block.name, usedNames);
+      }
+      const insertIndex = idx + 1;
+      pages.splice(insertIndex, 0, clonedPage);
+      bgPlan.splice(insertIndex, 0, structuredClone(bgPlan[idx]!));
+      return { index, op: op.op, page: insertIndex + 1, ok: true };
+    }
+
+    case "delete_page": {
+      if (!allowPageOps) {
+        return {
+          index,
+          op: op.op,
+          page: op.page,
+          ok: false,
+          message: 'Page operation "delete_page" requires applyEdits (cannot run via applyOps).',
+        };
+      }
+      if (pages.length <= 1) {
+        return { index, op: op.op, page: op.page, ok: false, message: "Cannot delete the only remaining page." };
+      }
+      if (!Number.isInteger(op.page) || op.page < 1 || op.page > pages.length) {
+        return {
+          index,
+          op: op.op,
+          page: op.page,
+          ok: false,
+          message: `Page ${String(op.page)} is out of range (valid: 1-${pages.length}).`,
+        };
+      }
+      const idx = op.page - 1;
+      pages.splice(idx, 1);
+      bgPlan.splice(idx, 1);
+      return { index, op: op.op, page: op.page, ok: true };
+    }
+
+    case "move_page": {
+      if (!allowPageOps) {
+        return {
+          index,
+          op: op.op,
+          page: op.page,
+          ok: false,
+          message: 'Page operation "move_page" requires applyEdits (cannot run via applyOps).',
+        };
+      }
+      if (!Number.isInteger(op.page) || op.page < 1 || op.page > pages.length) {
+        return {
+          index,
+          op: op.op,
+          page: op.page,
+          ok: false,
+          message: `Page ${String(op.page)} is out of range (valid: 1-${pages.length}).`,
+        };
+      }
+      if (!Number.isInteger(op.toPage) || op.toPage < 1 || op.toPage > pages.length) {
+        return {
+          index,
+          op: op.op,
+          page: op.toPage,
+          ok: false,
+          message: `Target page ${String(op.toPage)} is out of range (valid: 1-${pages.length}).`,
+        };
+      }
+      const fromIdx = op.page - 1;
+      const toIdx = op.toPage - 1;
+      if (fromIdx !== toIdx) {
+        const [movedPage] = pages.splice(fromIdx, 1);
+        pages.splice(toIdx, 0, movedPage!);
+        const [movedBg] = bgPlan.splice(fromIdx, 1);
+        bgPlan.splice(toIdx, 0, movedBg!);
+      }
+      return { index, op: op.op, page: op.toPage, ok: true };
+    }
   }
+}
+
+export function applyOpsWithPlan(
+  pages: AssetPage[],
+  ops: AssetOp[],
+  images: ReadonlyArray<DecodedOpImage>,
+  fonts: OpsFontLookup,
+  options?: { allowPageOps?: boolean },
+): { pages: AssetPage[]; results: OpResult[]; bgPlan: BgPageSource[] } {
+  const nextPages = structuredClone(pages);
+  const bgPlan: BgPageSource[] = nextPages.map((_, index) => ({ kind: "existing", index }));
+  const allowPageOps = options?.allowPageOps ?? false;
+  const results: OpResult[] = [];
+  for (let index = 0; index < ops.length; index++) {
+    results.push(applySingleOp(nextPages, bgPlan, ops[index]!, index, images, fonts, allowPageOps));
+  }
+  return { pages: nextPages, results, bgPlan };
 }
 
 export function applyOps(
@@ -596,10 +1731,6 @@ export function applyOps(
   images: ReadonlyArray<DecodedOpImage>,
   fonts: OpsFontLookup,
 ): { pages: AssetPage[]; results: OpResult[] } {
-  const nextPages = structuredClone(pages);
-  const results: OpResult[] = [];
-  for (let index = 0; index < ops.length; index++) {
-    results.push(applySingleOp(nextPages, ops[index]!, index, images, fonts));
-  }
+  const { pages: nextPages, results } = applyOpsWithPlan(pages, ops, images, fonts, { allowPageOps: false });
   return { pages: nextPages, results };
 }

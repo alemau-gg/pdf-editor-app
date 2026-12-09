@@ -1,8 +1,13 @@
 import {
   BlendMode,
+  LineCapStyle,
+  LineJoinStyle,
   PDFDocument,
   PDFFont,
+  PDFName,
   PDFPage,
+  PDFRef,
+  PDFString,
   StandardFonts,
   clip,
   degrees,
@@ -11,31 +16,181 @@ import {
   pushGraphicsState,
   rectangle,
   rgb,
+  setLineJoin,
 } from "pdf-lib";
-import type { Component, Page, PdfDoc, Rotation, WatermarkConfig } from "./types.ts";
+import { applyFormEdits, safeRemoveField } from "./pdf-forms.ts";
+import type {
+  Component,
+  HeaderFooterConfig,
+  Page,
+  PdfDoc,
+  Point,
+  Rotation,
+  WatermarkConfig,
+} from "./types.ts";
+
+export { applyFormEdits } from "./pdf-forms.ts";
+
+export type ExportPdfOptions = {
+  /** Pre-rendered raster PNG bytes keyed by 0-based page index in `doc.pages`. */
+  redactedPagePngs?: Map<number, Uint8Array> | Record<number, Uint8Array>;
+  /** When true, flatten pages (using `redactedPagePngs` when provided) and flatten AcroForms. */
+  flatten?: boolean;
+};
+
+/** Whether any page in `doc` contains a whiteout/redaction rectangle. */
+export function hasRedactions(doc: PdfDoc): boolean {
+  return doc.pages.some((page) => page.components.some((c) => c.role === "whiteout"));
+}
+
+function getRedactedPng(
+  redactedPagePngs: ExportPdfOptions["redactedPagePngs"],
+  pageIndex: number,
+): Uint8Array | undefined {
+  if (!redactedPagePngs) return undefined;
+  if (redactedPagePngs instanceof Map) return redactedPagePngs.get(pageIndex);
+  return redactedPagePngs[pageIndex];
+}
+
+function fmt(n: number): string {
+  const rounded = Math.round(n * 1000) / 1000;
+  return Object.is(rounded, -0) ? "0" : String(rounded);
+}
 
 /**
  * Turn a doc back into a PDF. Runs in the browser (Download) and in Node (the
  * MCP export tool) off the same code: pdf-lib is pure JS.
  *
- * The original pages are copied as-is (vectors, fonts, links stay intact);
- * the edits are drawn on top. Pages can be reordered, rotated, dropped, or
- * added blank.
+ * The original pages are copied as-is (vectors, fonts, links, and optionally
+ * interactive AcroForms stay intact); the edits are drawn on top. Pages can be
+ * reordered, rotated, cropped, dropped, added blank, or raster-redacted.
  */
-export async function docToPdf(doc: PdfDoc, source?: Uint8Array | null): Promise<Uint8Array> {
-  const out = await PDFDocument.create();
-  out.setTitle(doc.title);
+export async function docToPdf(
+  doc: PdfDoc,
+  source?: Uint8Array | null,
+  options?: ExportPdfOptions,
+): Promise<Uint8Array> {
+  const src = source?.length
+    ? await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false })
+    : null;
+  const flattenForms = Boolean(doc.flattenForms || options?.flatten);
+  const hasSourceAcroForm = Boolean(src && src.catalog.has(PDFName.of("AcroForm")));
+
+  const srcCount = src ? src.getPageCount() : 0;
+  const pagePlans = doc.pages.map((page, pageIndex) => {
+    const redactedPng = getRedactedPng(options?.redactedPagePngs, pageIndex);
+    const hasWhiteout = page.components.some((c) => c.role === "whiteout");
+    const useRedactedPng = Boolean(redactedPng?.length && (hasWhiteout || options?.flatten));
+    const usesSourcePage = Boolean(
+      !useRedactedPng && src && page.sourceIndex >= 0 && page.sourceIndex < srcCount,
+    );
+    return { page, pageIndex, redactedPng, useRedactedPng, usesSourcePage };
+  });
+
+  const anySourcePageKept = pagePlans.some((p) => p.usesSourcePage);
+  const preserveInteractiveForms = Boolean(hasSourceAcroForm && !flattenForms && anySourcePageKept);
+
+  let out: PDFDocument;
+  const reusedSourcePages = new Map<number, PDFPage>();
+  const clonedSourcePages = new Map<number, PDFPage>();
+
+  if (preserveInteractiveForms && src) {
+    out = src;
+    applyFormEdits(out, doc.formValues, false);
+
+    const origPages = out.getPages();
+    const keptSourceIndices = new Set<number>();
+    for (const plan of pagePlans) {
+      if (plan.usesSourcePage) keptSourceIndices.add(plan.page.sourceIndex);
+    }
+    const keptPageRefs = new Set<PDFRef>();
+    for (const idx of keptSourceIndices) keptPageRefs.add(origPages[idx]!.ref);
+
+    // Clean up AcroForm fields/widgets on dropped or rasterized pages while all pages are still present.
+    const form = out.getForm();
+    for (const field of [...form.getFields()]) {
+      const widgets = field.acroField.getWidgets();
+      const keptMask = widgets.map((widget) => {
+        const pRef = widget.P();
+        if (pRef instanceof PDFRef) return keptPageRefs.has(pRef);
+        const wRef = out.context.getObjectRef(widget.dict);
+        const pg = wRef ? out.findPageForAnnotationRef(wRef) : undefined;
+        return pg ? keptPageRefs.has(pg.ref) : false;
+      });
+      if (!keptMask.some(Boolean)) {
+        safeRemoveField(out, form, field);
+      } else if (keptMask.some((kept) => !kept)) {
+        for (let i = widgets.length - 1; i >= 0; i--) {
+          if (!keptMask[i]) {
+            try {
+              field.acroField.removeWidget(i);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+    }
+    if (form.getFields().length === 0) {
+      out.catalog.delete(PDFName.of("AcroForm"));
+    }
+
+    // Pre-clone duplicated sourceIndex pages before clearing the page tree.
+    const seen = new Set<number>();
+    for (const plan of pagePlans) {
+      if (!plan.usesSourcePage) continue;
+      if (!seen.has(plan.page.sourceIndex)) {
+        seen.add(plan.page.sourceIndex);
+        reusedSourcePages.set(plan.pageIndex, origPages[plan.page.sourceIndex]!);
+      } else {
+        const [clone] = await out.copyPages(out, [plan.page.sourceIndex]);
+        if (clone) clonedSourcePages.set(plan.pageIndex, clone);
+      }
+    }
+
+    while (out.getPageCount() > 0) out.removePage(0);
+  } else {
+    if (src && hasSourceAcroForm && flattenForms) {
+      applyFormEdits(src, doc.formValues, true);
+    }
+    out = await PDFDocument.create();
+  }
+
+  const docTitle = doc.metadata?.title?.trim() || doc.title;
+  out.setTitle(docTitle);
   out.setProducer("Langdock PDF editor");
-  const src = source?.length ? await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false }) : null;
+  if (doc.metadata?.author?.trim()) out.setAuthor(doc.metadata.author.trim());
+  if (doc.metadata?.subject?.trim()) out.setSubject(doc.metadata.subject.trim());
+  if (doc.metadata?.keywords?.trim()) {
+    const keywords = doc.metadata.keywords
+      .split(/[,;]+/)
+      .map((k) => k.trim())
+      .filter(Boolean);
+    if (keywords.length) out.setKeywords(keywords);
+  }
+
   const fonts = new FontCache(out);
 
-  for (const page of doc.pages) {
+  for (const plan of pagePlans) {
+    const { page, pageIndex, redactedPng, useRedactedPng, usesSourcePage } = plan;
     let target: PDFPage;
     let total: Rotation = 0;
-    if (src && page.sourceIndex >= 0 && page.sourceIndex < src.getPageCount()) {
-      const [copied] = await out.copyPages(src, [page.sourceIndex]);
-      target = out.addPage(copied!);
-      const intrinsic = normalizeRotation(copied!.getRotation().angle);
+
+    if (useRedactedPng && redactedPng) {
+      target = out.addPage([page.width, page.height]);
+      const embedded = await embedRasterBytes(out, redactedPng);
+      if (embedded) {
+        target.drawImage(embedded, { x: 0, y: 0, width: page.width, height: page.height });
+      }
+    } else if (usesSourcePage && src) {
+      if (preserveInteractiveForms) {
+        const existing = reusedSourcePages.get(pageIndex) ?? clonedSourcePages.get(pageIndex);
+        target = out.addPage(existing!);
+      } else {
+        const [copied] = await out.copyPages(src, [page.sourceIndex]);
+        target = out.addPage(copied!);
+      }
+      const intrinsic = normalizeRotation(target.getRotation().angle);
       total = normalizeRotation(intrinsic + page.rotation);
       target.setRotation(degrees(total));
     } else {
@@ -43,22 +198,232 @@ export async function docToPdf(doc: PdfDoc, source?: Uint8Array | null): Promise
       target = out.addPage([page.width, page.height]);
       const bg = parseColor(page.background);
       if (bg && (bg.r < 0.999 || bg.g < 0.999 || bg.b < 0.999)) {
-        target.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: rgb(bg.r, bg.g, bg.b) });
+        target.drawRectangle({
+          x: 0,
+          y: 0,
+          width: page.width,
+          height: page.height,
+          color: rgb(bg.r, bg.g, bg.b),
+        });
       }
     }
+
     const box = target.getCropBox();
     const space = new DisplaySpace(total, box.x, box.y, box.x + box.width, box.y + box.height);
-    for (const component of page.components) {
-      await drawComponent(target, component, space, fonts, out, page);
+
+    if (!useRedactedPng) {
+      for (const component of page.components) {
+        await drawComponent(target, component, space, fonts, out, page);
+        addLinkAnnotation(target, component, space, out);
+      }
+    } else {
+      for (const component of page.components) {
+        addLinkAnnotation(target, component, space, out);
+      }
     }
+
+    let visibleBox = { x: 0, y: 0, width: page.width, height: page.height };
+    if (page.cropBox) {
+      const cx = Math.max(0, Math.min(page.cropBox.x, Math.max(0, page.width - 1)));
+      const cy = Math.max(0, Math.min(page.cropBox.y, Math.max(0, page.height - 1)));
+      const cw = Math.max(1, Math.min(page.cropBox.width, Math.max(1, page.width - cx)));
+      const ch = Math.max(1, Math.min(page.cropBox.height, Math.max(1, page.height - cy)));
+      visibleBox = { x: cx, y: cy, width: cw, height: ch };
+      const pdfCrop = space.bounds(cx, cy, cw, ch);
+      target.setCropBox(pdfCrop.x, pdfCrop.y, pdfCrop.width, pdfCrop.height);
+    }
+
+    if (doc.headerFooter) {
+      await drawHeaderFooter(
+        target,
+        doc.headerFooter,
+        space,
+        fonts,
+        pageIndex,
+        doc.pages.length,
+        docTitle,
+        visibleBox,
+      );
+    }
+
     if (doc.watermark?.text?.trim()) {
       await drawWatermark(target, doc.watermark, space, fonts);
     }
   }
+
   return out.save({ useObjectStreams: true });
 }
 
 export const exportPdf = docToPdf;
+
+async function embedRasterBytes(doc: PDFDocument, bytes: Uint8Array) {
+  const isPng =
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47;
+  try {
+    return isPng ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
+  } catch {
+    try {
+      return isPng ? await doc.embedJpg(bytes) : await doc.embedPng(bytes);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function parseSafeUri(raw?: string): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+      return trimmed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function addLinkAnnotation(
+  page: PDFPage,
+  component: Component,
+  space: DisplaySpace,
+  doc: PDFDocument,
+): void {
+  const uri = parseSafeUri(component.link);
+  if (!uri) return;
+
+  let lx = component.x;
+  let ly = component.y;
+  let lw = component.width;
+  let lh = component.height;
+  if (
+    component.type === "arrow" &&
+    component.x2 != null &&
+    component.y2 != null &&
+    (!component.points || component.points.length === 0)
+  ) {
+    const pad = Math.max(4, (component.strokeWidth ?? 2.5) * 2);
+    lx = Math.min(component.x, component.x2) - pad;
+    ly = Math.min(component.y, component.y2) - pad;
+    lw = Math.abs(component.x2 - component.x) + 2 * pad;
+    lh = Math.abs(component.y2 - component.y) + 2 * pad;
+  }
+
+  const b = space.bounds(lx, ly, Math.max(1, lw), Math.max(1, lh));
+  const annotDict = doc.context.obj({
+    Type: PDFName.of("Annot"),
+    Subtype: PDFName.of("Link"),
+    Rect: [b.x, b.y, b.x + b.width, b.y + b.height],
+    Border: [0, 0, 0],
+    A: {
+      Type: PDFName.of("Action"),
+      S: PDFName.of("URI"),
+      URI: PDFString.of(uri),
+    },
+  });
+  const annotRef = doc.context.register(annotDict);
+  page.node.addAnnot(annotRef);
+}
+
+async function drawHeaderFooter(
+  page: PDFPage,
+  hf: HeaderFooterConfig,
+  space: DisplaySpace,
+  fonts: FontCache,
+  pageIndex: number,
+  totalPages: number,
+  docTitle: string,
+  visible: { x: number; y: number; width: number; height: number },
+): Promise<void> {
+  const startPage = Math.max(1, Math.floor(Number.isFinite(hf.startPage) ? hf.startPage! : 1));
+  if (pageIndex + 1 < startPage) return;
+
+  const hasAnyPageToken = [
+    hf.headerLeft,
+    hf.headerCenter,
+    hf.headerRight,
+    hf.footerLeft,
+    hf.footerCenter,
+    hf.footerRight,
+  ].some((v) => v?.includes("{page}"));
+
+  let footerCenter = hf.footerCenter;
+  let footerRight = hf.footerRight;
+  if (hf.pageNumbers && !hasAnyPageToken) {
+    if (!footerCenter?.trim()) footerCenter = "{page} / {pages}";
+    else if (!footerRight?.trim()) footerRight = "{page} / {pages}";
+  }
+
+  const slots: Array<{
+    raw: string | undefined;
+    pos: "header" | "footer";
+    align: "left" | "center" | "right";
+  }> = [
+    { raw: hf.headerLeft, pos: "header", align: "left" },
+    { raw: hf.headerCenter, pos: "header", align: "center" },
+    { raw: hf.headerRight, pos: "header", align: "right" },
+    { raw: hf.footerLeft, pos: "footer", align: "left" },
+    { raw: footerCenter, pos: "footer", align: "center" },
+    { raw: footerRight, pos: "footer", align: "right" },
+  ];
+
+  if (!slots.some((s) => s.raw?.trim())) return;
+
+  const rawSize = hf.fontSize ?? 9;
+  const fontSize = Math.max(6, Math.min(36, Number.isFinite(rawSize) ? rawSize : 9));
+  const color =
+    parseColor(hf.color ?? "#64748b") ?? { r: 100 / 255, g: 116 / 255, b: 139 / 255, a: 1 };
+  const font = await fonts.get(400);
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const rotate = degrees(space.rotation);
+
+  const marginX = Math.min(36, Math.max(12, visible.width * 0.06));
+  const marginY = Math.min(24, Math.max(fontSize + 4, visible.height * 0.05));
+  const headerY = visible.y + marginY;
+  const footerY = visible.y + visible.height - Math.max(8, marginY - fontSize * 0.75);
+
+  for (const slot of slots) {
+    if (!slot.raw?.trim()) continue;
+    const expanded = slot.raw.replace(/\{(page|pages|date|title)\}/g, (_, key: string) => {
+      switch (key) {
+        case "page":
+          return String(pageIndex + 1);
+        case "pages":
+          return String(totalPages);
+        case "date":
+          return dateStr;
+        case "title":
+          return docTitle;
+        default:
+          return "";
+      }
+    });
+    const text = sanitize(expanded, font).trim();
+    if (!text) continue;
+
+    const textWidth = font.widthOfTextAtSize(text, fontSize);
+    let dx = visible.x + marginX;
+    if (slot.align === "center") dx = visible.x + (visible.width - textWidth) / 2;
+    else if (slot.align === "right") dx = visible.x + visible.width - marginX - textWidth;
+
+    const dy = slot.pos === "header" ? headerY : footerY;
+    const p = space.point(dx, dy);
+    page.drawText(text, {
+      x: p.x,
+      y: p.y,
+      size: fontSize,
+      font,
+      rotate,
+      color: rgb(color.r, color.g, color.b),
+      opacity: color.a,
+    });
+  }
+}
 
 async function drawWatermark(
   page: PDFPage,
@@ -80,7 +445,8 @@ async function drawWatermark(
   const opacity = Math.max(0, Math.min(1, Number.isFinite(rawOpacity) ? rawOpacity : 0.18));
   if (opacity <= 0) return;
 
-  const color = parseColor(watermark.color ?? "#64748b") ?? { r: 100 / 255, g: 116 / 255, b: 139 / 255, a: 1 };
+  const color =
+    parseColor(watermark.color ?? "#64748b") ?? { r: 100 / 255, g: 116 / 255, b: 139 / 255, a: 1 };
   const displayAngle = Number.isFinite(watermark.angle) ? watermark.angle! : -35;
   const pdfAngle = space.rotation - displayAngle;
   const rad = (pdfAngle * Math.PI) / 180;
@@ -116,7 +482,7 @@ async function drawWatermark(
 }
 
 function normalizeRotation(angle: number): Rotation {
-  const r = ((Math.round(angle / 90) * 90) % 360 + 360) % 360;
+  const r = (((Math.round(angle / 90) * 90) % 360) + 360) % 360;
   return r as Rotation;
 }
 
@@ -152,7 +518,7 @@ class DisplaySpace {
     return this.point(x, y + h);
   }
 
-  /** Axis-aligned PDF bounds of a display box (for clipping). */
+  /** Axis-aligned PDF bounds of a display box (for clipping, cropBox, links). */
   bounds(x: number, y: number, w: number, h: number): { x: number; y: number; width: number; height: number } {
     const corners = [this.point(x, y), this.point(x + w, y), this.point(x, y + h), this.point(x + w, y + h)];
     const xs = corners.map((c) => c.x);
@@ -177,20 +543,27 @@ class FontCache {
   }
 }
 
-async function drawComponent(
-  page: PDFPage,
-  component: Component,
-  space: DisplaySpace,
-  fonts: FontCache,
-  doc: PDFDocument,
-  source: Page,
-) {
-  const rotate = degrees(space.rotation);
+function roundedRectSvgPath(w: number, h: number, r: number): string {
+  const rw = fmt(w);
+  const rh = fmt(h);
+  const rr = fmt(r);
+  const wr = fmt(w - r);
+  const hr = fmt(h - r);
+  return `M ${rr} 0 L ${wr} 0 Q ${rw} 0 ${rw} ${rr} L ${rw} ${hr} Q ${rw} ${rh} ${wr} ${rh} L ${rr} ${rh} Q 0 ${rh} 0 ${hr} L 0 ${rr} Q 0 0 ${rr} 0 Z`;
+}
+
+function drawBox(page: PDFPage, component: Component, space: DisplaySpace): void {
+  const fill = component.background ? parseColor(component.background) : null;
+  const border = component.border ? parseBorder(component.border) : null;
+  if (!fill && !border) return;
+  if (component.opacity <= 0) return;
+
   const { x, y, width, height } = component;
-  if (component.type === "rect") {
-    const fill = component.background ? parseColor(component.background) : null;
-    const border = component.border ? parseBorder(component.border) : null;
-    if (!fill && !border) return;
+  const radius = Math.max(0, Math.min(component.borderRadius ?? 0, width / 2, height / 2));
+  const blendMode = component.blend === "multiply" ? BlendMode.Multiply : undefined;
+  const rotate = degrees(space.rotation);
+
+  if (radius <= 0.01) {
     const anchor = space.anchor(x, y, width, height);
     page.drawRectangle({
       x: anchor.x,
@@ -203,8 +576,184 @@ async function drawComponent(
       borderColor: border ? rgb(border.color.r, border.color.g, border.color.b) : undefined,
       borderWidth: border?.width,
       borderOpacity: border ? border.color.a * component.opacity : undefined,
-      blendMode: component.blend === "multiply" ? BlendMode.Multiply : undefined,
+      blendMode,
     });
+    return;
+  }
+
+  const origin = space.point(x, y);
+  page.drawSvgPath(roundedRectSvgPath(width, height, radius), {
+    x: origin.x,
+    y: origin.y,
+    rotate,
+    color: fill ? rgb(fill.r, fill.g, fill.b) : undefined,
+    opacity: fill ? fill.a * component.opacity : undefined,
+    borderColor: border ? rgb(border.color.r, border.color.g, border.color.b) : undefined,
+    borderWidth: border?.width,
+    borderOpacity: border ? border.color.a * component.opacity : undefined,
+    blendMode,
+  });
+}
+
+function drawArrow(page: PDFPage, component: Component, space: DisplaySpace): void {
+  const { x, y, width, height } = component;
+  let pts: Point[];
+  if (component.points && component.points.length >= 2) {
+    pts = component.points.map((p) => ({ x: x + p.x, y: y + p.y }));
+  } else if (component.x2 != null && component.y2 != null) {
+    pts = [
+      { x, y },
+      { x: component.x2, y: component.y2 },
+    ];
+  } else {
+    pts = [
+      { x, y: y + height / 2 },
+      { x: x + width, y: y + height / 2 },
+    ];
+  }
+
+  const sw = Math.max(0.5, component.strokeWidth ?? 2.5);
+  const color =
+    parseColor(component.color ?? "#dc2626") ?? { r: 220 / 255, g: 38 / 255, b: 38 / 255, a: 1 };
+  const alpha = color.a * component.opacity;
+  if (alpha <= 0) return;
+
+  const prev = pts[pts.length - 2]!;
+  const end = pts[pts.length - 1]!;
+  const dx = end.x - prev.x;
+  const dy = end.y - prev.y;
+  const segLen = Math.hypot(dx, dy);
+  if (segLen < 0.01 && pts.length === 2) return;
+
+  const drawHead = component.arrowhead !== false && segLen >= 1;
+  const headLen = drawHead ? Math.min(segLen * 0.45, Math.max(8, sw * 4)) : 0;
+
+  const shaftPts = pts.map((p) => ({ ...p }));
+  let ux = 0;
+  let uy = 0;
+  if (drawHead) {
+    ux = dx / segLen;
+    uy = dy / segLen;
+    shaftPts[shaftPts.length - 1] = {
+      x: end.x - ux * headLen * 0.75,
+      y: end.y - uy * headLen * 0.75,
+    };
+  }
+
+  const origin = space.point(0, 0);
+  const rotate = degrees(space.rotation);
+
+  const shaftPath = shaftPts
+    .map((p, idx) => `${idx === 0 ? "M" : "L"} ${fmt(p.x)} ${fmt(p.y)}`)
+    .join(" ");
+
+  page.pushOperators(pushGraphicsState(), setLineJoin(LineJoinStyle.Round));
+  page.drawSvgPath(shaftPath, {
+    x: origin.x,
+    y: origin.y,
+    rotate,
+    borderColor: rgb(color.r, color.g, color.b),
+    borderWidth: sw,
+    borderOpacity: alpha,
+    borderLineCap: LineCapStyle.Round,
+  });
+  page.pushOperators(popGraphicsState());
+
+  if (drawHead) {
+    const bx = end.x - ux * headLen;
+    const by = end.y - uy * headLen;
+    const headHalf = headLen * 0.42;
+    const lx = bx - uy * headHalf;
+    const ly = by + ux * headHalf;
+    const rx = bx + uy * headHalf;
+    const ry = by - ux * headHalf;
+    const headPath = `M ${fmt(end.x)} ${fmt(end.y)} L ${fmt(lx)} ${fmt(ly)} L ${fmt(rx)} ${fmt(ry)} Z`;
+    page.drawSvgPath(headPath, {
+      x: origin.x,
+      y: origin.y,
+      rotate,
+      color: rgb(color.r, color.g, color.b),
+      opacity: alpha,
+    });
+  }
+}
+
+function drawPen(page: PDFPage, component: Component, space: DisplaySpace): void {
+  const rawPts = component.points ?? [];
+  if (rawPts.length === 0) return;
+
+  const sw = Math.max(0.5, component.strokeWidth ?? 2);
+  const color =
+    parseColor(component.color ?? "#111111") ?? { r: 17 / 255, g: 17 / 255, b: 17 / 255, a: 1 };
+  const alpha = color.a * component.opacity;
+  if (alpha <= 0) return;
+
+  const { x, y } = component;
+  const pts = rawPts.map((p) => ({ x: x + p.x, y: y + p.y }));
+
+  if (pts.length === 1) {
+    const p = space.point(pts[0]!.x, pts[0]!.y);
+    page.drawEllipse({
+      x: p.x,
+      y: p.y,
+      xScale: sw / 2,
+      yScale: sw / 2,
+      color: rgb(color.r, color.g, color.b),
+      opacity: alpha,
+    });
+    return;
+  }
+
+  let path = `M ${fmt(pts[0]!.x)} ${fmt(pts[0]!.y)}`;
+  if (pts.length === 2) {
+    path += ` L ${fmt(pts[1]!.x)} ${fmt(pts[1]!.y)}`;
+  } else {
+    for (let i = 1; i < pts.length - 1; i++) {
+      const mx = (pts[i]!.x + pts[i + 1]!.x) / 2;
+      const my = (pts[i]!.y + pts[i + 1]!.y) / 2;
+      path += ` Q ${fmt(pts[i]!.x)} ${fmt(pts[i]!.y)} ${fmt(mx)} ${fmt(my)}`;
+    }
+    const last = pts[pts.length - 1]!;
+    path += ` L ${fmt(last.x)} ${fmt(last.y)}`;
+  }
+
+  const origin = space.point(0, 0);
+  page.pushOperators(pushGraphicsState(), setLineJoin(LineJoinStyle.Round));
+  page.drawSvgPath(path, {
+    x: origin.x,
+    y: origin.y,
+    rotate: degrees(space.rotation),
+    borderColor: rgb(color.r, color.g, color.b),
+    borderWidth: sw,
+    borderOpacity: alpha,
+    borderLineCap: LineCapStyle.Round,
+  });
+  page.pushOperators(popGraphicsState());
+}
+
+async function drawComponent(
+  page: PDFPage,
+  component: Component,
+  space: DisplaySpace,
+  fonts: FontCache,
+  doc: PDFDocument,
+  source: Page,
+) {
+  const rotate = degrees(space.rotation);
+  const { x, y, width, height } = component;
+
+  if (component.type === "rect") {
+    drawBox(page, component, space);
+    return;
+  }
+
+  if (component.type === "arrow") {
+    drawArrow(page, component, space);
+    return;
+  }
+
+  if (component.type === "pen") {
+    drawPen(page, component, space);
     return;
   }
 
@@ -216,7 +765,9 @@ async function drawComponent(
     let dh = height;
     if (fit !== "fill") {
       const scale =
-        fit === "cover" ? Math.max(width / image.width, height / image.height) : Math.min(width / image.width, height / image.height);
+        fit === "cover"
+          ? Math.max(width / image.width, height / image.height)
+          : Math.min(width / image.width, height / image.height);
       dw = image.width * scale;
       dh = image.height * scale;
     }
@@ -233,13 +784,21 @@ async function drawComponent(
     return;
   }
 
-  // Text: wrap to the box like the editor does, Helvetica for Helvetica.
+  // Text (including role: "stamp" with optional background, border, borderRadius, padding)
+  if (component.background || component.border) {
+    drawBox(page, component, space);
+  }
+
   const size = component.fontSize ?? 12;
   const font = await fonts.get(component.fontWeight ?? 400);
   const lineHeight = (component.lineHeight ?? 1.25) * size;
   const pad = component.padding ?? 0;
   const color = parseColor(component.color ?? "#111111") ?? { r: 0.07, g: 0.07, b: 0.07, a: 1 };
   const lines = wrap(sanitize(component.text ?? "", font), font, size, Math.max(1, width - 2 * pad));
+  const extraY =
+    component.role === "stamp"
+      ? Math.max(0, (height - 2 * pad - lines.length * lineHeight) / 2)
+      : 0;
   // Baseline sits at half-leading + ascent inside each line box; 0.93em is
   // where Helvetica/Arial land in browsers at the editor's line-height.
   lines.forEach((line, index) => {
@@ -247,7 +806,7 @@ async function drawComponent(
     let lx = x + pad;
     if (component.textAlign === "center") lx = x + (width - lineWidth) / 2;
     else if (component.textAlign === "right") lx = x + width - pad - lineWidth;
-    const by = y + pad + index * lineHeight + (lineHeight - size) / 2 + size * 0.78;
+    const by = y + pad + extraY + index * lineHeight + (lineHeight - size) / 2 + size * 0.78;
     if (by - size > source.height + 1) return;
     const p = space.point(lx, by);
     page.drawText(line, {
@@ -331,11 +890,21 @@ export function parseColor(value: string): Rgba | null {
   m = v.match(/^#([0-9a-f]{6})([0-9a-f]{2})?$/);
   if (m) {
     const n = Number.parseInt(m[1]!, 16);
-    return { r: ((n >> 16) & 255) / 255, g: ((n >> 8) & 255) / 255, b: (n & 255) / 255, a: m[2] ? Number.parseInt(m[2], 16) / 255 : 1 };
+    return {
+      r: ((n >> 16) & 255) / 255,
+      g: ((n >> 8) & 255) / 255,
+      b: (n & 255) / 255,
+      a: m[2] ? Number.parseInt(m[2], 16) / 255 : 1,
+    };
   }
   m = v.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/);
   if (m) {
-    return { r: Number(m[1]) / 255, g: Number(m[2]) / 255, b: Number(m[3]) / 255, a: m[4] == null ? 1 : Number(m[4]) };
+    return {
+      r: Number(m[1]) / 255,
+      g: Number(m[2]) / 255,
+      b: Number(m[3]) / 255,
+      a: m[4] == null ? 1 : Number(m[4]),
+    };
   }
   if (v === "white") return { r: 1, g: 1, b: 1, a: 1 };
   if (v === "black") return { r: 0, g: 0, b: 0, a: 1 };

@@ -6,11 +6,17 @@
  * original PDF is kept untouched; edits are layers drawn on top at export.
  */
 
-export type ComponentType = "text" | "image" | "rect";
+export type ComponentType = "text" | "image" | "rect" | "arrow" | "pen";
+export type ComponentRole = "whiteout" | "highlight" | "signature" | "stamp";
 export type TextAlign = "left" | "center" | "right";
 export type ObjectFit = "cover" | "contain" | "fill";
 export type DocSource = "sample" | "user" | "agent";
 export type Rotation = 0 | 90 | 180 | 270;
+
+export type Point = {
+  x: number;
+  y: number;
+};
 
 export type Component = {
   id: string;
@@ -38,12 +44,31 @@ export type Component = {
   /** Highlighter: multiply with the page underneath so text stays legible. */
   blend?: "multiply";
   /** Marks a rect that hides part of the original page (whiteout), a
-   *  highlighter rect, or an image that is a signature. */
-  role?: "whiteout" | "highlight" | "signature";
+   *  highlighter rect, an image that is a signature, or a text/rect stamp. */
+  role?: ComponentRole;
   /** Text layer from "Edit text": the original line it rewrites. */
   replaces?: string;
   /** Whiteout from "Edit text": id of the text layer it sits under. */
   coverFor?: string;
+  /** Polyline points in local pt relative to (x, y), for "arrow" and "pen". */
+  points?: Point[];
+  /** Optional endpoint X in page pt for "arrow" when `points` is omitted. */
+  x2?: number;
+  /** Optional endpoint Y in page pt for "arrow" when `points` is omitted. */
+  y2?: number;
+  /** Stroke width in pt for "arrow" and "pen". */
+  strokeWidth?: number;
+  /** Draw an arrowhead at the end point of an "arrow" (default true). */
+  arrowhead?: boolean;
+  /** Optional clickable URI (http:, https:, or mailto:) exported as a PDF Link annotation. */
+  link?: string;
+};
+
+export type CropBox = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 };
 
 export type Page = {
@@ -58,6 +83,8 @@ export type Page = {
   rotation: Rotation;
   background: string;
   components: Component[];
+  /** Optional crop box in displayed page pt (top-left origin). */
+  cropBox?: CropBox | null;
 };
 
 export type WatermarkConfig = {
@@ -66,6 +93,26 @@ export type WatermarkConfig = {
   fontSize?: number;
   color?: string;
   angle?: number;
+};
+
+export type PdfMetadata = {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+};
+
+export type HeaderFooterConfig = {
+  headerLeft?: string;
+  headerCenter?: string;
+  headerRight?: string;
+  footerLeft?: string;
+  footerCenter?: string;
+  footerRight?: string;
+  fontSize?: number;
+  color?: string;
+  pageNumbers?: boolean;
+  startPage?: number;
 };
 
 export type PdfDoc = {
@@ -82,6 +129,14 @@ export type PdfDoc = {
   hasSource?: boolean;
   /** Optional diagonal watermark drawn across every page on export. */
   watermark?: WatermarkConfig | null;
+  /** Optional document metadata applied on export. */
+  metadata?: PdfMetadata | null;
+  /** Optional repeating header/footer and page numbers applied on export. */
+  headerFooter?: HeaderFooterConfig | null;
+  /** Optional AcroForm field values keyed by field name, applied on export. */
+  formValues?: Record<string, string | boolean>;
+  /** When true, flatten AcroForm fields into page content on export. */
+  flattenForms?: boolean;
 };
 
 /** Page sizes for new pages, pt. */
@@ -94,7 +149,11 @@ export function uid(prefix = "id"): string {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-export function defaultComponent(type: ComponentType | "highlight" | "whiteout", x: number, y: number): Component {
+export function defaultComponent(
+  type: ComponentType | "highlight" | "whiteout" | "stamp",
+  x: number,
+  y: number,
+): Component {
   const base = { id: uid(type), x, y, opacity: 1 };
   if (type === "text") {
     return {
@@ -112,8 +171,57 @@ export function defaultComponent(type: ComponentType | "highlight" | "whiteout",
       lineHeight: 1.25,
     };
   }
+  if (type === "stamp") {
+    return {
+      ...base,
+      type: "text",
+      name: "Stamp",
+      role: "stamp",
+      width: 140,
+      height: 36,
+      text: "APPROVED",
+      fontSize: 16,
+      fontWeight: 700,
+      fontFamily: "Helvetica, Arial, sans-serif",
+      color: "#15803d",
+      textAlign: "center",
+      lineHeight: 1.2,
+      background: "rgba(21, 128, 61, 0.08)",
+      border: "2px solid #15803d",
+      borderRadius: 6,
+      padding: 6,
+    };
+  }
   if (type === "image") {
     return { ...base, type: "image", name: "Image", width: 200, height: 140, src: "", objectFit: "contain" };
+  }
+  if (type === "arrow") {
+    return {
+      ...base,
+      type: "arrow",
+      name: "Arrow",
+      width: 140,
+      height: 24,
+      color: "#dc2626",
+      strokeWidth: 2.5,
+      arrowhead: true,
+      points: [
+        { x: 0, y: 12 },
+        { x: 140, y: 12 },
+      ],
+    };
+  }
+  if (type === "pen") {
+    return {
+      ...base,
+      type: "pen",
+      name: "Drawing",
+      width: 120,
+      height: 40,
+      color: "#111111",
+      strokeWidth: 2,
+      points: [],
+    };
   }
   if (type === "highlight") {
     return {

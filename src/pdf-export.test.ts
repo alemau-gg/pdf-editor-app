@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PDFArray, PDFDocument, PDFName, PDFRawStream, PDFRef, StandardFonts, decodePDFRawStream, degrees } from "pdf-lib";
-import { docToPdf, exportPdf } from "./pdf-export.ts";
-import { blankPage, emptyDoc, type PdfDoc, type Rotation } from "./types.ts";
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, PDFRef, PDFString, StandardFonts, decodePDFRawStream, degrees } from "pdf-lib";
+import { docToPdf, exportPdf, hasRedactions } from "./pdf-export.ts";
+import { blankPage, defaultComponent, emptyDoc, type PdfDoc, type Rotation } from "./types.ts";
 
 async function makeSourcePdf(rotations: Rotation[] = [0, 90, 180, 270]): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
@@ -137,4 +137,436 @@ test("docToPdf supports custom watermark styling and multiline text", async () =
   assert.equal(tjMatches.length, 2, "two lines should produce two text draw operations");
   // #dc2626 -> (220/255, 38/255, 38/255) ~ (0.8627, 0.1490, 0.1490)
   assert.match(stream, /0\.86\d* 0\.14\d* 0\.14\d* rg/);
+});
+
+const ONE_BY_ONE_PNG = new Uint8Array(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+);
+
+test("docToPdf draws arrow via points, x2/y2, with and without arrowhead, and across rotations", async () => {
+  const source = await makeSourcePdf([0, 90, 180, 270]);
+  const doc: PdfDoc = {
+    title: "Arrows",
+    source: "user",
+    updatedAt: new Date().toISOString(),
+    pages: [
+      {
+        id: "p0",
+        name: "P0",
+        sourceIndex: 0,
+        width: 600,
+        height: 400,
+        rotation: 0,
+        background: "#ffffff",
+        components: [
+          {
+            id: "a-pts",
+            type: "arrow",
+            name: "Arrow Pts",
+            x: 50,
+            y: 50,
+            width: 120,
+            height: 40,
+            opacity: 1,
+            color: "#dc2626",
+            strokeWidth: 3,
+            points: [
+              { x: 0, y: 0 },
+              { x: 60, y: 20 },
+              { x: 120, y: 0 },
+            ],
+          },
+          {
+            id: "a-x2y2-nohead",
+            type: "arrow",
+            name: "Arrow x2/y2",
+            x: 100,
+            y: 200,
+            x2: 260,
+            y2: 240,
+            width: 160,
+            height: 40,
+            opacity: 0.8,
+            arrowhead: false,
+            strokeWidth: 2,
+          },
+        ],
+      },
+      {
+        id: "p90",
+        name: "P90",
+        sourceIndex: 1,
+        width: 400,
+        height: 600,
+        rotation: 0,
+        background: "#ffffff",
+        components: [defaultComponent("arrow", 40, 60)],
+      },
+    ],
+  };
+
+  const bytes = await docToPdf(doc, source);
+  const loaded = await PDFDocument.load(bytes);
+  const s0 = pageContentText(loaded, 0);
+  // Arrow with head draws a stroked shaft ("S") and a filled triangle ("f")
+  assert.match(s0, /\bS\b/);
+  assert.match(s0, /\bf\b/);
+  // Round line join (1 j) and round line cap (1 J)
+  assert.match(s0, /1 j/);
+  assert.match(s0, /1 J/);
+
+  // Arrow with arrowhead: false only strokes, no filled triangle when isolated
+  const noHeadDoc: PdfDoc = {
+    ...emptyDoc("NoHead"),
+    pages: [
+      {
+        ...blankPage(400, 400),
+        components: [
+          {
+            id: "a-nh",
+            type: "arrow",
+            name: "NoHead",
+            x: 20,
+            y: 20,
+            x2: 180,
+            y2: 20,
+            width: 160,
+            height: 10,
+            opacity: 1,
+            arrowhead: false,
+          },
+        ],
+      },
+    ],
+  };
+  const noHeadPdf = await PDFDocument.load(await docToPdf(noHeadDoc));
+  const sNoHead = pageContentText(noHeadPdf, 0);
+  assert.match(sNoHead, /\bS\b/);
+  assert.doesNotMatch(sNoHead, /\bf\b/);
+
+  const s90 = pageContentText(loaded, 1);
+  assert.match(s90, /\bS\b/);
+  assert.match(s90, /\bf\b/);
+});
+
+test("docToPdf draws pen strokes for single point, 2 points, and multi-point quadratic curves", async () => {
+  const doc: PdfDoc = {
+    ...emptyDoc("Pen"),
+    pages: [
+      {
+        ...blankPage(500, 500),
+        components: [
+          {
+            id: "pen-dot",
+            type: "pen",
+            name: "Dot",
+            x: 50,
+            y: 50,
+            width: 10,
+            height: 10,
+            opacity: 1,
+            strokeWidth: 4,
+            points: [{ x: 2, y: 2 }],
+          },
+          {
+            id: "pen-line",
+            type: "pen",
+            name: "Line",
+            x: 100,
+            y: 100,
+            width: 100,
+            height: 20,
+            opacity: 1,
+            points: [
+              { x: 0, y: 0 },
+              { x: 100, y: 20 },
+            ],
+          },
+          {
+            id: "pen-curve",
+            type: "pen",
+            name: "Curve",
+            x: 150,
+            y: 200,
+            width: 120,
+            height: 60,
+            opacity: 0.7,
+            color: "#2563eb",
+            strokeWidth: 3,
+            points: [
+              { x: 0, y: 0 },
+              { x: 40, y: 50 },
+              { x: 80, y: 10 },
+              { x: 120, y: 40 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const loaded = await PDFDocument.load(await docToPdf(doc), { updateMetadata: false });
+  const stream = pageContentText(loaded, 0);
+  // Single point uses ellipse (cubic bezier "c" + fill "f")
+  assert.match(stream, /\bc\b/);
+  assert.match(stream, /\bf\b/);
+  // Multi-point quadratic spline converts Q to cubic "c" operators and strokes "S"
+  assert.match(stream, /\bS\b/);
+  assert.match(stream, /1 j/);
+  assert.match(stream, /1 J/);
+});
+
+test("docToPdf draws stamp and rounded rect with fill, border, blend mode, and text", async () => {
+  const stamp = defaultComponent("stamp", 80, 100);
+  const roundedRect = {
+    ...defaultComponent("rect", 80, 200),
+    borderRadius: 10,
+    background: "#fde047",
+    border: "2px solid #ca8a04",
+    blend: "multiply" as const,
+    opacity: 0.75,
+  };
+  const doc: PdfDoc = {
+    ...emptyDoc("Stamps and Rounded Rect"),
+    pages: [{ ...blankPage(500, 500), components: [stamp, roundedRect] }],
+  };
+
+  const loaded = await PDFDocument.load(await docToPdf(doc));
+  const stream = pageContentText(loaded, 0);
+  // Rounded rect SVG path uses fill-and-stroke ("B") and Bezier curve operator ("v")
+  assert.match(stream, /\bB\b/);
+  assert.match(stream, /\bv\b/);
+  // Stamp text is drawn
+  assert.ok(stream.includes(" Tj") || stream.includes(" TJ"));
+});
+
+test("docToPdf writes document metadata including keywords split and title fallback", async () => {
+  const doc: PdfDoc = {
+    ...emptyDoc("Fallback Title"),
+    metadata: {
+      title: "Custom Title",
+      author: "Jane Doe",
+      subject: "Quarterly Review",
+      keywords: "finance, q4; audit , summary",
+    },
+  };
+  const loaded = await PDFDocument.load(await docToPdf(doc), { updateMetadata: false });
+  assert.equal(loaded.getTitle(), "Custom Title");
+  assert.equal(loaded.getAuthor(), "Jane Doe");
+  assert.equal(loaded.getSubject(), "Quarterly Review");
+  assert.equal(loaded.getKeywords(), "finance q4 audit summary");
+  assert.equal(loaded.getProducer(), "Langdock PDF editor");
+
+  const fallbackDoc: PdfDoc = {
+    ...emptyDoc("Fallback Title"),
+    metadata: { author: "Bob" },
+  };
+  const loadedFallback = await PDFDocument.load(await docToPdf(fallbackDoc));
+  assert.equal(loadedFallback.getTitle(), "Fallback Title");
+  assert.equal(loadedFallback.getAuthor(), "Bob");
+});
+
+test("docToPdf renders headerFooter slots, pageNumbers, startPage, tokens, and cropBox across rotations", async () => {
+  const source = await makeSourcePdf([0, 90, 180, 270]);
+  const doc: PdfDoc = {
+    title: "Annual Report",
+    source: "user",
+    updatedAt: new Date().toISOString(),
+    headerFooter: {
+      headerLeft: "{title}",
+      headerCenter: "CONFIDENTIAL",
+      headerRight: "{date}",
+      footerLeft: "Acme Corp",
+      pageNumbers: true,
+      startPage: 2,
+      fontSize: 10,
+      color: "#1e293b",
+    },
+    pages: [
+      {
+        id: "p0",
+        name: "P0",
+        sourceIndex: 0,
+        width: 600,
+        height: 400,
+        rotation: 0,
+        background: "#ffffff",
+        components: [],
+        cropBox: { x: 20, y: 10, width: 500, height: 350 },
+      },
+      {
+        id: "p1",
+        name: "P1",
+        sourceIndex: 1,
+        width: 400,
+        height: 600,
+        rotation: 0,
+        background: "#ffffff",
+        components: [],
+        cropBox: { x: 10, y: 20, width: 350, height: 500 },
+      },
+      {
+        id: "p2",
+        name: "P2",
+        sourceIndex: 2,
+        width: 600,
+        height: 400,
+        rotation: 0,
+        background: "#ffffff",
+        components: [],
+        cropBox: { x: 20, y: 10, width: 500, height: 350 },
+      },
+      {
+        id: "p3",
+        name: "P3",
+        sourceIndex: 3,
+        width: 400,
+        height: 600,
+        rotation: 0,
+        background: "#ffffff",
+        components: [],
+        // Out-of-bounds cropBox should clamp cleanly
+        cropBox: { x: -50, y: 10, width: 9999, height: 9999 },
+      },
+    ],
+  };
+
+  const loaded = await PDFDocument.load(await docToPdf(doc, source));
+
+  // Page 1 (pageIndex 0) is before startPage: 2 -> only original "Page 1" Tj, no header/footer
+  const s0 = pageContentText(loaded, 0);
+  assert.equal((s0.match(/\bTj\b/g) ?? []).length, 1);
+
+  // Page 2..4 (pageIndex 1..3) should have 5 header/footer Tj calls (3 headers + footerLeft + auto footerCenter pageNumbers) on top of original "Page N"
+  for (let i = 1; i < 4; i++) {
+    const stream = pageContentText(loaded, i);
+    assert.equal((stream.match(/\bTj\b/g) ?? []).length, 6, `page ${i + 1} should draw 5 header/footer slots + original`);
+  }
+
+  // Verify CropBox coordinates on each rotated page
+  // p0 (rot 0, 600x400, crop x=20..520, y=10..360 => pdf y: 400-360=40 .. 400-10=390)
+  assert.deepEqual(loaded.getPage(0).getCropBox(), { x: 20, y: 40, width: 500, height: 350 });
+  // p1 (rot 90, pdf box 600x400, display 400x600, crop x=10..360, y=20..520 => pdf x=20..520 (w=500), pdf y=10..360 (h=350))
+  assert.deepEqual(loaded.getPage(1).getCropBox(), { x: 20, y: 10, width: 500, height: 350 });
+  // p2 (rot 180, 600x400, crop x=20..520, y=10..360 => pdf x=600-520=80 (w=500), pdf y=10..360 (h=350))
+  assert.deepEqual(loaded.getPage(2).getCropBox(), { x: 80, y: 10, width: 500, height: 350 });
+  // p3 (rot 270, pdf box 600x400, display 400x600, clamped crop x=0..400, y=10..600 => pdf x=0..590 (w=590), pdf y=0..400 (h=400))
+  assert.deepEqual(loaded.getPage(3).getCropBox(), { x: 0, y: 0, width: 590, height: 400 });
+});
+
+test("docToPdf exports safe Link annotations and rejects unsafe URI schemes", async () => {
+  const doc: PdfDoc = {
+    ...emptyDoc("Links"),
+    pages: [
+      {
+        ...blankPage(500, 500),
+        components: [
+          {
+            ...defaultComponent("text", 40, 40),
+            text: "Visit Langdock",
+            link: "https://langdock.com/docs",
+          },
+          {
+            ...defaultComponent("arrow", 40, 120),
+            x2: 200,
+            y2: 160,
+            points: undefined,
+            link: "mailto:support@langdock.com",
+          },
+          {
+            ...defaultComponent("rect", 40, 220),
+            link: "javascript:alert(1)",
+          },
+          {
+            ...defaultComponent("rect", 40, 340),
+            link: "file:///etc/passwd",
+          },
+        ],
+      },
+    ],
+  };
+
+  const loaded = await PDFDocument.load(await docToPdf(doc));
+  const annots = loaded.getPage(0).node.Annots();
+  assert.ok(annots, "Annots array should exist");
+  assert.equal(annots.size(), 2, "Only https: and mailto: links should be emitted");
+
+  const uris: string[] = [];
+  for (let i = 0; i < annots.size(); i++) {
+    const dict: PDFDict = annots.lookup(i, PDFDict);
+    assert.equal(dict.get(PDFName.of("Subtype")), PDFName.of("Link"));
+    const action: PDFDict = dict.lookup(PDFName.of("A"), PDFDict);
+    assert.equal(action.get(PDFName.of("S")), PDFName.of("URI"));
+    const uri: PDFString = action.lookup(PDFName.of("URI"), PDFString);
+    uris.push(uri.decodeText());
+  }
+  assert.deepEqual(uris, ["https://langdock.com/docs", "mailto:support@langdock.com"]);
+});
+
+test("hasRedactions and docToPdf true redaction replace source content with raster while keeping links, cropBox, headerFooter, and watermark", async () => {
+  const source = await makeSourcePdf([0, 0]);
+  const whiteout = defaultComponent("whiteout", 30, 30);
+  const linkRect = {
+    ...defaultComponent("rect", 100, 100),
+    link: "https://example.com/redacted",
+  };
+  const doc: PdfDoc = {
+    title: "Redacted Doc",
+    source: "user",
+    updatedAt: new Date().toISOString(),
+    headerFooter: { headerCenter: "REDACTED COPY" },
+    watermark: { text: "CONFIDENTIAL" },
+    pages: [
+      {
+        id: "p0",
+        name: "Redacted Page",
+        sourceIndex: 0,
+        width: 600,
+        height: 400,
+        rotation: 0,
+        background: "#ffffff",
+        components: [whiteout, linkRect],
+        cropBox: { x: 10, y: 10, width: 580, height: 380 },
+      },
+      {
+        id: "p1",
+        name: "Normal Page",
+        sourceIndex: 1,
+        width: 600,
+        height: 400,
+        rotation: 0,
+        background: "#ffffff",
+        components: [],
+      },
+    ],
+  };
+
+  assert.equal(hasRedactions(doc), true);
+  assert.equal(hasRedactions(emptyDoc("Clean")), false);
+
+  const outBytes = await docToPdf(doc, source, {
+    redactedPagePngs: new Map([[0, ONE_BY_ONE_PNG]]),
+  });
+  const loaded = await PDFDocument.load(outBytes);
+  assert.equal(loaded.getPageCount(), 2);
+
+  // Page 0 was raster-redacted: original "Page 1" text operator must NOT exist anywhere in its content stream,
+  // while raster image XObject ("Do"), headerFooter ("REDACTED COPY"), and watermark ("CONFIDENTIAL") ARE drawn.
+  const s0 = pageContentText(loaded, 0);
+  assert.ok(!s0.includes("Page 1"), "Original source text must be stripped on redacted page");
+  assert.match(s0, /\bDo\b/, "Redacted PNG image XObject should be drawn");
+  // Header + Watermark = 2 Tj calls
+  assert.equal((s0.match(/\bTj\b/g) ?? []).length, 2);
+  // CropBox preserved
+  assert.deepEqual(loaded.getPage(0).getCropBox(), { x: 10, y: 10, width: 580, height: 380 });
+  // Link annotation preserved
+  const annots = loaded.getPage(0).node.Annots();
+  assert.ok(annots && annots.size() === 1);
+
+  // Page 1 had no whiteout and flatten was not set, so its original "Page 2" text stream remains intact
+  const s1 = pageContentText(loaded, 1);
+  assert.equal((s1.match(/\bTj\b/g) ?? []).length, 3);
 });
