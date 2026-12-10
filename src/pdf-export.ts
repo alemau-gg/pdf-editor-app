@@ -35,6 +35,10 @@ import type {
 
 export { applyFormEdits } from "./pdf-forms.ts";
 
+const MAX_DRAW_POINTS = 5000;
+const REDACT_RASTER_DPI = 150;
+const REDACT_RASTER_TIMEOUT_MS = 15_000;
+
 export type ExportPdfOptions = {
   /** Pre-rendered raster PNG bytes keyed by 0-based page index in `doc.pages`. */
   redactedPagePngs?: Map<number, Uint8Array> | Record<number, Uint8Array>;
@@ -69,6 +73,72 @@ function fmt(n: number): string {
  * interactive AcroForms stay intact); the edits are drawn on top. Pages can be
  * reordered, rotated, cropped, dropped, added blank, or raster-redacted.
  */
+async function rasterizeRedactedPagePng(
+  source: Uint8Array,
+  src: PDFDocument,
+  doc: PdfDoc,
+  page: Page,
+  hasSourceAcroForm: boolean,
+): Promise<Uint8Array> {
+  if (typeof process === "undefined" || !process.versions?.node) {
+    throw new Error("True redaction requires pre-rendered page PNGs in non-Node environments");
+  }
+  const [{ execFile }, fsp, os, path, { promisify }] = await Promise.all([
+    import("node:child_process"),
+    import("node:fs/promises"),
+    import("node:os"),
+    import("node:path"),
+    import("node:util"),
+  ]);
+  const execFileAsync = promisify(execFile);
+
+  const tempDoc = await PDFDocument.create();
+  let copyFrom = src;
+  if (hasSourceAcroForm) {
+    const formSrc = await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false });
+    applyFormEdits(formSrc, doc.formValues, true);
+    copyFrom = formSrc;
+  }
+  const [copied] = await tempDoc.copyPages(copyFrom, [page.sourceIndex]);
+  if (!copied) {
+    throw new Error(`Failed to copy source page ${page.sourceIndex} for redaction`);
+  }
+  const tempPage = tempDoc.addPage(copied);
+  const intrinsic = normalizeRotation(tempPage.getRotation().angle);
+  const total = normalizeRotation(intrinsic + page.rotation);
+  tempPage.setRotation(degrees(total));
+
+  const box = tempPage.getCropBox();
+  const space = new DisplaySpace(total, box.x, box.y, box.x + box.width, box.y + box.height);
+  const tempFonts = new FontCache(tempDoc);
+  for (const component of page.components) {
+    await drawComponent(tempPage, component, space, tempFonts, tempDoc, page);
+  }
+  const tempBytes = await tempDoc.save({ useObjectStreams: false });
+
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "pdf-redact-"));
+  try {
+    const pdfPath = path.join(dir, "page.pdf");
+    const outPrefix = path.join(dir, "out");
+    await fsp.writeFile(pdfPath, tempBytes);
+    await execFileAsync(
+      "pdftoppm",
+      ["-png", "-cropbox", "-r", String(REDACT_RASTER_DPI), "-f", "1", "-l", "1", "-singlefile", pdfPath, outPrefix],
+      { timeout: REDACT_RASTER_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
+    );
+    const pngBytes = await fsp.readFile(`${outPrefix}.png`);
+    if (pngBytes.length === 0) {
+      throw new Error("Server-side redaction produced an empty PNG");
+    }
+    return new Uint8Array(pngBytes);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Server-side redaction rasterization failed: ${msg}`);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function docToPdf(
   doc: PdfDoc,
   source?: Uint8Array | null,
@@ -88,8 +158,24 @@ export async function docToPdf(
     const usesSourcePage = Boolean(
       !useRedactedPng && src && page.sourceIndex >= 0 && page.sourceIndex < srcCount,
     );
-    return { page, pageIndex, redactedPng, useRedactedPng, usesSourcePage };
+    return { page, pageIndex, hasWhiteout, redactedPng, useRedactedPng, usesSourcePage };
   });
+
+  for (const plan of pagePlans) {
+    if (
+      plan.hasWhiteout &&
+      !plan.useRedactedPng &&
+      src &&
+      source?.length &&
+      plan.page.sourceIndex >= 0 &&
+      plan.page.sourceIndex < srcCount
+    ) {
+      const png = await rasterizeRedactedPagePng(source, src, doc, plan.page, hasSourceAcroForm);
+      plan.redactedPng = png;
+      plan.useRedactedPng = true;
+      plan.usesSourcePage = false;
+    }
+  }
 
   const anySourcePageKept = pagePlans.some((p) => p.usesSourcePage);
   const preserveInteractiveForms = Boolean(hasSourceAcroForm && !flattenForms && anySourcePageKept);
@@ -690,7 +776,7 @@ function drawArrow(page: PDFPage, component: Component, space: DisplaySpace): vo
   const { x, y, width, height } = component;
   let pts: Point[];
   if (component.points && component.points.length >= 2) {
-    pts = component.points.map((p) => ({ x: x + p.x, y: y + p.y }));
+    pts = component.points.slice(0, MAX_DRAW_POINTS).map((p) => ({ x: x + p.x, y: y + p.y }));
   } else if (component.x2 != null && component.y2 != null) {
     pts = [
       { x, y },
@@ -770,7 +856,7 @@ function drawArrow(page: PDFPage, component: Component, space: DisplaySpace): vo
 }
 
 function drawPen(page: PDFPage, component: Component, space: DisplaySpace): void {
-  const rawPts = component.points ?? [];
+  const rawPts = (component.points ?? []).slice(0, MAX_DRAW_POINTS);
   if (rawPts.length === 0) return;
 
   const sw = Math.max(0.5, component.strokeWidth ?? 2);

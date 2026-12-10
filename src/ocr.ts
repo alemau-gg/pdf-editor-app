@@ -25,7 +25,12 @@ import * as fontkit from "fontkit";
 const execFileAsync = promisify(execFile);
 
 export const MAX_OCR_PAGES = 25;
+export const MAX_SCAN_INSPECT_PAGES = 200;
 const MAX_CONCURRENT_OCR_JOBS = 2;
+const MAX_OCR_QUEUE_DEPTH = 10;
+const OCR_QUEUE_TIMEOUT_MS = 60_000;
+const MAX_PGM_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_PGM_PIXELS = 64_000_000;
 const SUBPROCESS_TIMEOUT_MS = 15_000;
 const AVAILABILITY_TIMEOUT_MS = 5_000;
 const DEFAULT_DPI = 200;
@@ -107,6 +112,7 @@ type PdfjsModule = {
   getDocument(params: {
     data: Uint8Array;
     verbosity?: number;
+    isEvalSupported?: boolean;
     standardFontDataUrl?: string;
     cMapUrl?: string;
   }): {
@@ -124,13 +130,26 @@ type PdfjsModule = {
 
 // Process-level concurrency semaphore (max 2 concurrent OCR jobs).
 let activeJobs = 0;
-const waitQueue: Array<() => void> = [];
+const waitQueue: Array<{ resolve: () => void; timer: ReturnType<typeof setTimeout> }> = [];
 
 async function acquireJobSlot(): Promise<() => void> {
   if (activeJobs < MAX_CONCURRENT_OCR_JOBS) {
     activeJobs++;
   } else {
-    await new Promise<void>((resolve) => waitQueue.push(resolve));
+    if (waitQueue.length >= MAX_OCR_QUEUE_DEPTH) {
+      throw new Error("OCR queue is full; try again shortly");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const entry = {
+        resolve,
+        timer: setTimeout(() => {
+          const idx = waitQueue.indexOf(entry);
+          if (idx !== -1) waitQueue.splice(idx, 1);
+          reject(new Error("OCR queue wait timed out"));
+        }, OCR_QUEUE_TIMEOUT_MS),
+      };
+      waitQueue.push(entry);
+    });
   }
   let released = false;
   return () => {
@@ -138,7 +157,8 @@ async function acquireJobSlot(): Promise<() => void> {
     released = true;
     const next = waitQueue.shift();
     if (next) {
-      next();
+      clearTimeout(next.timer);
+      next.resolve();
     } else {
       activeJobs--;
     }
@@ -270,6 +290,7 @@ export async function detectScannedPages(
   const loadingTask = pdfjs.getDocument({
     data: bytes.slice(),
     verbosity: 0,
+    isEvalSupported: false,
     ...(standardFontDataUrl ? { standardFontDataUrl } : {}),
     ...(cMapUrl ? { cMapUrl } : {}),
   });
@@ -277,10 +298,11 @@ export async function detectScannedPages(
   try {
     const doc = await loadingTask.promise;
     const totalPages = doc.numPages;
+    const inspectPages = Math.min(totalPages, MAX_SCAN_INSPECT_PAGES);
     const scannedPages: number[] = [];
     const digitalPages: number[] = [];
 
-    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    for (let pageNum = 1; pageNum <= inspectPages; pageNum++) {
       const page = await doc.getPage(pageNum);
       const content = await page.getTextContent();
       let charCount = 0;
@@ -373,6 +395,9 @@ function parsePgmHeader(buf: Buffer): {
   if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
     throw new Error(`Invalid PGM dimensions: ${tokens[1]}x${tokens[2]}`);
   }
+  if (width * height > MAX_PGM_PIXELS) {
+    throw new Error(`PGM dimensions exceed maximum pixel limit (${width}x${height})`);
+  }
   if (!Number.isInteger(maxval) || maxval <= 0 || maxval > 255) {
     throw new Error(`Unsupported PGM maxval: ${tokens[3]}`);
   }
@@ -396,6 +421,9 @@ function rotatePgmBuffer(
   const { width, height, maxval, dataOffset } = parsePgmHeader(buf);
   const newWidth = rot === 180 ? width : height;
   const newHeight = rot === 180 ? height : width;
+  if (newWidth * newHeight > MAX_PGM_PIXELS) {
+    throw new Error(`PGM dimensions exceed maximum pixel limit (${newWidth}x${newHeight})`);
+  }
   const header = Buffer.from(`P5\n${newWidth} ${newHeight}\n${maxval}\n`, "ascii");
   const out = Buffer.allocUnsafe(header.length + newWidth * newHeight);
   header.copy(out, 0);
@@ -593,6 +621,10 @@ async function rasterizePageToPgm(
     { timeoutMs: SUBPROCESS_TIMEOUT_MS },
   );
   const pgmPath = `${outPrefix}.pgm`;
+  const stat = await fsp.stat(pgmPath);
+  if (stat.size > MAX_PGM_FILE_BYTES) {
+    throw new Error(`Rasterized PGM exceeds maximum file size (${stat.size} > ${MAX_PGM_FILE_BYTES})`);
+  }
   const buffer = await fsp.readFile(pgmPath);
   const { width, height } = parsePgmHeader(buffer);
   return { pgmPath, buffer, width, height };

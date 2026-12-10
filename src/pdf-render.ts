@@ -62,7 +62,10 @@ export class PdfSource {
   private constructor(private readonly doc: pdfjs.PDFDocumentProxy) {}
 
   static async load(bytes: Uint8Array): Promise<PdfSource> {
-    const doc = await pdfjs.getDocument({ data: bytes }).promise;
+    const doc = await pdfjs.getDocument({
+      data: bytes,
+      isEvalSupported: false,
+    } as Parameters<typeof pdfjs.getDocument>[0]).promise;
     return new PdfSource(doc);
   }
 
@@ -217,8 +220,28 @@ function mergeLines(items: TextItem[]): TextItem[] {
 }
 
 /** Rasterise any image the browser can decode into PNG (SVG, WebP, GIF…). */
+export const MAX_CLIENT_IMAGE_BYTES = 20 * 1024 * 1024;
+
 export async function toPngDataUrl(file: File | Blob, maxSide = 2000): Promise<string> {
+  if (file.size > MAX_CLIENT_IMAGE_BYTES) {
+    throw new Error(`Image file exceeds maximum size of ${MAX_CLIENT_IMAGE_BYTES / (1024 * 1024)} MB`);
+  }
   if (file.type === "image/png" || file.type === "image/jpeg") {
+    const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+    const isPng =
+      head.length >= 8 &&
+      head[0] === 0x89 &&
+      head[1] === 0x50 &&
+      head[2] === 0x4e &&
+      head[3] === 0x47 &&
+      head[4] === 0x0d &&
+      head[5] === 0x0a &&
+      head[6] === 0x1a &&
+      head[7] === 0x0a;
+    const isJpeg = head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+    if ((file.type === "image/png" && !isPng) || (file.type === "image/jpeg" && !isJpeg)) {
+      throw new Error(`Invalid ${file.type} file header`);
+    }
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result));

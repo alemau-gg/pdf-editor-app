@@ -31,7 +31,7 @@ import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import { docToPdf } from "./src/pdf-export.ts";
 import { inspectPdfForms } from "./src/pdf-forms.ts";
 import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
-import { docStore, titleFromFileName } from "./src/store.ts";
+import { docStore, MAX_PDF_BYTES, titleFromFileName } from "./src/store.ts";
 import {
   TOUCHUP_BUNDLED_FONT_IDS,
   TOUCHUP_DEFAULT_FONT_FAMILY,
@@ -464,7 +464,14 @@ const pdfEditOpSchema = z.discriminatedUnion("op", [
 ]);
 
 function decodePdfFile(file: FileInput): Uint8Array {
-  const bytes = new Uint8Array(Buffer.from(file.base64, "base64"));
+  const cleaned = file.base64.replace(/\s+/g, "");
+  if (base64DecodedLength(cleaned) > MAX_PDF_BYTES) {
+    throw new Error(`${file.fileName} is too large (limit 40 MB)`);
+  }
+  const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
+  if (bytes.length > MAX_PDF_BYTES) {
+    throw new Error(`${file.fileName} is too large (limit 40 MB)`);
+  }
   const head = Buffer.from(bytes.subarray(0, 1024)).toString("latin1");
   if (!head.includes("%PDF-")) {
     throw new Error(`${file.fileName} does not look like a PDF (${file.mimeType}). Attach a .pdf file.`);
@@ -634,18 +641,42 @@ function isError<T>(value: T | { error: ReturnType<typeof errorResult> }): value
   return typeof value === "object" && value !== null && "error" in value && !("pages" in value);
 }
 
+function isSafeAssetBaseUrl(value: string): boolean {
+  if (!value || /["'<>\s]/.test(value)) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function serializeScriptJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 export async function readEditorHtml(baseUrl: string, options?: { injectBaseGlobal?: boolean }): Promise<string> {
   let html = await fs.readFile(path.join(rootDir, "dist", "mcp-app.html"), "utf8");
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  if (cleanBase) {
+  const safeBase = cleanBase && isSafeAssetBaseUrl(cleanBase) ? cleanBase : "";
+  if (safeBase) {
     // Rewrite bundled asset references (./assets/... or /assets/...) to the
     // server's public URL so the HTML works inside opaque-origin host iframes.
-    html = html.replace(/(src|href)=(["'])(?:\.)?\/assets\//g, `$1=$2${cleanBase}/assets/`);
+    html = html.replace(
+      /(src|href)=(["'])(?:\.)?\/assets\//g,
+      (_match, attr: string, quote: string) => `${attr}=${quote}${safeBase}/assets/`,
+    );
   }
   if (options?.injectBaseGlobal !== false) {
     // The app runs inside the host's sandbox origin, so it needs to know where
     // this server lives to fetch the PDF and open download links.
-    html = html.replace(BASE_URL_MARKER, `window.__CANVAS_BASE__=${JSON.stringify(baseUrl)}`);
+    const serialized = serializeScriptJson(safeBase ? baseUrl : "");
+    html = html.replace(BASE_URL_MARKER, () => `window.__CANVAS_BASE__=${serialized}`);
   }
   return html;
 }
@@ -1811,7 +1842,13 @@ export function createServer(baseUrl = ""): McpServer {
       inputSchema: { doc: docSchema },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ doc }) => docResult(docStore.save(doc as PdfDoc, "user"), "Saved."),
+    async ({ doc }) => {
+      try {
+        return docResult(docStore.save(doc as PdfDoc, "user"), "Saved.");
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : "Could not save document.");
+      }
+    },
   );
 
   return server;

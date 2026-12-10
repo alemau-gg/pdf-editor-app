@@ -244,9 +244,12 @@ function decodeStreamBytes(stream: unknown, maxBytes = MAX_EMBEDDED_SOURCE_BYTES
         const inflated = zlib.inflateSync(stream.contents, { maxOutputLength: maxBytes });
         return new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength);
       }
-      if (stream.contents.length > maxBytes) return null;
-      const decoded = decodePDFRawStream(stream).decode();
-      return decoded.length <= maxBytes ? decoded : null;
+      if (stream.contents.length > maxBytes * 2) return null;
+      const decoded = decodePDFRawStream(stream).getBytes(maxBytes + 1);
+      if (decoded.length > maxBytes) return null;
+      return decoded instanceof Uint8Array
+        ? decoded
+        : new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
     }
     if (stream instanceof PDFStream) {
       const contents = stream.getContents();

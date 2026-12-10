@@ -46,6 +46,9 @@ const LEVELS: Record<CompressLevel, { maxSide: number; quality: number; mozjpeg:
 const IMAGE_CONCURRENCY = 5;
 
 const MIN_IMAGE_BYTES = 4 * 1024;
+const MAX_IMAGE_DIM = 16_384;
+const MAX_IMAGE_PIXELS = 64_000_000;
+const MAX_DECODED_IMAGE_BYTES = 128 * 1024 * 1024;
 
 const N = (name: string) => PDFName.of(name);
 
@@ -113,7 +116,20 @@ function inspectImage(pdf: PDFDocument, dict: PDFDict): ImageInfo | null {
   const width = num(dict.get(N("Width")));
   const height = num(dict.get(N("Height")));
   const bpc = num(dict.get(N("BitsPerComponent")));
-  if (!width || !height || bpc !== 8) return null;
+  if (
+    !width ||
+    !height ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_IMAGE_DIM ||
+    height > MAX_IMAGE_DIM ||
+    width * height > MAX_IMAGE_PIXELS ||
+    bpc !== 8
+  ) {
+    return null;
+  }
 
   const channels = colorChannels(pdf, dict.get(N("ColorSpace")));
   if (!channels) return null;
@@ -145,12 +161,15 @@ async function recompressImage(
 
   let pipeline: import("sharp").Sharp;
   if (info.filter === "dct") {
-    pipeline = sharp(Buffer.from(stream.contents));
+    pipeline = sharp(Buffer.from(stream.contents), { limitInputPixels: MAX_IMAGE_PIXELS, failOn: "error" });
   } else {
-    const raw = decodePDFRawStream(stream).decode();
     const expected = info.width * info.height * info.channels;
-    if (raw.length < expected) return false;
+    const maxBytes = Math.min(MAX_DECODED_IMAGE_BYTES, expected + 1024);
+    const raw = decodePDFRawStream(stream).getBytes(maxBytes + 1);
+    if (raw.length > maxBytes || raw.length < expected) return false;
     pipeline = sharp(Buffer.from(raw.subarray(0, expected)), {
+      limitInputPixels: MAX_IMAGE_PIXELS,
+      failOn: "error",
       raw: { width: info.width, height: info.height, channels: info.channels },
     });
   }

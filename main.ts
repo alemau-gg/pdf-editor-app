@@ -1,20 +1,29 @@
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import cors from "cors";
 import express from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
+import { createHash, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getFontRegistry } from "./src/asset/fonts.ts";
 import { assetStore, type PageMutationAction } from "./src/asset/store.ts";
 import type { AssetPage } from "./src/asset/types.ts";
+import { base64DecodedLength } from "./src/asset/validate.ts";
 import { detectScannedPages, isOcrAvailable, ocrPdf } from "./src/ocr.ts";
 import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
 import type { CompressLevel } from "./src/pdf-compress.ts";
 import { docToPdf, type ExportPdfOptions } from "./src/pdf-export.ts";
 import { inspectPdfForms } from "./src/pdf-forms.ts";
 import { describeIndices, parseRanges, pdfPageCount, splitAfter } from "./src/pdf-pages.ts";
-import { docStore, MAX_PDF_BYTES } from "./src/store.ts";
+import {
+  DEFAULT_MAX_SNAPSHOT_COUNT,
+  DEFAULT_SNAPSHOT_STORE_MAX_BYTES,
+  docStore,
+  MAX_PDF_BYTES,
+  UnknownDocumentError,
+  validatePdfDoc,
+} from "./src/store.ts";
 import type { PdfDoc } from "./src/types.ts";
 import { fileSlug } from "./src/types.ts";
 import { createServer, readEditorHtml } from "./server.ts";
@@ -22,42 +31,178 @@ import { createServer, readEditorHtml } from "./server.ts";
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 8789);
 
+const SAFE_HOST_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+const MAX_REDACTED_PNG_BYTES = 15 * 1024 * 1024;
+
+function parseTrustProxy(): boolean | number | string {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw || raw.toLowerCase() === "false") return false;
+  if (raw.toLowerCase() === "true") return true;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return raw;
+}
+
+function isTrustProxyEnabled(): boolean {
+  const parsed = parseTrustProxy();
+  return parsed !== false && parsed !== 0 && parsed !== "0";
+}
+
+function isSafeHost(host: string): boolean {
+  return host.length > 0 && host.length <= 255 && SAFE_HOST_RE.test(host);
+}
+
+function allowedHostsSet(): Set<string> | null {
+  const raw = process.env.ALLOWED_HOSTS;
+  if (!raw) return null;
+  const hosts = raw
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  return hosts.length > 0 ? new Set(hosts) : null;
+}
+
+export function publicBaseUrl(req: Pick<Request, "headers"> & { protocol?: string }): string {
+  const envPublicUrl = process.env.PUBLIC_URL?.trim();
+  if (envPublicUrl) {
+    try {
+      const parsed = new URL(envPublicUrl);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.host) {
+        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+      }
+    } catch {
+      // Fall through if PUBLIC_URL is invalid.
+    }
+  }
+
+  const railwayDomain = process.env.RAILWAY_PUBLIC_DOMAIN?.trim();
+  if (railwayDomain && isSafeHost(railwayDomain)) {
+    return `https://${railwayDomain}`;
+  }
+
+  const trustProxy = isTrustProxyEnabled();
+  const rawProto = trustProxy ? (req.headers["x-forwarded-proto"] ?? req.protocol) : req.protocol;
+  const protoCandidate = String(rawProto ?? "http").split(",")[0]!.trim().toLowerCase();
+  const proto = protoCandidate === "https" || protoCandidate === "http" ? protoCandidate : "http";
+
+  const rawHost = trustProxy ? (req.headers["x-forwarded-host"] ?? req.headers.host) : req.headers.host;
+  const hostCandidate = String(rawHost ?? "").split(",")[0]!.trim();
+  const allowedHosts = allowedHostsSet();
+
+  const hostValid =
+    isSafeHost(hostCandidate) && (!allowedHosts || allowedHosts.has(hostCandidate.toLowerCase()));
+  const host = hostValid ? hostCandidate : `localhost:${port}`;
+  return `${proto}://${host}`;
+}
+
 async function sendEditor(req: Request, res: Response) {
   try {
     const html = await readEditorHtml(publicBaseUrl(req), { injectBaseGlobal: false });
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cache-Control", "no-store");
     res.type("html").send(html);
   } catch (error) {
     fail(res, error, 500);
   }
 }
 
-function publicBaseUrl(req: Request): string {
-  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, "");
-  if (process.env.RAILWAY_PUBLIC_DOMAIN) return `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`;
-  const proto = String(req.headers["x-forwarded-proto"] ?? req.protocol).split(",")[0]!.trim();
-  const host = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? `localhost:${port}`).split(",")[0]!.trim();
-  return `${proto}://${host}`;
+function bearerMatchesToken(authHeader: string | undefined, expectedToken: string): boolean {
+  if (!authHeader) return false;
+  const actualHash = createHash("sha256").update(authHeader).digest();
+  const expectedHash = createHash("sha256").update(`Bearer ${expectedToken}`).digest();
+  return timingSafeEqual(actualHash, expectedHash);
 }
 
-function requireMcpAuth(req: Request, res: Response, next: () => void) {
+function requireMcpAuth(req: Request, res: Response, next: NextFunction) {
   const token = process.env.MCP_AUTH_TOKEN;
+  const requireAuth = process.env.REQUIRE_MCP_AUTH === "true";
   if (!token) {
+    if (requireAuth) {
+      res.status(503).json({ error: "MCP authentication is required but not configured" });
+      return;
+    }
     next();
     return;
   }
-  if (req.headers.authorization !== `Bearer ${token}`) {
+  if (!bearerMatchesToken(req.headers.authorization, token)) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
   next();
 }
 
+function requireStandaloneCreateAllowed(req: Request, res: Response, next: NextFunction) {
+  if (process.env.DISABLE_STANDALONE_CREATE !== "true") {
+    next();
+    return;
+  }
+  const token = process.env.MCP_AUTH_TOKEN;
+  if (token && bearerMatchesToken(req.headers.authorization, token)) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: "Standalone document creation is disabled" });
+}
+
+function createRateLimiter(defaultMax: number, windowMs = 60_000) {
+  const hits = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    let max = defaultMax;
+    const rawLimit = process.env.RATE_LIMIT_MAX;
+    if (rawLimit !== undefined && rawLimit.trim() !== "") {
+      const parsed = Number(rawLimit);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        max = Math.floor(parsed);
+      }
+    }
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const recent = (hits.get(ip) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= max) {
+      const oldest = recent[0]!;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      hits.set(ip, recent);
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(429).json({ error: "Too many requests" });
+      return;
+    }
+    recent.push(now);
+    hits.set(ip, recent);
+    if (hits.size > 1000) {
+      for (const [k, list] of hits) {
+        if (list.length === 0 || list[list.length - 1]! <= cutoff) {
+          hits.delete(k);
+        }
+      }
+    }
+    next();
+  };
+}
+
 function fail(res: Response, error: unknown, status = 400) {
+  if (status >= 500) {
+    console.error("Server error:", error);
+    res.status(status).json({ error: "Internal server error" });
+    return;
+  }
   res.status(status).json({ error: error instanceof Error ? error.message : "Invalid document" });
 }
 
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return fallback;
+}
+
 const SNAPSHOT_OPTIONS_TTL_MS = 15 * 60 * 1000;
-const snapshotOptions = new Map<string, { options: ExportPdfOptions; expires: number }>();
+type SnapshotOptionsEntry = { options: ExportPdfOptions; expires: number; bytes: number };
+const snapshotOptions = new Map<string, SnapshotOptionsEntry>();
 
 function pruneSnapshotOptions() {
   const now = Date.now();
@@ -66,6 +211,37 @@ function pruneSnapshotOptions() {
   }
 }
 
+function setSnapshotOptionsBounded(id: string, options: ExportPdfOptions, bytes: number) {
+  pruneSnapshotOptions();
+  snapshotOptions.set(id, {
+    options,
+    expires: Date.now() + SNAPSHOT_OPTIONS_TTL_MS,
+    bytes,
+  });
+
+  const maxCount = readPositiveIntEnv("MAX_SNAPSHOT_COUNT", DEFAULT_MAX_SNAPSHOT_COUNT);
+  const maxBytes = readPositiveIntEnv("SNAPSHOT_STORE_MAX_BYTES", DEFAULT_SNAPSHOT_STORE_MAX_BYTES);
+  let totalBytes = 0;
+  for (const entry of snapshotOptions.values()) {
+    totalBytes += entry.bytes;
+  }
+  if (snapshotOptions.size > maxCount || totalBytes > maxBytes) {
+    for (const [key, entry] of snapshotOptions) {
+      if (snapshotOptions.size <= maxCount && totalBytes <= maxBytes) break;
+      if (key === id) continue;
+      snapshotOptions.delete(key);
+      totalBytes -= entry.bytes;
+    }
+  }
+}
+
+function hasPngMagic(bytes: Uint8Array): boolean {
+  if (bytes.length < PNG_MAGIC.length) return false;
+  for (let i = 0; i < PNG_MAGIC.length; i++) {
+    if (bytes[i] !== PNG_MAGIC[i]) return false;
+  }
+  return true;
+}
 
 export async function isUnmodifiedFromSource(doc: PdfDoc, source: Uint8Array | undefined): Promise<boolean> {
   if (!source?.length) return false;
@@ -112,9 +288,58 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
   }
 
   const app = express();
-  app.use(cors());
-  // Base64 PDFs come through here in standalone mode.
-  app.use(express.json({ limit: "60mb" }));
+  app.set("trust proxy", parseTrustProxy());
+
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    next();
+  });
+
+  const apiCors = cors((req, callback) => {
+    const origin = req.headers.origin;
+    if (!origin) {
+      callback(null, { origin: false });
+      return;
+    }
+    const allowed = new Set<string>(["null"]);
+    try {
+      allowed.add(new URL(publicBaseUrl(req)).origin);
+    } catch {
+      // ignore
+    }
+    const extraOrigins = process.env.ALLOWED_ORIGINS;
+    if (extraOrigins) {
+      for (const item of extraOrigins.split(",")) {
+        const trimmed = item.trim();
+        if (trimmed) allowed.add(trimmed);
+      }
+    }
+    callback(null, {
+      origin: allowed.has(origin) ? origin : false,
+      credentials: false,
+      methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+      allowedHeaders: ["Content-Type", "Authorization"],
+    });
+  });
+
+  app.use((req, res, next) => {
+    if (req.path === "/assets" || req.path.startsWith("/assets/")) {
+      next();
+      return;
+    }
+    apiCors(req, res, next);
+  });
+
+  app.use(["/api", "/download"], (_req, res, next) => {
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
+
+  const largeJson = express.json({ limit: "60mb" });
+  const standardJson = express.json({ limit: "10mb" });
+  const heavyLimiter = createRateLimiter(60);
+  const mcpLimiter = createRateLimiter(240);
 
   app.get("/health", (_req, res) => {
     res.type("text/plain").send("ok\n");
@@ -122,11 +347,13 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
 
   // ---- Design-mode asset API ----
 
-  app.post("/api/assets", async (req, res) => {
+  app.post("/api/assets", heavyLimiter, requireStandaloneCreateAllowed, largeJson, async (req, res) => {
     try {
       const base64 = typeof req.body?.base64 === "string" ? req.body.base64 : "";
       if (!base64) throw new Error("Missing base64 PDF payload");
-      const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+      const cleaned = base64.replace(/\s+/g, "");
+      if (base64DecodedLength(cleaned) > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
+      const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
       if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
       if (!Buffer.from(bytes.subarray(0, 1024)).toString("latin1").includes("%PDF-")) {
         throw new Error("That file is not a PDF");
@@ -150,7 +377,6 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       res.status(404).json({ error: "Unknown asset" });
       return;
     }
-    res.setHeader("Cache-Control", "no-store");
     res.json({ doc });
   });
 
@@ -160,7 +386,6 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       res.status(404).json({ error: "Unknown asset" });
       return;
     }
-    res.setHeader("Cache-Control", "no-store");
     res.json({ version: doc.version, lastEditedBy: doc.lastEditedBy });
   });
 
@@ -170,11 +395,10 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       res.status(404).type("text/plain").send("No background PDF for this asset\n");
       return;
     }
-    res.setHeader("Cache-Control", "private, max-age=3600");
     res.type("application/pdf").send(Buffer.from(bytes));
   });
 
-  app.put("/api/assets/:id", (req, res) => {
+  app.put("/api/assets/:id", standardJson, (req, res) => {
     const baseVersion = req.body?.baseVersion;
     const pages = req.body?.pages as AssetPage[] | undefined;
     if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion) || !Array.isArray(pages)) {
@@ -197,7 +421,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     res.json({ doc: result.doc });
   });
 
-  app.post("/api/assets/:id/pages", async (req, res) => {
+  app.post("/api/assets/:id/pages", standardJson, async (req, res) => {
     const baseVersion = req.body?.baseVersion;
     const action = req.body?.action;
     const pageIndex = req.body?.pageIndex;
@@ -235,7 +459,8 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       }
       res.status(200).json({ ok: true, doc: result.doc });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "Page mutation failed" });
+      console.error("Asset page mutation failed:", error);
+      res.status(500).json({ ok: false, error: "Page mutation failed" });
     }
   });
 
@@ -251,7 +476,6 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       const clean = req.query.clean === "1" || req.query.clean === "true";
       const bytes = await assetStore.exportPdf(id, { includeSource: !clean });
       res.setHeader("Content-Disposition", `attachment; filename="${fileSlug(doc.title)}${clean ? "-clean" : ""}.pdf"`);
-      res.setHeader("Cache-Control", "no-store");
       res.type("application/pdf").send(Buffer.from(bytes));
     } catch (error) {
       console.error("Asset export failed:", error);
@@ -295,11 +519,13 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
 
   // ---- Standalone touch-up editor API ----
   // (the MCP path goes through tools). Everything is keyed by doc id; there is no server-wide current doc.
-  app.post("/api/docs", async (req, res) => {
+  app.post("/api/docs", heavyLimiter, requireStandaloneCreateAllowed, largeJson, async (req, res) => {
     try {
       const base64 = typeof req.body?.pdfBase64 === "string" ? req.body.pdfBase64 : "";
       if (base64) {
-        const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+        const cleaned = base64.replace(/\s+/g, "");
+        if (base64DecodedLength(cleaned) > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
+        const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
         if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
         const fileName = typeof req.body?.fileName === "string" ? req.body.fileName : "document.pdf";
         res.json(await docStore.createFromPdf(bytes, fileName, "user"));
@@ -327,14 +553,21 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       res.status(404).type("text/plain").send("No PDF for this document\n");
       return;
     }
-    res.setHeader("Cache-Control", "private, max-age=3600");
     res.type("application/pdf").send(Buffer.from(bytes));
   });
 
-  app.put("/api/docs/:id", (req, res) => {
+  app.put("/api/docs/:id", standardJson, (req, res) => {
     try {
+      if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+        res.status(400).json({ error: "Expected JSON object body" });
+        return;
+      }
       res.json(docStore.save({ ...req.body, id: String(req.params.id) }));
     } catch (error) {
+      if (error instanceof UnknownDocumentError) {
+        res.status(404).json({ error: "Unknown document" });
+        return;
+      }
       fail(res, error);
     }
   });
@@ -342,13 +575,15 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
   // The editor's document-level actions. Each starts from the doc as the
   // client has it on screen (`doc` in the body) so unsaved edits count.
   const bodyDoc = (req: Request): PdfDoc | undefined => {
+    const id = String(req.params.id);
+    if (!docStore.get(id)) return undefined;
     const doc = req.body?.doc as PdfDoc | undefined;
-    if (!doc?.pages?.length) return undefined;
-    return docStore.save({ ...doc, id: String(req.params.id) });
+    if (!doc || typeof doc !== "object" || Array.isArray(doc) || !doc.pages?.length) return undefined;
+    return docStore.save({ ...doc, id });
   };
   const downloadLink = (req: Request, doc: PdfDoc) => `${publicBaseUrl(req)}/download/${docStore.snapshot(doc)}`;
 
-  app.post("/api/docs/:id/split", async (req, res) => {
+  app.post("/api/docs/:id/split", standardJson, async (req, res) => {
     try {
       const doc = bodyDoc(req) ?? docStore.get(String(req.params.id));
       if (!doc) {
@@ -370,7 +605,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     }
   });
 
-  app.post("/api/docs/:id/merge", async (req, res) => {
+  app.post("/api/docs/:id/merge", heavyLimiter, largeJson, async (req, res) => {
     try {
       const doc = bodyDoc(req) ?? docStore.get(String(req.params.id));
       if (!doc) {
@@ -379,7 +614,10 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       }
       const base64 = typeof req.body?.pdfBase64 === "string" ? req.body.pdfBase64 : "";
       if (!base64) throw new Error("Missing pdfBase64");
-      const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+      const cleaned = base64.replace(/\s+/g, "");
+      if (base64DecodedLength(cleaned) > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
+      const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
+      if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
       if (!Buffer.from(bytes.subarray(0, 1024)).toString("latin1").includes("%PDF-")) throw new Error("That file is not a PDF");
       res.json(await docStore.appendPdf(doc.id!, bytes));
     } catch (error) {
@@ -387,7 +625,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     }
   });
 
-  app.post("/api/docs/:id/compress", async (req, res) => {
+  app.post("/api/docs/:id/compress", heavyLimiter, standardJson, async (req, res) => {
     try {
       const doc = bodyDoc(req) ?? docStore.get(String(req.params.id));
       if (!doc) {
@@ -446,7 +684,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     }
   });
 
-  app.post("/api/docs/:id/ocr", async (req, res) => {
+  app.post("/api/docs/:id/ocr", heavyLimiter, standardJson, async (req, res) => {
     try {
       const id = String(req.params.id);
       const existing = docStore.get(id);
@@ -510,19 +748,15 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     }
   });
 
-  app.post("/api/docs/:id/extract", async (req, res) => {
+  app.post("/api/docs/:id/extract", standardJson, async (req, res) => {
     try {
       const id = String(req.params.id);
       const existing = docStore.get(id);
-      if (!existing && !req.body?.doc?.pages?.length) {
+      if (!existing) {
         res.status(404).json({ error: "Unknown document" });
         return;
       }
       const doc = bodyDoc(req) ?? existing;
-      if (!doc) {
-        res.status(404).json({ error: "Unknown document" });
-        return;
-      }
 
       let indices: number[];
       if (Array.isArray(req.body?.pages)) {
@@ -556,26 +790,31 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
   // Download of an exact snapshot: the editor posts the doc it has on screen,
   // gets a short-lived id back, and opens /download/:id in a new tab. Needed
   // because the MCP host sandbox blocks <a download> inside the iframe.
-  app.post("/api/snapshots", (req, res) => {
+  app.post("/api/snapshots", heavyLimiter, largeJson, (req, res) => {
     try {
       const body = req.body as Record<string, unknown> | undefined;
       const isWrapped = Boolean(body && typeof body === "object" && "doc" in body && body.doc && typeof body.doc === "object");
       const doc = (isWrapped ? body!.doc : body) as PdfDoc | undefined;
-      if (!doc?.pages?.length) throw new Error("Document needs at least one page");
+      validatePdfDoc(doc);
 
       let redactedPagePngs: Map<number, Uint8Array> | undefined;
+      let redactedTotalBytes = 0;
       const rawRedacted = body?.redactedPagePngs;
       if (rawRedacted !== undefined && rawRedacted !== null) {
         if (typeof rawRedacted !== "object" || Array.isArray(rawRedacted)) {
           throw new Error("redactedPagePngs must be an object mapping 0-based page indices to base64 strings");
         }
+        const entries = Object.entries(rawRedacted as Record<string, unknown>);
+        if (entries.length > doc.pages.length) {
+          throw new Error("redactedPagePngs has more entries than document pages");
+        }
         redactedPagePngs = new Map<number, Uint8Array>();
-        for (const [key, value] of Object.entries(rawRedacted as Record<string, unknown>)) {
+        for (const [key, value] of entries) {
           if (!/^(0|[1-9]\d*)$/.test(key)) {
             throw new Error(`Invalid redactedPagePngs page index "${key}"`);
           }
           const pageIndex = Number(key);
-          if (!Number.isSafeInteger(pageIndex) || pageIndex < 0) {
+          if (!Number.isSafeInteger(pageIndex) || pageIndex < 0 || pageIndex >= doc.pages.length) {
             throw new Error(`Invalid redactedPagePngs page index "${key}"`);
           }
           if (typeof value !== "string") {
@@ -585,25 +824,33 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
           if (!cleaned) {
             throw new Error(`redactedPagePngs[${key}] must not be empty`);
           }
+          const decodedLength = base64DecodedLength(cleaned);
+          if (decodedLength <= 0 || decodedLength > MAX_REDACTED_PNG_BYTES) {
+            throw new Error(`redactedPagePngs[${key}] exceeds maximum size of 15 MB`);
+          }
           const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
-          if (bytes.length === 0) {
-            throw new Error(`redactedPagePngs[${key}] decoded to empty bytes`);
+          if (bytes.length === 0 || bytes.length > MAX_REDACTED_PNG_BYTES) {
+            throw new Error(`redactedPagePngs[${key}] exceeds maximum size of 15 MB`);
+          }
+          if (!hasPngMagic(bytes)) {
+            throw new Error(`redactedPagePngs[${key}] is not a valid PNG`);
           }
           redactedPagePngs.set(pageIndex, bytes);
+          redactedTotalBytes += bytes.byteLength;
         }
       }
 
       const flatten = Boolean(body?.flatten);
       const id = docStore.snapshot(doc);
       if (redactedPagePngs || flatten) {
-        pruneSnapshotOptions();
-        snapshotOptions.set(id, {
-          options: {
+        setSnapshotOptionsBounded(
+          id,
+          {
             ...(redactedPagePngs ? { redactedPagePngs } : {}),
             ...(flatten ? { flatten: true } : {}),
           },
-          expires: Date.now() + SNAPSHOT_OPTIONS_TTL_MS,
-        });
+          redactedTotalBytes + 64,
+        );
       }
       res.json({ id, url: `${publicBaseUrl(req)}/download/${id}` });
     } catch (error) {
@@ -623,7 +870,6 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     try {
       const bytes = await docToPdf(snapshot.doc, snapshot.source, cachedOptions);
       res.setHeader("Content-Disposition", `attachment; filename="${fileSlug(snapshot.doc.title)}.pdf"`);
-      res.setHeader("Cache-Control", "no-store");
       res.type("application/pdf").send(Buffer.from(bytes));
     } catch (error) {
       console.error("Export failed:", error);
@@ -633,10 +879,10 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
 
   app.get("/", sendEditor);
   app.get("/editor", sendEditor);
-  app.use("/assets", express.static(path.join(rootDir, "dist", "assets"), { maxAge: "1y", immutable: true }));
+  app.use("/assets", cors(), express.static(path.join(rootDir, "dist", "assets"), { maxAge: "1y", immutable: true }));
   app.use(express.static(path.join(rootDir, "dist")));
 
-  app.all("/mcp", requireMcpAuth, async (req, res) => {
+  app.all("/mcp", mcpLimiter, requireMcpAuth, standardJson, async (req, res) => {
     const server = createServer(publicBaseUrl(req));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
@@ -654,10 +900,34 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     }
   });
 
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const e = err as { status?: number; statusCode?: number; type?: string };
+    const status = typeof e?.status === "number" ? e.status : typeof e?.statusCode === "number" ? e.statusCode : 500;
+    if (e?.type === "entity.too.large" || status === 413) {
+      res.status(413).json({ error: "Request payload too large" });
+      return;
+    }
+    if (err instanceof SyntaxError && (status === 400 || e?.type === "entity.parse.failed")) {
+      res.status(400).json({ error: "Invalid JSON request body" });
+      return;
+    }
+    console.error("Unhandled request error:", err);
+    res.status(status >= 400 && status < 500 ? status : 500).json({
+      error: status >= 400 && status < 500 ? "Bad request" : "Internal server error",
+    });
+  });
+
   return app;
 }
 
 async function start() {
+  if (process.env.REQUIRE_MCP_AUTH === "true" && !process.env.MCP_AUTH_TOKEN) {
+    throw new Error("REQUIRE_MCP_AUTH=true requires MCP_AUTH_TOKEN to be configured");
+  }
+  if (!process.env.MCP_AUTH_TOKEN) {
+    console.warn("Warning: MCP_AUTH_TOKEN is not set; /mcp endpoint is unauthenticated");
+  }
   const app = createApp({ requireEditorHtml: true });
   app.listen(port, "0.0.0.0", () => {
     console.log(`PDF editor on http://0.0.0.0:${port}`);

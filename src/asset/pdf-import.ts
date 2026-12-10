@@ -47,6 +47,12 @@ export const IMPORT_THRESHOLDS = {
 const PT2MM = 25.4 / 72;
 const BULLET_RE = /^\s*([•·▪◦‣\-–*]|\d+[.)])\s/;
 const MATRIX_EPS = 1e-3;
+export const MAX_IMPORT_PAGES = 200;
+const MAX_IMAGE_DIM = 16_384;
+const MAX_IMAGE_PIXELS = 32_000_000;
+const MAX_DECODED_IMAGE_BYTES = 128 * 1024 * 1024;
+const MAX_CONTENT_STREAM_BYTES = 10 * 1024 * 1024;
+const MAX_STREAM_DECODE_BYTES = 64 * 1024 * 1024;
 
 const r2 = (v: number): number => Math.round(v * 100) / 100;
 const r3 = (v: number): number => Math.round(v * 1000) / 1000;
@@ -271,17 +277,26 @@ async function resolveCommonFontName(page: PdfjsPage, fontId: string): Promise<s
   }
 }
 
-function decodeAscii85(buf: Uint8Array): Uint8Array {
+function decodeAscii85(buf: Uint8Array, maxBytes = MAX_STREAM_DECODE_BYTES): Uint8Array {
+  if (buf.length > maxBytes * 2) {
+    throw new Error(`ASCII85 stream exceeds maximum size (${maxBytes} bytes)`);
+  }
   const text = Buffer.from(buf).toString("latin1").replace(/\s/g, "").replace(/^<~/, "").replace(/~>$/, "");
   const out: number[] = [];
   let group: number[] = [];
   for (const ch of text) {
     if (ch === "z" && group.length === 0) {
+      if (out.length + 4 > maxBytes) {
+        throw new Error(`Decoded ASCII85 stream exceeds ${maxBytes} bytes`);
+      }
       out.push(0, 0, 0, 0);
       continue;
     }
     group.push(ch.charCodeAt(0) - 33);
     if (group.length === 5) {
+      if (out.length + 4 > maxBytes) {
+        throw new Error(`Decoded ASCII85 stream exceeds ${maxBytes} bytes`);
+      }
       let val = 0;
       for (const d of group) val = val * 85 + d;
       out.push((val >>> 24) & 255, (val >>> 16) & 255, (val >>> 8) & 255, val & 255);
@@ -290,6 +305,9 @@ function decodeAscii85(buf: Uint8Array): Uint8Array {
   }
   if (group.length > 0) {
     const n = group.length;
+    if (out.length + (n - 1) > maxBytes) {
+      throw new Error(`Decoded ASCII85 stream exceeds ${maxBytes} bytes`);
+    }
     while (group.length < 5) group.push(84);
     let val = 0;
     for (const d of group) val = val * 85 + d;
@@ -299,8 +317,14 @@ function decodeAscii85(buf: Uint8Array): Uint8Array {
   return new Uint8Array(out);
 }
 
-function decodeAsciiHex(buf: Uint8Array): Uint8Array {
+function decodeAsciiHex(buf: Uint8Array, maxBytes = MAX_STREAM_DECODE_BYTES): Uint8Array {
+  if (buf.length > maxBytes * 4) {
+    throw new Error(`ASCIIHex stream exceeds maximum size (${maxBytes} bytes)`);
+  }
   const hex = Buffer.from(buf).toString("latin1").replace(/[^0-9a-fA-F]/g, "");
+  if (Math.ceil(hex.length / 2) > maxBytes) {
+    throw new Error(`Decoded ASCIIHex stream exceeds ${maxBytes} bytes`);
+  }
   const padded = hex.length % 2 === 1 ? `${hex}0` : hex;
   return new Uint8Array(Buffer.from(padded, "hex"));
 }
@@ -343,11 +367,21 @@ function getColorSpaceChannels(doc: PDFDocument, value: unknown): 1 | 3 | null {
   return null;
 }
 
-function decodeStreamRaw(stream: PDFRawStream | PDFStream): Uint8Array {
+function decodeStreamRaw(stream: PDFRawStream | PDFStream, maxBytes = MAX_STREAM_DECODE_BYTES): Uint8Array {
   if (stream instanceof PDFRawStream) {
-    return decodePDFRawStream(stream).decode();
+    const bytes = decodePDFRawStream(stream).getBytes(maxBytes + 1);
+    if (bytes.length > maxBytes) {
+      throw new Error(`Decoded PDF stream exceeds ${maxBytes} bytes`);
+    }
+    return bytes instanceof Uint8Array
+      ? bytes
+      : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
-  return stream.getContents();
+  const contents = stream.getContents();
+  if (contents.length > maxBytes) {
+    throw new Error(`PDF stream exceeds ${maxBytes} bytes`);
+  }
+  return contents;
 }
 
 function extractSoftMaskAlpha(doc: PDFDocument, dict: PDFDict, width: number, height: number): Uint8Array | null {
@@ -362,9 +396,16 @@ function extractSoftMaskAlpha(doc: PDFDocument, dict: PDFDict, width: number, he
   if (filters.includes("DCTDecode") || filters.includes("JPXDecode") || filters.includes("JBIG2Decode")) {
     return null;
   }
-  const raw = decodeStreamRaw(smaskObj);
-  if (raw.length < width * height) return null;
-  return raw.subarray(0, width * height);
+  const expectedAlpha = width * height;
+  const maxAlphaBytes = Math.min(MAX_DECODED_IMAGE_BYTES, expectedAlpha + 1024);
+  let raw: Uint8Array;
+  try {
+    raw = decodeStreamRaw(smaskObj, maxAlphaBytes);
+  } catch {
+    return null;
+  }
+  if (raw.length < expectedAlpha) return null;
+  return raw.subarray(0, expectedAlpha);
 }
 
 async function extractImageFromStream(
@@ -381,7 +422,19 @@ async function extractImageFromStream(
 
   const width = numVal(dict.lookup(PDFName.of("Width")));
   const height = numVal(dict.lookup(PDFName.of("Height")));
-  if (!width || !height) return { error: "missing image dimensions" };
+  if (
+    !width ||
+    !height ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_IMAGE_DIM ||
+    height > MAX_IMAGE_DIM ||
+    width * height > MAX_IMAGE_PIXELS
+  ) {
+    return { error: "image dimensions missing or exceed limit" };
+  }
 
   const channels = getColorSpaceChannels(doc, dict.lookup(PDFName.of("ColorSpace")));
   if (!channels) return { error: "unsupported colour space" };
@@ -399,13 +452,24 @@ async function extractImageFromStream(
     if (dctIdx !== filters.length - 1) {
       return { error: `unsupported filter chain (${filters.join(", ")})` };
     }
+    const maxDctBytes = Math.min(MAX_STREAM_DECODE_BYTES, Math.max(width * height * channels * 2, 1024 * 1024));
     let buf: Uint8Array = stream.contents;
-    for (let i = 0; i < dctIdx; i++) {
-      const f = filters[i];
-      if (f === "ASCII85Decode") buf = decodeAscii85(buf);
-      else if (f === "ASCIIHexDecode") buf = decodeAsciiHex(buf);
-      else if (f === "FlateDecode") buf = new Uint8Array(zlib.inflateSync(buf));
-      else return { error: `unsupported pre-DCT filter ${f}` };
+    if (buf.length > maxDctBytes * 2) {
+      return { error: "DCT image stream exceeds size limit" };
+    }
+    try {
+      for (let i = 0; i < dctIdx; i++) {
+        const f = filters[i];
+        if (f === "ASCII85Decode") buf = decodeAscii85(buf, maxDctBytes);
+        else if (f === "ASCIIHexDecode") buf = decodeAsciiHex(buf, maxDctBytes);
+        else if (f === "FlateDecode") {
+          buf = new Uint8Array(zlib.inflateSync(buf, { maxOutputLength: maxDctBytes }));
+        } else {
+          return { error: `unsupported pre-DCT filter ${f}` };
+        }
+      }
+    } catch {
+      return { error: "failed to decode pre-DCT image stream" };
     }
     if (buf.length < 2 || buf[0] !== 0xff || buf[1] !== 0xd8) {
       return { error: "decoded DCT stream is not a valid JPEG" };
@@ -414,7 +478,7 @@ async function extractImageFromStream(
       return { data: { mimeType: "image/jpeg", bytes: buf } };
     }
     // DCT image with soft mask: composite into PNG so transparency survives.
-    const rgbBuf = await sharp(Buffer.from(buf)).ensureAlpha().removeAlpha().raw().toBuffer();
+    const rgbBuf = await sharp(Buffer.from(buf), { limitInputPixels: MAX_IMAGE_PIXELS }).ensureAlpha().removeAlpha().raw().toBuffer();
     if (rgbBuf.length < width * height * 3) {
       return { error: "decoded JPEG size mismatch for soft mask" };
     }
@@ -425,7 +489,7 @@ async function extractImageFromStream(
       rgba[i * 4 + 2] = rgbBuf[i * 3 + 2];
       rgba[i * 4 + 3] = alpha[i];
     }
-    const png = await sharp(rgba, { raw: { width, height, channels: 4 } }).png().toBuffer();
+    const png = await sharp(rgba, { limitInputPixels: MAX_IMAGE_PIXELS, raw: { width, height, channels: 4 } }).png().toBuffer();
     return { data: { mimeType: "image/png", bytes: new Uint8Array(png) } };
   }
 
@@ -440,14 +504,22 @@ async function extractImageFromStream(
     return { error: `unsupported filter(s) (${filters.join(", ")})` };
   }
 
+  const expected = width * height * channels;
+  const maxRawBytes = Math.min(MAX_DECODED_IMAGE_BYTES, expected + 1024);
   let raw: Uint8Array;
   try {
-    raw = filters.length === 0 ? stream.contents : decodeStreamRaw(stream);
+    if (filters.length === 0) {
+      if (stream.contents.length > maxRawBytes) {
+        return { error: "raw image stream exceeds size limit" };
+      }
+      raw = stream.contents;
+    } else {
+      raw = decodeStreamRaw(stream, maxRawBytes);
+    }
   } catch {
     return { error: "failed to decode image stream" };
   }
 
-  const expected = width * height * channels;
   if (raw.length < expected) {
     return { error: `decoded pixel buffer too short (${raw.length} < ${expected})` };
   }
@@ -467,11 +539,12 @@ async function extractImageFromStream(
       }
       rgba[i * 4 + 3] = alpha[i];
     }
-    const png = await sharp(rgba, { raw: { width, height, channels: 4 } }).png().toBuffer();
+    const png = await sharp(rgba, { limitInputPixels: MAX_IMAGE_PIXELS, raw: { width, height, channels: 4 } }).png().toBuffer();
     return { data: { mimeType: "image/png", bytes: new Uint8Array(png) } };
   }
 
   const png = await sharp(Buffer.from(raw.subarray(0, expected)), {
+    limitInputPixels: MAX_IMAGE_PIXELS,
     raw: { width, height, channels },
   })
     .png()
@@ -561,7 +634,7 @@ function unwrapImageOnlyForm(doc: PDFDocument, obj: unknown, depth = 0): PDFRawS
 
   let raw: string;
   try {
-    raw = Buffer.from(decodeStreamRaw(obj)).toString("latin1");
+    raw = Buffer.from(decodeStreamRaw(obj, MAX_CONTENT_STREAM_BYTES)).toString("latin1");
   } catch {
     return null;
   }
@@ -608,7 +681,17 @@ function readPageContentStream(doc: PDFDocument, pageNode: PDFDict): string {
     streams.push(contents);
   }
   if (streams.length === 0) return "";
-  const parts = streams.map((s) => Buffer.concat([Buffer.from(decodeStreamRaw(s)), Buffer.from("\n")]));
+  const parts: Buffer[] = [];
+  let totalBytes = 0;
+  for (const s of streams) {
+    const remaining = MAX_CONTENT_STREAM_BYTES - totalBytes;
+    if (remaining <= 0) {
+      throw new Error(`Page content stream exceeds ${MAX_CONTENT_STREAM_BYTES} bytes`);
+    }
+    const decoded = decodeStreamRaw(s, remaining);
+    totalBytes += decoded.length;
+    parts.push(Buffer.from(decoded), Buffer.from("\n"));
+  }
   return Buffer.concat(parts).toString("latin1");
 }
 
@@ -925,12 +1008,31 @@ export async function importPdf(
     return failReport(bytes, "PDF is encrypted and cannot be imported into design mode.");
   }
 
+  let bgPageCount: number;
+  try {
+    bgPageCount = bgDoc.getPageCount();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return failReport(bytes, `PDF could not be loaded: ${msg}`);
+  }
+  if (bgPageCount === 0 || bgPageCount > MAX_IMPORT_PAGES) {
+    return failReport(
+      bytes,
+      bgPageCount === 0
+        ? "PDF has no pages."
+        : `PDF has ${bgPageCount} pages, which exceeds the design mode limit of ${MAX_IMPORT_PAGES} pages.`,
+      bgPageCount,
+    );
+  }
+
   const { pdfjs, standardFontDataUrl, cMapUrl } = await getPdfjs();
   const OPS = pdfjs.OPS;
 
   const loadingTask = pdfjs.getDocument({
     data: bytes.slice(),
     verbosity: 0,
+    isEvalSupported: false,
+    disableFontFace: true,
     fontExtraProperties: true,
     ...(standardFontDataUrl ? { standardFontDataUrl } : {}),
     ...(cMapUrl ? { cMapUrl, cMapPacked: true } : {}),
@@ -958,8 +1060,8 @@ export async function importPdf(
 
   try {
     const numPages = pdfjsDoc.numPages;
-    if (numPages === 0 || bgDoc.getPageCount() !== numPages) {
-      return failReport(bytes, "PDF page count mismatch or empty document.", numPages);
+    if (numPages === 0 || numPages > MAX_IMPORT_PAGES || bgPageCount !== numPages) {
+      return failReport(bytes, "PDF page count mismatch, empty, or exceeds design mode page limit.", numPages);
     }
 
     for (let pageIdx = 0; pageIdx < numPages; pageIdx++) {
@@ -1260,7 +1362,17 @@ export async function importPdf(
       const pdfPage = bgDoc.getPage(pageIdx);
       const pageRes = resolvePageResources(pdfPage.node);
       const pageXo = pageRes?.lookupMaybe(PDFName.of("XObject"), PDFDict);
-      const rawContent = readPageContentStream(bgDoc, pdfPage.node);
+      let rawContent: string;
+      try {
+        rawContent = readPageContentStream(bgDoc, pdfPage.node);
+      } catch (err) {
+        return failReport(
+          bytes,
+          err instanceof Error ? err.message : `Page ${pageNum} content stream exceeds size limit.`,
+          numPages,
+          warnings,
+        );
+      }
       const tokens = tokenizeContentStream(rawContent);
 
       // Collect ordered image-capable Do invocations in the page's content stream.

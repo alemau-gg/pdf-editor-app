@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { PDFDocument } from "pdf-lib";
 import { MAX_PDF_BYTES, titleFromFileName } from "../store.ts";
@@ -7,7 +7,7 @@ import { applyOps as runOps, applyOpsWithPlan, type DecodedOpImage } from "./ops
 import { exportAssetPdf, readEmbeddedSource } from "./pdf-export.ts";
 import { importPdf } from "./pdf-import.ts";
 import type { AssetDoc, AssetOp, AssetPage, ImportReport, OpResult } from "./types.ts";
-import { validatePages } from "./validate.ts";
+import { MAX_ASSET_PAGES, validatePages } from "./validate.ts";
 
 const DOC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MM2PT = 72 / 25.4;
@@ -53,7 +53,7 @@ function pruneAll() {
 }
 
 function newId(): string {
-  return randomUUID().replace(/-/g, "").slice(0, 20);
+  return randomBytes(16).toString("hex");
 }
 
 function put(doc: AssetDoc, background?: Uint8Array): AssetDoc {
@@ -337,6 +337,9 @@ export const assetStore = {
 
     switch (action) {
       case "add": {
+        if (pageCount >= MAX_ASSET_PAGES) {
+          return { ok: false, reason: "invalid", error: `Document cannot exceed ${MAX_ASSET_PAGES} pages.` };
+        }
         if (pageIndex !== undefined && (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount)) {
           return {
             ok: false,
@@ -362,6 +365,9 @@ export const assetStore = {
       }
 
       case "duplicate": {
+        if (pageCount >= MAX_ASSET_PAGES) {
+          return { ok: false, reason: "invalid", error: `Document cannot exceed ${MAX_ASSET_PAGES} pages.` };
+        }
         const idx = pageIndex ?? 0;
         if (!Number.isInteger(idx) || idx < 0 || idx >= pageCount) {
           return {

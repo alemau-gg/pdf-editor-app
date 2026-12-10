@@ -32,7 +32,7 @@ function el<T extends HTMLElement>(root: ParentNode, selector: string): T {
 
 function readStored(): Signature | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = sessionStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const value = JSON.parse(raw) as Signature;
     return value?.src?.startsWith("data:image/png") && value.width > 0 ? value : null;
@@ -43,7 +43,7 @@ function readStored(): Signature | null {
 
 function store(signature: Signature) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(signature));
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(signature));
   } catch {
     /* sandboxed storage, fine */
   }

@@ -53,7 +53,13 @@ function createModal(title: string, wide = false, onClose?: () => void): ModalHa
   closeBtn.type = "button";
   closeBtn.className = "btn icon dialog-close";
   closeBtn.setAttribute("aria-label", "Close");
-  closeBtn.innerHTML = CLOSE_ICON_SVG;
+  {
+    const parsed = new DOMParser().parseFromString(CLOSE_ICON_SVG, "image/svg+xml");
+    const rootEl = !parsed.querySelector("parsererror") ? parsed.documentElement : null;
+    if (rootEl && rootEl.localName.toLowerCase() === "svg") {
+      closeBtn.replaceChildren(document.importNode(rootEl, true));
+    }
+  }
 
   head.append(h3, closeBtn);
 
@@ -1002,14 +1008,18 @@ export function openBarcodeModal(opts?: BarcodeDialogOptions): Promise<BarcodeDi
           backgroundColor,
           includeText: is1d && includeTextCb.checked,
         });
-        previewBox.innerHTML = svg;
-        const svgEl = previewBox.querySelector("svg");
-        if (svgEl) {
+        const parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
+        const rootEl = !parsed.querySelector("parsererror") ? parsed.documentElement : null;
+        if (rootEl && rootEl.localName.toLowerCase() === "svg") {
+          const svgEl = document.importNode(rootEl, true) as unknown as SVGSVGElement;
           svgEl.style.maxWidth = "100%";
           svgEl.style.maxHeight = "120px";
           svgEl.style.width = "auto";
           svgEl.style.height = "auto";
           svgEl.style.display = "block";
+          previewBox.replaceChildren(svgEl);
+        } else {
+          previewBox.replaceChildren();
         }
         errorEl.hidden = true;
         confirmBtn.disabled = false;
