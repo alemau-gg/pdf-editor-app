@@ -456,7 +456,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       }
       const avail = await isOcrAvailable();
       if (!avail.available) {
-        res.status(503).json({ error: "OCR is unavailable on this server (missing tesseract or pdftoppm)" });
+        res.status(503).json({ error: "OCR is unavailable on this server (missing pdftoppm, or neither the PP-OCR models nor tesseract)" });
         return;
       }
       const doc = bodyDoc(req) ?? existing;
@@ -482,6 +482,8 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
         totalWords: ocrRes.totalWords,
         averageConfidence: ocrRes.averageConfidence,
         language: ocrRes.language,
+        engine: ocrRes.engine,
+        ...(ocrRes.pagesNotProcessed ? { pagesNotProcessed: ocrRes.pagesNotProcessed } : {}),
         warnings: ocrRes.warnings,
         downloadUrl: downloadLink(req, ocrDoc),
       });
