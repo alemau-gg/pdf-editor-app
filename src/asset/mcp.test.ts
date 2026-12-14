@@ -102,7 +102,7 @@ async function connectTestClient(): Promise<{ client: Client; close: () => Promi
   };
 }
 
-test("MCP tools/list exposes 15 model-visible tools and two internal tools", async () => {
+test("MCP tools/list exposes 15 model-visible tools and four internal app-only tools", async () => {
   const { client, close } = await connectTestClient();
   try {
     const listed = await client.listTools();
@@ -115,7 +115,9 @@ test("MCP tools/list exposes 15 model-visible tools and two internal tools", asy
       "export_pdf",
       "get_asset",
       "get_pdf_forms",
+      "load_asset",
       "load_doc",
+      "load_doc_file",
       "merge_pdfs",
       "ocr_pdf",
       "open_asset_editor",
@@ -600,6 +602,7 @@ test("MCP UI resource and /editor serve compact HTML referencing server-hosted /
     assert.equal(jsRes.status, 200);
     assert.equal(jsRes.headers.get("access-control-allow-origin"), "*");
     assert.match(jsRes.headers.get("cache-control") ?? "", /immutable/);
+    await jsRes.body?.cancel();
   } finally {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }

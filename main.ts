@@ -2,6 +2,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import cors from "cors";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
+import type { Server } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +29,8 @@ import {
 } from "./src/store.ts";
 import type { PdfDoc } from "./src/types.ts";
 import { fileSlug } from "./src/types.ts";
+import type { VersionEvent } from "./src/versions.ts";
+import { shutdownSnapshotPool } from "./src/visual-snapshot.ts";
 import { createServer, readEditorHtml } from "./server.ts";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
@@ -97,11 +100,113 @@ export function publicBaseUrl(req: Pick<Request, "headers"> & { protocol?: strin
   return `${proto}://${host}`;
 }
 
+const EDITOR_BASE_SCRIPT_HASH = createHash("sha256").update('window.__CANVAS_BASE__="";').digest("base64");
+const EDITOR_CSP =
+  `default-src 'none'; script-src 'self' 'sha256-${EDITOR_BASE_SCRIPT_HASH}' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'`;
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+const SSE_KEEPALIVE_MS = 25_000;
+
+const activeSseClosers = new Set<() => void>();
+
+export function closeAllSseStreams(): void {
+  for (const close of [...activeSseClosers]) {
+    try {
+      close();
+    } catch {
+      // stream already closed
+    }
+  }
+  activeSseClosers.clear();
+}
+
+export function activeSseStreamCount(): number {
+  return activeSseClosers.size;
+}
+
+function openVersionSse(
+  req: Request,
+  res: Response,
+  initial: VersionEvent,
+  subscribe: (fn: (event: VersionEvent) => void) => () => void,
+) {
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  let closed = false;
+  let unsubscribe = () => {};
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    activeSseClosers.delete(close);
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = undefined;
+    try {
+      unsubscribe();
+    } catch {
+      // ignore
+    }
+    if (!res.writableEnded) {
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  activeSseClosers.add(close);
+  req.on("close", close);
+  res.on("close", close);
+
+  try {
+    res.write(`data: ${JSON.stringify(initial)}\n\n`);
+  } catch {
+    close();
+    return;
+  }
+
+  unsubscribe = subscribe((event) => {
+    if (closed || res.writableEnded) return;
+    try {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    } catch {
+      close();
+    }
+  });
+
+  heartbeat = setInterval(() => {
+    if (closed || res.writableEnded) {
+      close();
+      return;
+    }
+    try {
+      res.write(": keepalive\n\n");
+    } catch {
+      close();
+    }
+  }, SSE_KEEPALIVE_MS);
+  heartbeat.unref?.();
+}
+
+function requestClientId(req: Request): string | undefined {
+  const fromBody = typeof req.body?.clientId === "string" ? req.body.clientId : undefined;
+  const rawHeader = req.headers["x-client-id"];
+  const fromHeader = typeof rawHeader === "string" ? rawHeader : Array.isArray(rawHeader) ? rawHeader[0] : undefined;
+  return fromBody || fromHeader || undefined;
+}
+
 async function sendEditor(req: Request, res: Response) {
   try {
     const html = await readEditorHtml(publicBaseUrl(req), { injectBaseGlobal: false });
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", EDITOR_CSP);
     res.type("html").send(html);
   } catch (error) {
     fail(res, error, 500);
@@ -332,7 +437,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       origin: allowed.has(origin) ? origin : false,
       credentials: false,
       methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Authorization"],
+      allowedHeaders: ["Content-Type", "Authorization", "X-Client-Id"],
     });
   });
 
@@ -344,9 +449,12 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     apiCors(req, res, next);
   });
 
-  app.use(["/api", "/download"], (_req, res, next) => {
+  app.use(["/api", "/download"], (req, res, next) => {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cache-Control", "no-store");
+    if (req.baseUrl === "/api" || req.path.startsWith("/api")) {
+      res.setHeader("Content-Security-Policy", API_CSP);
+    }
     next();
   });
 
@@ -403,6 +511,27 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     res.json({ version: doc.version, lastEditedBy: doc.lastEditedBy, lastEditedClientId: doc.lastEditedClientId });
   });
 
+  app.get("/api/assets/:id/events", (req, res) => {
+    const id = String(req.params.id);
+    const doc = assetStore.get(id);
+    if (!doc) {
+      res.status(404).json({ error: "Unknown asset" });
+      return;
+    }
+    openVersionSse(
+      req,
+      res,
+      {
+        docId: id,
+        version: doc.version,
+        source: doc.lastEditedBy,
+        clientId: doc.lastEditedClientId,
+        updatedAt: doc.updatedAt,
+      },
+      (fn) => assetStore.subscribe(id, fn),
+    );
+  });
+
   app.get("/api/assets/:id/background.pdf", (req, res) => {
     const bytes = assetStore.getBackground(String(req.params.id));
     if (!bytes) {
@@ -414,7 +543,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
 
   const versionOptions = (req: Request) => ({
     expectedVersion: req.body?.baseVersion ?? req.body?.expectedVersion ?? req.body?.expectedRevision,
-    clientId: req.body?.clientId,
+    clientId: requestClientId(req),
     requireVersion: true,
   });
   app.put("/api/assets/:id", standardJson, (req, res) => {
@@ -424,7 +553,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       res.status(400).json({ error: "Expected baseVersion (integer) and pages (array)" });
       return;
     }
-    const result = assetStore.saveFromUser(String(req.params.id), baseVersion, pages, req.body?.clientId);
+    const result = assetStore.saveFromUser(String(req.params.id), baseVersion, pages, requestClientId(req));
     if (!result.ok) {
       if (result.reason === "unknown") {
         res.status(404).json({ error: "Unknown asset" });
@@ -460,7 +589,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     try {
       const result = await assetStore.mutatePages(String(req.params.id), {
         baseVersion,
-        clientId: req.body?.clientId,
+        clientId: requestClientId(req),
         action: action as PageMutationAction,
         pageIndex,
         toIndex,
@@ -574,6 +703,36 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     res.json(doc);
   });
 
+  app.get("/api/docs/:id/version", (req, res) => {
+    const doc = docStore.get(String(req.params.id));
+    if (!doc) {
+      res.status(404).json({ error: "Unknown document" });
+      return;
+    }
+    res.json({ version: doc.version, lastEditedBy: doc.lastEditedBy, lastEditedClientId: doc.lastEditedClientId, updatedAt: doc.updatedAt });
+  });
+
+  app.get("/api/docs/:id/events", (req, res) => {
+    const id = String(req.params.id);
+    const doc = docStore.get(id);
+    if (!doc) {
+      res.status(404).json({ error: "Unknown document" });
+      return;
+    }
+    openVersionSse(
+      req,
+      res,
+      {
+        docId: id,
+        version: doc.version,
+        source: doc.lastEditedBy,
+        clientId: doc.lastEditedClientId,
+        updatedAt: doc.updatedAt,
+      },
+      (fn) => docStore.subscribe(id, fn),
+    );
+  });
+
   // The original PDF, for the editor to render pages from.
   app.get("/api/docs/:id/file", (req, res) => {
     const bytes = docStore.getSource(String(req.params.id));
@@ -653,7 +812,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       res.json(
         await docStore.appendPdf(doc.id!, bytes, {
           expectedVersion: req.body?.doc ? doc.version : versionOptions(req).expectedVersion,
-          clientId: req.body?.clientId,
+          clientId: requestClientId(req),
         }),
       );
     } catch (error) {
@@ -961,6 +1120,30 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
   return app;
 }
 
+export async function gracefulShutdown(server: Server, timeoutMs = 5_000): Promise<void> {
+  closeAllSseStreams();
+  const poolClose = shutdownSnapshotPool().catch(() => undefined);
+  const httpClose = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      server.closeAllConnections?.();
+      finish();
+    }, timeoutMs);
+    timer.unref?.();
+    server.closeIdleConnections?.();
+    server.close(() => {
+      clearTimeout(timer);
+      finish();
+    });
+  });
+  await Promise.all([poolClose, httpClose]);
+}
+
 async function start() {
   if (process.env.REQUIRE_MCP_AUTH === "true" && !process.env.MCP_AUTH_TOKEN) {
     throw new Error("REQUIRE_MCP_AUTH=true requires MCP_AUTH_TOKEN to be configured");
@@ -969,11 +1152,20 @@ async function start() {
     console.warn("Warning: MCP_AUTH_TOKEN is not set; /mcp endpoint is unauthenticated");
   }
   const app = createApp({ requireEditorHtml: true });
-  app.listen(port, "0.0.0.0", () => {
+  const server = app.listen(port, "0.0.0.0", () => {
     console.log(`PDF editor on http://0.0.0.0:${port}`);
     console.log(`Editor: http://localhost:${port}/editor`);
     console.log(`MCP:    http://localhost:${port}/mcp`);
   });
+  let shuttingDown = false;
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down cleanly…`);
+    void gracefulShutdown(server).finally(() => process.exit(0));
+  };
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
 }
 
 function isEntrypoint(): boolean {
