@@ -20,7 +20,9 @@ import { closeContextMenu, isTextInputTarget, modKeyLabel, showContextMenu, type
 import { openBarcodeModal, openCropModal, openHeaderFooterModal, openLinkModal, openMetadataModal } from "./doc-dialogs.ts";
 import { bitmapScaleFor, PdfSource, toPngDataUrl } from "./pdf-render.ts";
 import type { PageBitmap, TextItem } from "./pdf-render.ts";
+import type { ModelContextSelection } from "./model-context.ts";
 import { requestSignature } from "./signature.ts";
+import { rebasePdfHistory, SYNC_COPY } from "./sync-merge.ts";
 import {
   TOUCHUP_DEFAULT_FONT_FAMILY,
   TOUCHUP_FONT_FAMILIES,
@@ -418,6 +420,50 @@ export class PdfEditor {
   adoptId(id: string) {
     this.doc.id = id;
     this.committed.id = id;
+  }
+
+  /**
+   * Apply a 3-way merged remote update without wiping Undo/Redo history,
+   * selection, scroll/zoom, or triggering a local onChange save loop.
+   */
+  applyRemoteDoc(mergedDoc: PdfDoc, options: { prevBase: PdfDoc; remoteDoc: PdfDoc; status?: string }) {
+    const rebased = rebasePdfHistory(
+      this.history,
+      this.future,
+      this.committed,
+      options.prevBase,
+      options.remoteDoc,
+    );
+    this.history = rebased.history;
+    this.future = rebased.future;
+    this.doc = structuredClone(mergedDoc);
+    this.committed = structuredClone(mergedDoc);
+    this.clampSelection();
+    if (options.status !== undefined) this.status = options.status;
+    this.render();
+    if (this.findOpen) void this.runFind(false);
+  }
+
+  /** True while the user is actively typing or dragging on the canvas. */
+  isBusyEditing(): boolean {
+    return this.editing || this.drag !== null;
+  }
+
+  /** Concise summary of the current selection for `ui/update-model-context`. */
+  getSelectionSummary(): ModelContextSelection | null {
+    const selectedList = this.selectedComponents();
+    if (selectedList.length > 1) {
+      return { count: selectedList.length, page: this.pageIndex + 1 };
+    }
+    const item = selectedList[0] ?? this.selected();
+    if (!item) return null;
+    return {
+      id: item.id,
+      name: item.name,
+      kind: item.role ?? item.type,
+      page: this.pageIndex + 1,
+      ...(item.type === "text" && item.text ? { preview: item.text } : {}),
+    };
   }
 
   setDocActionBusy(action: "split" | "merge" | "compress" | null) {
@@ -2321,7 +2367,7 @@ export class PdfEditor {
       })
       .catch((error: unknown) => {
         console.error("Page render failed", error);
-        this.status = `Could not render page: ${error instanceof Error ? error.message : String(error)}`;
+        this.status = SYNC_COPY.couldNotLoadPages;
         this.renderStatus();
       });
     return cached;
@@ -4135,7 +4181,7 @@ export class PdfEditor {
         if (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "mailto:") {
           this.mutateSelected({ link: raw }, "Updated link");
         } else {
-          this.status = "Link must start with http://, https://, or mailto:";
+          this.status = "Enter a web address (https://…) or email address (mailto:…)";
           this.renderStatus();
         }
       } catch {

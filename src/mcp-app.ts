@@ -1,10 +1,26 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import type { AssetEditor } from "./asset-editor.ts";
+import type { AssetDoc } from "./asset/types.ts";
 import { closeContextMenu } from "./context-menu.ts";
 import { openFormsModal, openOcrModal, renderRedactedDocPngs } from "./doc-dialogs.ts";
 import { type DocAction, PdfEditor, type Tool } from "./editor.ts";
-import { type Baseline, captureBaseline, describeChanges } from "./model-context.ts";
+import {
+  type Baseline,
+  buildModelContext,
+  captureBaseline,
+  describeChanges,
+  ModelContextGuard,
+  type ModelContextPayload,
+} from "./model-context.ts";
 import type { PdfFormFieldInfo } from "./pdf-forms.ts";
+import {
+  MAX_CONFLICT_RETRIES,
+  mergePdfDocsThreeWay,
+  pdfDocsEditableEqual,
+  runWithConflictRetry,
+  type SaveAttemptResult,
+  SYNC_COPY,
+} from "./sync-merge.ts";
 import type { Component, PdfDoc } from "./types.ts";
 import { emptyDoc } from "./types.ts";
 
@@ -20,11 +36,25 @@ const standalone = window.self === window.top || location.search.includes("stand
 // Absolute URL of our server. Injected by server.ts for the hosted case; in
 // standalone mode it is simply where we were loaded from.
 const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : "")).replace(/\/$/, "");
+const clientId = crypto.randomUUID();
 const app = new App({ name: "PDF editor", version: "0.1.0" }, {}, { autoResize: false });
 const appRoot = document.getElementById("app")!;
 const designRoot = document.getElementById("design-app")!;
 const editor = new PdfEditor(appRoot, emptyDoc(), { serverBase });
 if (standalone) (window as unknown as { __editor?: PdfEditor }).__editor = editor;
+
+const TOUCHUP_POLL_CONNECTED_MS = 5000;
+const TOUCHUP_POLL_DISCONNECTED_MS = 1500;
+const TOUCHUP_RETRY_DELAY_MS = 3000;
+
+function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 /**
  * Three hosted surfaces (MCP Apps display modes) plus the standalone page:
@@ -93,6 +123,7 @@ function updateSelectionLabels(selected: Component | undefined, pageIndex: numbe
       ? (TOOL_LABELS[tool] ?? `Page ${pageIndex + 1}`)
       : `Page ${pageIndex + 1}`;
   syncPropsToggleMeta();
+  if (surface === "touchup") shareChanges();
 }
 
 editor.onSelectionChange = updateSelectionLabels;
@@ -221,6 +252,99 @@ function setStatus(text: string) {
   editor.render();
 }
 
+// ---- Model context guard & sender (both modes, < 4 KB, base64-free) ----
+
+const contextGuard = new ModelContextGuard();
+
+function sendModelContext(payload: ModelContextPayload, extraNotes?: string[]) {
+  if (standalone || !app.getHostCapabilities()?.updateModelContext) return;
+  if (!payload.docId || !contextGuard.accepts(payload.mode, payload.docId)) return;
+  const built = buildModelContext(payload, extraNotes);
+  const dedupeKey = `${built.text}\n${JSON.stringify(built.structuredContent)}`;
+  if (!contextGuard.shouldSend(payload.mode, payload.docId, dedupeKey)) return;
+  void app
+    .updateModelContext({
+      content: [{ type: "text", text: built.text }],
+      structuredContent: built.structuredContent,
+    })
+    .catch(() => {
+      contextGuard.resetLastKey();
+    });
+}
+
+// ---- App-only fallback hydration helpers ----
+
+async function loadAssetViaTool(
+  docId: string,
+  includeBackground = true,
+): Promise<{ doc: AssetDoc; background?: Uint8Array<ArrayBuffer> } | null> {
+  if (standalone) return null;
+  try {
+    const result = await app.callServerTool({
+      name: "load_asset",
+      arguments: { docId, includeBackground },
+    });
+    if (result.isError) return null;
+    const structured = result.structuredContent as { doc?: AssetDoc; backgroundBase64?: string } | undefined;
+    if (!structured?.doc) return null;
+    return {
+      doc: structured.doc,
+      ...(structured.backgroundBase64 ? { background: base64ToBytes(structured.backgroundBase64) } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function loadDocViaTool(docId: string): Promise<PdfDoc | null> {
+  if (standalone) return null;
+  try {
+    return docFromToolResult(await app.callServerTool({ name: "load_doc", arguments: { docId } }));
+  } catch {
+    return null;
+  }
+}
+
+async function loadDocFileViaTool(docId: string): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (standalone) return null;
+  try {
+    const result = await app.callServerTool({ name: "load_doc_file", arguments: { docId } });
+    if (result.isError) return null;
+    const structured = result.structuredContent as { base64?: string } | undefined;
+    if (!structured?.base64) return null;
+    return base64ToBytes(structured.base64);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchLatestTouchupDoc(docId: string): Promise<PdfDoc | null> {
+  if (serverBase) {
+    try {
+      const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(docId)}`, { cache: "no-store" });
+      if (response.ok) return (await response.json()) as PdfDoc;
+    } catch {
+      /* fall through to app-only transport */
+    }
+  }
+  return await loadDocViaTool(docId);
+}
+
+async function loadTouchupSourceBytes(doc: PdfDoc): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (!doc.id) return null;
+  if (serverBase) {
+    try {
+      // The file is cacheable, but a merge or undo changes it under the same id.
+      const stamp = encodeURIComponent(`${doc.version}:${doc.updatedAt ?? ""}`);
+      const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/file?v=${stamp}`, { cache: "no-store" });
+      if (response.ok) return new Uint8Array(await response.arrayBuffer());
+    } catch {
+      /* fall through to app-only transport */
+    }
+  }
+  return await loadDocFileViaTool(doc.id);
+}
+
 /**
  * Two surfaces share the widget: the overlay editor ("touch-up", #app) and the
  * pdfme Designer on an asset's blocks ("design", #design-app). A later tool
@@ -235,24 +359,38 @@ function showSurface(next: Surface) {
   closeContextMenu();
   if (next === surface) return;
   surface = next;
+  contextGuard.clear();
   appRoot.hidden = next === "design";
   designRoot.hidden = next !== "design";
-  if (next === "touchup") void assetEditor?.then((designer) => designer.close());
+  if (next === "design") {
+    disconnectTouchupSync();
+    window.clearTimeout(autosave);
+    autosave = undefined;
+  } else {
+    void assetEditor?.then((designer) => designer.close());
+  }
   applyLayout();
 }
 
 async function openAsset(docId: string) {
   closeContextMenu();
   showSurface("design");
-  assetEditor ??= import("./asset-editor.ts").then(({ AssetEditor }) => new AssetEditor(designRoot, { serverBase, shareChanges: shareAssetChanges, openUrl }));
+  contextGuard.activate("design", docId);
+  assetEditor ??= import("./asset-editor.ts").then(
+    ({ AssetEditor }) =>
+      new AssetEditor(designRoot, {
+        serverBase,
+        clientId,
+        shareChanges: shareAssetChanges,
+        openUrl,
+        loadAsset: loadAssetViaTool,
+      }),
+  );
   await (await assetEditor).open(docId);
 }
 
-function shareAssetChanges(text: string, docId: string) {
-  if (standalone || !app.getHostCapabilities()?.updateModelContext) return;
-  void app.updateModelContext({ content: [{ type: "text", text }], structuredContent: { docId } }).catch(() => {
-    /* the host does not take context updates right now */
-  });
+function shareAssetChanges(payload: ModelContextPayload) {
+  sendModelContext(payload);
 }
 
 function docFromToolResult(result: { content?: Array<{ type: string; text?: string }>; structuredContent?: unknown }): PdfDoc | null {
@@ -298,31 +436,207 @@ async function checkScannedBanner(doc: PdfDoc) {
   }
 }
 
+// ---- Touch-Up live sync (SSE + adaptive fallback poll + 3-way merge + 409 retry) ----
+
+let lastSyncedDoc: PdfDoc | null = null;
+let touchupDirty = false;
+let touchupSyncError: string | null = null;
+let touchupSaveQueue: Promise<void> = Promise.resolve();
+let touchupEventSource: EventSource | undefined;
+let touchupPoll: number | undefined;
+let touchupChecking = false;
+let touchupSseConnected = false;
+let touchupSseDisconnected = false;
+
+function scheduleTouchupPoll(intervalMs: number) {
+  window.clearInterval(touchupPoll);
+  touchupPoll = window.setInterval(() => void checkTouchupVersion(), intervalMs);
+}
+
+function disconnectTouchupSync() {
+  if (touchupEventSource) {
+    touchupEventSource.close();
+    touchupEventSource = undefined;
+  }
+  window.clearInterval(touchupPoll);
+  touchupPoll = undefined;
+  touchupSseConnected = false;
+  touchupSseDisconnected = false;
+}
+
+function connectTouchupSync(docId: string) {
+  disconnectTouchupSync();
+  if (surface !== "touchup" || !docId) return;
+  if (!serverBase || typeof EventSource === "undefined") {
+    scheduleTouchupPoll(TOUCHUP_POLL_DISCONNECTED_MS);
+    return;
+  }
+  scheduleTouchupPoll(TOUCHUP_POLL_DISCONNECTED_MS);
+  try {
+    const es = new EventSource(`${serverBase}/api/docs/${encodeURIComponent(docId)}/events?clientId=${encodeURIComponent(clientId)}`);
+    touchupEventSource = es;
+    es.onopen = () => {
+      if (touchupEventSource !== es || surface !== "touchup" || editor.doc.id !== docId) return;
+      const wasDisconnected = touchupSseDisconnected;
+      touchupSseConnected = true;
+      touchupSseDisconnected = false;
+      scheduleTouchupPoll(TOUCHUP_POLL_CONNECTED_MS);
+      if (wasDisconnected && !touchupDirty && !touchupSyncError) {
+        setStatus(SYNC_COPY.reconnected);
+      }
+    };
+    es.onmessage = (event) => {
+      if (touchupEventSource !== es || surface !== "touchup" || editor.doc.id !== docId) return;
+      try {
+        const data = JSON.parse(String(event.data)) as { version?: number; clientId?: string };
+        if (typeof data.version !== "number" || data.version <= editor.doc.version) return;
+        if (data.clientId && data.clientId === clientId) return;
+        void handleRemoteTouchupVersion(docId, data.version);
+      } catch {
+        // ignore malformed event frames
+      }
+    };
+    es.onerror = () => {
+      if (touchupEventSource !== es || surface !== "touchup" || editor.doc.id !== docId) return;
+      if (touchupSseConnected) touchupSseDisconnected = true;
+      touchupSseConnected = false;
+      scheduleTouchupPoll(TOUCHUP_POLL_DISCONNECTED_MS);
+    };
+  } catch {
+    scheduleTouchupPoll(TOUCHUP_POLL_DISCONNECTED_MS);
+  }
+}
+
+async function applyRemoteTouchupDoc(remoteDoc: PdfDoc) {
+  const prevBase = lastSyncedDoc ?? remoteDoc;
+  const localDoc = editor.getDoc();
+  const merged = mergePdfDocsThreeWay(prevBase, localDoc, remoteDoc, { preferLocalOnConflict: true });
+
+  lastSyncedDoc = structuredClone(remoteDoc);
+  touchupSyncError = null;
+  touchupDirty = merged.hadLocalChanges;
+
+  editor.applyRemoteDoc(merged.doc, {
+    prevBase,
+    remoteDoc,
+    status: merged.hadLocalChanges ? SYNC_COPY.combinedChanges : SYNC_COPY.updatedFromAssistant,
+  });
+
+  if (remoteDoc.hasSource && (!editor.getSource() || merged.pageStructureChanged)) {
+    const bytes = await loadTouchupSourceBytes(remoteDoc);
+    if (bytes && surface === "touchup" && editor.doc.id === remoteDoc.id) {
+      await editor.setSource(bytes);
+    }
+  }
+  shareChanges();
+  return merged;
+}
+
+async function handleRemoteTouchupVersion(docId: string, remoteVersion: number) {
+  if (surface !== "touchup" || editor.doc.id !== docId || remoteVersion <= editor.doc.version || touchupChecking) return;
+  if (document.hidden || editor.isBusyEditing()) return;
+  touchupChecking = true;
+  try {
+    if (touchupDirty) {
+      await flushTouchupSave();
+      return;
+    }
+    const remoteDoc = await fetchLatestTouchupDoc(docId);
+    if (!remoteDoc || surface !== "touchup" || editor.doc.id !== docId || editor.isBusyEditing() || remoteDoc.version <= editor.doc.version) {
+      return;
+    }
+    const merged = await applyRemoteTouchupDoc(remoteDoc);
+    if (merged.hadLocalChanges) {
+      scheduleTouchupAutosave(200);
+    }
+  } finally {
+    touchupChecking = false;
+  }
+}
+
+async function checkTouchupVersion() {
+  if (surface !== "touchup" || !editor.doc.id || touchupChecking || document.hidden || editor.isBusyEditing()) return;
+  touchupChecking = true;
+  const docId = editor.doc.id;
+  try {
+    if (!serverBase) {
+      const remoteDoc = await loadDocViaTool(docId);
+      if (remoteDoc && surface === "touchup" && editor.doc.id === docId && !editor.isBusyEditing() && remoteDoc.version > editor.doc.version) {
+        const merged = await applyRemoteTouchupDoc(remoteDoc);
+        if (merged.hadLocalChanges) scheduleTouchupAutosave(200);
+      }
+      return;
+    }
+    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(docId)}/version`, { cache: "no-store" });
+    if (response.status === 404) {
+      touchupSyncError = SYNC_COPY.documentGone;
+      disconnectTouchupSync();
+      setStatus(SYNC_COPY.documentGone);
+      shareChanges();
+      return;
+    }
+    if (!response.ok) return;
+    const { version, lastEditedClientId } = (await response.json()) as { version: number; lastEditedClientId?: string };
+    if (version <= editor.doc.version) return;
+    if (lastEditedClientId && lastEditedClientId === clientId && version <= editor.doc.version) return;
+    if (touchupDirty) {
+      await flushTouchupSave();
+      return;
+    }
+    const remoteDoc = await fetchLatestTouchupDoc(docId);
+    if (!remoteDoc || surface !== "touchup" || editor.doc.id !== docId || editor.isBusyEditing() || remoteDoc.version <= editor.doc.version) {
+      return;
+    }
+    const merged = await applyRemoteTouchupDoc(remoteDoc);
+    if (merged.hadLocalChanges) scheduleTouchupAutosave(200);
+  } catch {
+    /* offline or restarting: next tick retries */
+  } finally {
+    touchupChecking = false;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && surface === "touchup") void checkTouchupVersion();
+});
+
 /** Load a doc into the editor and fetch its original PDF for rendering. */
 async function openDoc(doc: PdfDoc, status: string) {
   closeContextMenu();
   showSurface("touchup");
   hideOcrBanner();
+  lastSyncedDoc = structuredClone(doc);
+  touchupDirty = false;
+  touchupSyncError = null;
   editor.setDoc(doc, status);
+  if (doc.id) {
+    contextGuard.activate("touchup", doc.id);
+    connectTouchupSync(doc.id);
+  } else {
+    contextGuard.clear();
+    disconnectTouchupSync();
+  }
   if (!doc.hasSource || !doc.id) {
     await editor.setSource(null);
-    return;
-  }
-  if (!serverBase) {
-    setStatus("Cannot reach the editor server to render pages");
+    shareChanges();
     return;
   }
   try {
-    // The file is cacheable, but a merge changes it under the same id.
-    const version = encodeURIComponent(doc.updatedAt ?? "");
-    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/file?v=${version}`);
-    if (!response.ok) throw new Error(`PDF fetch failed (${response.status})`);
-    await editor.setSource(new Uint8Array(await response.arrayBuffer()));
+    const bytes = await loadTouchupSourceBytes(doc);
+    if (!bytes) {
+      setStatus(SYNC_COPY.couldNotLoadPages);
+      shareChanges();
+      return;
+    }
+    if (surface !== "touchup" || editor.doc.id !== doc.id) return;
+    await editor.setSource(bytes);
     editor.status = status;
     editor.render();
+    shareChanges();
     void checkScannedBanner(doc);
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : "Could not load the PDF");
+  } catch {
+    setStatus(SYNC_COPY.couldNotLoadPages);
+    shareChanges();
   }
 }
 
@@ -341,10 +655,10 @@ function rememberDocId(id: string) {
 async function createStandaloneDoc(body: Record<string, unknown>): Promise<PdfDoc> {
   const response = await fetch(`${serverBase}/api/docs`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "X-Client-Id": clientId },
     body: JSON.stringify(body),
   });
-  if (!response.ok) throw new Error(`Could not create document (${response.status})`);
+  if (!response.ok) throw new Error(SYNC_COPY.couldNotOpen);
   return (await response.json()) as PdfDoc;
 }
 
@@ -357,6 +671,7 @@ async function loadStandalone() {
   }
   if (!doc) doc = await createStandaloneDoc({});
   rememberDocId(doc.id!);
+  baseline = captureBaseline(doc);
   await openDoc(doc, doc.hasSource ? "Ready" : "Drop a PDF to open");
 }
 
@@ -371,65 +686,139 @@ async function openDroppedPdf(file: File) {
   });
   const doc = await createStandaloneDoc({ pdfBase64: base64, fileName: file.name });
   rememberDocId(doc.id!);
+  baseline = captureBaseline(doc);
   await openDoc(doc, "Ready");
 }
 
-/** Write the doc straight to our server (no host in between). */
-const clientId = crypto.randomUUID();
-async function putDoc(doc: PdfDoc): Promise<PdfDoc> {
-  const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id!)}`, {
-    method: "PUT",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ doc, baseVersion: doc.version, clientId }),
-  });
-  if (!response.ok)
-    throw new Error(response.status === 409 ? "This document changed. Reopen it before saving." : "Could not save your changes.");
-  return (await response.json()) as PdfDoc;
-}
-
-async function saveStandalone() {
-  const doc = editor.getDoc();
-  if (!doc.id) {
-    const created = await createStandaloneDoc({});
-    doc.id = created.id;
-    editor.adoptId(created.id!);
-  }
-  const saved = await putDoc(doc);
-  editor.adoptVersion(saved.id!, saved.version);
-  rememberDocId(saved.id!);
-  editor.status = `Saved ${saved.updatedAt}`;
-}
-
-/**
- * Hosted save. Direct PUT to our server: the MCP route goes through the
- * host's API, which caps tool inputs at 1 MB (any doc with an inline image
- * blows that). save_doc is only the fallback when we do not know our URL.
- */
-async function saveHosted() {
-  const doc = editor.getDoc();
+/** Single save attempt via direct HTTP PUT or app-only `save_doc` fallback. */
+async function attemptSaveTouchupDoc(doc: PdfDoc): Promise<SaveAttemptResult<PdfDoc>> {
   if (serverBase && doc.id) {
-    const saved = await putDoc(doc);
-    editor.adoptVersion(saved.id!, saved.version);
+    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", "X-Client-Id": clientId },
+      body: JSON.stringify({ doc, baseVersion: doc.version, clientId }),
+    });
+    if (response.status === 409) {
+      const payload = (await response.json().catch(() => null)) as { currentVersion?: number; doc?: PdfDoc } | null;
+      const remoteDoc = payload?.doc ?? (await fetchLatestTouchupDoc(doc.id));
+      if (!remoteDoc) throw new Error(SYNC_COPY.couldNotSave);
+      return { kind: "conflict", currentVersion: payload?.currentVersion ?? remoteDoc.version, remoteDoc };
+    }
+    if (response.status === 404) {
+      throw new Error(SYNC_COPY.documentGone);
+    }
+    if (!response.ok) {
+      throw new Error(SYNC_COPY.couldNotSave);
+    }
+    return { kind: "saved", doc: (await response.json()) as PdfDoc };
+  }
+
+  const result = await app.callServerTool({
+    name: "save_doc",
+    arguments: { doc, baseVersion: doc.version, clientId },
+  });
+  if (result.isError) {
+    const payload = result.structuredContent as { code?: string; currentVersion?: number; doc?: PdfDoc } | undefined;
+    if (payload?.code === "version_conflict") {
+      const remoteDoc = payload.doc ?? (doc.id ? await loadDocViaTool(doc.id) : null);
+      if (remoteDoc) {
+        return { kind: "conflict", currentVersion: payload.currentVersion ?? remoteDoc.version, remoteDoc };
+      }
+    }
+    throw new Error(SYNC_COPY.couldNotSave);
+  }
+  const saved = result.structuredContent as { docId?: string; version?: number } | undefined;
+  const savedDoc: PdfDoc = {
+    ...doc,
+    id: saved?.docId ?? doc.id,
+    version: saved?.version ?? doc.version + 1,
+    updatedAt: new Date().toISOString(),
+  };
+  return { kind: "saved", doc: savedDoc };
+}
+
+async function runTouchupSave(explicit: boolean): Promise<void> {
+  if (surface !== "touchup") return;
+  if (standalone && !editor.doc.id) {
+    const created = await createStandaloneDoc({});
+    editor.adoptId(created.id!);
+    editor.adoptVersion(created.id!, created.version);
+    lastSyncedDoc = structuredClone(created);
+    rememberDocId(created.id!);
+    contextGuard.activate("touchup", created.id!);
+    connectTouchupSync(created.id!);
+  }
+  if (!explicit && lastSyncedDoc && pdfDocsEditableEqual(editor.getDoc(), lastSyncedDoc)) {
+    touchupDirty = false;
     return;
   }
-  const result = await app.callServerTool({ name: "save_doc", arguments: { doc, baseVersion: doc.version, clientId } });
-  if (result.isError) {
-    const text = result.content?.find((part) => part.type === "text");
-    throw new Error(text && "text" in text ? String(text.text) : "Save failed");
+
+  let combinedWithAssistant = false;
+  let mergedCleanlyNoRetry = false;
+  setStatus(SYNC_COPY.saving);
+
+  const outcome = await runWithConflictRetry<PdfDoc>(
+    async () => {
+      const current = editor.getDoc();
+      return await attemptSaveTouchupDoc(current);
+    },
+    async (remoteDoc) => {
+      const merged = await applyRemoteTouchupDoc(remoteDoc);
+      if (merged.hadLocalChanges) {
+        combinedWithAssistant = true;
+        return { retry: true };
+      }
+      mergedCleanlyNoRetry = true;
+      return { retry: false };
+    },
+    MAX_CONFLICT_RETRIES,
+  );
+
+  if (mergedCleanlyNoRetry) {
+    touchupDirty = false;
+    touchupSyncError = null;
+    shareChanges();
+    return;
   }
-  const saved = result.structuredContent as { docId: string; version: number };
-  if (saved?.docId) editor.adoptVersion(saved.docId, saved.version);
+
+  if (!outcome.ok) {
+    touchupSyncError = SYNC_COPY.retryingSave;
+    setStatus(SYNC_COPY.retryingSave);
+    shareChanges();
+    scheduleTouchupAutosave(TOUCHUP_RETRY_DELAY_MS);
+    return;
+  }
+
+  const saved = outcome.doc;
+  if (saved.id) {
+    editor.adoptVersion(saved.id, saved.version);
+    if (standalone) rememberDocId(saved.id);
+  }
+  lastSyncedDoc = structuredClone(saved);
+  touchupSyncError = null;
+  touchupDirty = !pdfDocsEditableEqual(editor.getDoc(), lastSyncedDoc);
+  setStatus(combinedWithAssistant ? SYNC_COPY.combinedChanges : SYNC_COPY.saved);
+  shareChanges();
+  if (touchupDirty) scheduleTouchupAutosave(800);
+}
+
+function flushTouchupSave(options?: { explicit?: boolean }): Promise<void> {
+  window.clearTimeout(autosave);
+  autosave = undefined;
+  const run = touchupSaveQueue.catch(() => undefined).then(() => runTouchupSave(Boolean(options?.explicit)));
+  touchupSaveQueue = run;
+  return run;
 }
 
 async function save() {
-  editor.status = "Saving…";
-  editor.render();
-  if (standalone) await saveStandalone();
-  else {
-    await saveHosted();
-    editor.status = "Saved";
+  try {
+    await flushTouchupSave({ explicit: true });
+  } catch (error) {
+    const message = error instanceof Error && error.message === SYNC_COPY.documentGone ? SYNC_COPY.documentGone : SYNC_COPY.couldNotSave;
+    touchupSyncError = message;
+    setStatus(message);
+    shareChanges();
   }
-  editor.render();
 }
 
 /** Revert is local: drop every edit, keep the pages as they came in. */
@@ -437,6 +826,7 @@ async function revert() {
   const doc = editor.getDoc();
   doc.pages = doc.pages.map((page) => ({ ...page, components: [] }));
   editor.setDoc(doc, "Edits removed");
+  touchupDirty = true;
   await save();
   shareChanges();
 }
@@ -449,8 +839,7 @@ async function snapshotUrl(): Promise<string> {
     body: JSON.stringify(editor.getDoc()),
   });
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(body?.error ?? `Snapshot failed (${response.status})`);
+    throw new Error("Couldn't prepare the PDF right now");
   }
   const { url } = (await response.json()) as { url: string };
   return url;
@@ -460,19 +849,19 @@ async function downloadPdf() {
   editor.status = "Preparing PDF…";
   editor.render();
   if (!serverBase) {
-    setStatus("Cannot reach the editor server · ask the chat for the file");
+    setStatus("Ask the chat for the file to download it");
     return;
   }
   // The PDF is assembled on the server (pdf-lib), so the download never
   // depends on the save finishing; that runs alongside.
-  void (standalone ? saveStandalone() : saveHosted()).catch(() => {
+  void flushTouchupSave().catch(() => {
     /* surfaced on explicit Save */
   });
   let url: string;
   try {
     url = await snapshotUrl();
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : "Snapshot failed");
+  } catch {
+    setStatus("Couldn't prepare the PDF right now");
     return;
   }
   if (standalone) {
@@ -487,7 +876,7 @@ async function downloadPdf() {
   }
   // The sandbox iframe has no allow-downloads, so the host opens the link.
   const { isError } = await app.openLink({ url });
-  setStatus(isError ? "Host blocked the download link · ask the chat for the file" : "Download opened in a new tab");
+  setStatus(isError ? "Download blocked here · ask the chat for the file" : "Download opened in a new tab");
 }
 
 /** Open a URL the way the surface allows: a link click standalone, the host otherwise. */
@@ -511,15 +900,18 @@ async function postDocAction<T>(path: string, body: Record<string, unknown>): Pr
   if (!doc.id) throw new Error("Save the document first");
   const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "X-Client-Id": clientId },
     body: JSON.stringify({ ...body, doc, baseVersion: doc.version, clientId }),
   });
   if (!response.ok) {
-    const payload = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(payload?.error ?? `${path} failed (${response.status})`);
+    throw new Error("Couldn't complete that action right now");
   }
   const result = await response.json();
-  if (result.savedVersion) editor.adoptVersion(doc.id, result.savedVersion);
+  if (result.savedVersion) {
+    editor.adoptVersion(doc.id, result.savedVersion);
+    lastSyncedDoc = { ...doc, version: result.savedVersion };
+    touchupDirty = false;
+  }
   return result as T;
 }
 
@@ -549,7 +941,7 @@ function nextFrame(): Promise<void> {
 }
 
 async function splitDoc(afterPage: number) {
-  if (!serverBase) throw new Error("Cannot reach the editor server");
+  if (!serverBase) throw new Error("Couldn't reach the editor right now");
   setStatus(`Splitting after page ${afterPage}…`);
   editor.setDocActionBusy("split");
   await nextFrame();
@@ -561,7 +953,7 @@ async function splitDoc(afterPage: number) {
     setStatus(
       opened === parts.length
         ? `Split into ${parts.length} files (${label}) · downloads opened`
-        : `Split into ${parts.length} files (${label}) · the host blocked a download, ask the chat for the files`,
+        : `Split into ${parts.length} files (${label}) · ask the chat for the files`,
     );
     splitResults = parts.map((part) => ({ docId: part.id, title: part.title, pages: part.pages }));
     shareChanges();
@@ -582,7 +974,7 @@ function pickPdf(): Promise<File | null> {
 }
 
 async function mergeDoc() {
-  if (!serverBase) throw new Error("Cannot reach the editor server");
+  if (!serverBase) throw new Error("Couldn't reach the editor right now");
   const file = await pickPdf();
   if (!file) return;
   setStatus(`Merging ${file.name}…`);
@@ -598,7 +990,7 @@ async function mergeDoc() {
 }
 
 async function compressDoc(level: "light" | "medium" | "strong") {
-  if (!serverBase) throw new Error("Cannot reach the editor server");
+  if (!serverBase) throw new Error("Couldn't reach the editor right now");
   const currentId = editor.getDoc().id;
   setStatus(`Compressing (${level})…`);
   editor.setDocActionBusy("compress");
@@ -611,9 +1003,9 @@ async function compressDoc(level: "light" | "medium" | "strong") {
     }
     // The compressed file is a new document (edits are now part of its pages).
     if (standalone) rememberDocId(result.doc.id!);
-    await openDoc(result.doc, `Compressed ${result.summary}${result.imagesSkipped ? " · images not re-encoded on this server" : ""}`);
     baseline = captureBaseline(result.doc);
     compressedFrom = { before: result.before, after: result.after };
+    await openDoc(result.doc, `Compressed ${result.summary}${result.imagesSkipped ? " · images kept as-is" : ""}`);
     shareChanges();
   } finally {
     editor.setDocActionBusy(null);
@@ -623,7 +1015,7 @@ async function compressDoc(level: "light" | "medium" | "strong") {
 type ExtractResponse = { doc: PdfDoc; downloadUrl: string };
 
 async function extractPages(pages: number[]) {
-  if (!serverBase) throw new Error("Cannot reach the editor server");
+  if (!serverBase) throw new Error("Couldn't reach the editor right now");
   if (pages.length === 0) return;
   setStatus(`Extracting ${pages.length} page${pages.length === 1 ? "" : "s"}…`);
   const result = await postDocAction<ExtractResponse>("extract", { pages });
@@ -632,7 +1024,7 @@ async function extractPages(pages: number[]) {
   setStatus(
     opened
       ? `Extracted page${pages.length === 1 ? "" : "s"} ${pageList} · download opened`
-      : `Extracted page${pages.length === 1 ? "" : "s"} ${pageList} · the host blocked the download, ask the chat for docId ${result.doc.id}`,
+      : `Extracted page${pages.length === 1 ? "" : "s"} ${pageList} · ask the chat for the extracted file`,
   );
 }
 
@@ -645,8 +1037,7 @@ async function openFormsFlow() {
   setStatus("Loading form fields…");
   const res = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/forms`);
   if (!res.ok) {
-    const body = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(body?.error ?? `Failed to load forms (${res.status})`);
+    throw new Error("Couldn't load form fields right now");
   }
   const data = (await res.json()) as {
     fields: PdfFormFieldInfo[];
@@ -674,14 +1065,13 @@ async function openFormsFlow() {
 async function runOcrFlow() {
   const doc = editor.getDoc();
   if (!doc.id || !serverBase) {
-    setStatus("Save the document first to run OCR");
+    setStatus("Save the document first to recognize text");
     return;
   }
-  setStatus("Checking OCR availability…");
+  setStatus("Checking text recognition…");
   const scanRes = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/scanned`);
   if (!scanRes.ok) {
-    const body = (await scanRes.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(body?.error ?? `OCR check failed (${scanRes.status})`);
+    throw new Error("Couldn't check text recognition right now");
   }
   const scanData = (await scanRes.json()) as {
     available: boolean;
@@ -689,7 +1079,7 @@ async function runOcrFlow() {
     scannedPages: number[];
   };
   if (!scanData.available) {
-    setStatus("OCR is unavailable on this server (missing tesseract or pdftoppm)");
+    setStatus("Text recognition isn't available right now");
     return;
   }
   setStatus("Ready");
@@ -698,10 +1088,10 @@ async function runOcrFlow() {
     doc.pages.length,
     scanData.languages ?? [],
     async (opts) => {
-      setStatus("Running OCR…");
+      setStatus("Recognizing text…");
       const res = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id!)}/ocr`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "X-Client-Id": clientId },
         body: JSON.stringify({
           doc: editor.getDoc(),
           baseVersion: editor.doc.version,
@@ -712,8 +1102,7 @@ async function runOcrFlow() {
         }),
       });
       if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(body?.error ?? `OCR failed (${res.status})`);
+        throw new Error("Couldn't recognize text right now");
       }
       const result = (await res.json()) as {
         doc: PdfDoc;
@@ -724,11 +1113,10 @@ async function runOcrFlow() {
       };
       if (standalone && result.doc.id) rememberDocId(result.doc.id);
       baseline = captureBaseline(result.doc);
-      lastContext = "";
       hideOcrBanner();
       await openDoc(
         result.doc,
-        `OCR complete (${result.pagesProcessed.length} page${result.pagesProcessed.length === 1 ? "" : "s"}, ${result.totalWords} words)`,
+        `Text recognition complete (${result.pagesProcessed.length} page${result.pagesProcessed.length === 1 ? "" : "s"}, ${result.totalWords} words)`,
       );
       shareChanges();
     },
@@ -737,12 +1125,12 @@ async function runOcrFlow() {
 
 async function downloadRedactedPdf() {
   if (!serverBase) {
-    setStatus("Cannot reach the editor server · ask the chat for the file");
+    setStatus("Ask the chat for the file to download it");
     return;
   }
   const doc = editor.getDoc();
   const hasAnyWhiteout = doc.pages.some((p) => p.components.some((c) => c.redact === true || (c.role === "whiteout" && !c.coverFor)));
-  setStatus(hasAnyWhiteout ? "Rasterizing redacted pages…" : "Flattening pages…");
+  setStatus(hasAnyWhiteout ? "Securing redacted pages…" : "Finalizing pages…");
   const redactedPagePngs = await renderRedactedDocPngs(doc, editor.getSource(), {
     flattenAll: !hasAnyWhiteout,
   });
@@ -753,8 +1141,7 @@ async function downloadRedactedPdf() {
     body: JSON.stringify({ doc, redactedPagePngs, flatten: true }),
   });
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(body?.error ?? `Snapshot failed (${response.status})`);
+    throw new Error("Couldn't prepare the PDF right now");
   }
   const { url } = (await response.json()) as { url: string };
   if (standalone) {
@@ -770,7 +1157,7 @@ async function downloadRedactedPdf() {
   const { isError } = await app.openLink({ url });
   setStatus(
     isError
-      ? "Host blocked the download link · ask the chat for the file"
+      ? "Download blocked here · ask the chat for the file"
       : hasAnyWhiteout
         ? "Redacted PDF download opened in a new tab"
         : "Flattened PDF download opened in a new tab",
@@ -779,27 +1166,27 @@ async function downloadRedactedPdf() {
 
 editor.onAction = (action: DocAction) => {
   const run = action.kind === "split" ? splitDoc(action.afterPage) : action.kind === "merge" ? mergeDoc() : compressDoc(action.level);
-  void run.catch((error) => setStatus(error instanceof Error ? error.message : `${action.kind} failed`));
+  void run.catch(() => setStatus("Couldn't complete that action right now"));
 };
 
 editor.onRequestForms = () => {
-  void openFormsFlow().catch((error) => setStatus(error instanceof Error ? error.message : "Failed to load form fields"));
+  void openFormsFlow().catch(() => setStatus("Couldn't load form fields right now"));
 };
 
 editor.onRequestOcr = () => {
-  void runOcrFlow().catch((error) => setStatus(error instanceof Error ? error.message : "OCR failed"));
+  void runOcrFlow().catch(() => setStatus("Couldn't recognize text right now"));
 };
 
 editor.onDownloadRedacted = () => {
-  void downloadRedactedPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Redacted download failed"));
+  void downloadRedactedPdf().catch(() => setStatus("Couldn't prepare the redacted download"));
 };
 
 editor.onExtractPages = (pages) => {
-  void extractPages(pages).catch((error) => setStatus(error instanceof Error ? error.message : "Extract failed"));
+  void extractPages(pages).catch(() => setStatus("Couldn't extract those pages"));
 };
 
 document.getElementById("ocr-banner-run")?.addEventListener("click", () => {
-  void runOcrFlow().catch((error) => setStatus(error instanceof Error ? error.message : "OCR failed"));
+  void runOcrFlow().catch(() => setStatus("Couldn't recognize text right now"));
 });
 
 document.getElementById("ocr-banner-dismiss")?.addEventListener("click", () => {
@@ -809,13 +1196,13 @@ document.getElementById("ocr-banner-dismiss")?.addEventListener("click", () => {
 });
 
 document.getElementById("save-btn")!.addEventListener("click", () => {
-  void save().catch((error) => setStatus(error instanceof Error ? error.message : "Save failed"));
+  void save();
 });
 document.getElementById("reset-btn")!.addEventListener("click", () => {
-  void revert().catch((error) => setStatus(error instanceof Error ? error.message : "Revert failed"));
+  void revert().catch(() => setStatus("Couldn't revert your changes"));
 });
 document.getElementById("download-btn")!.addEventListener("click", () => {
-  void downloadPdf().catch((error) => setStatus(error instanceof Error ? error.message : "Download failed"));
+  void downloadPdf().catch(() => setStatus("Couldn't prepare the download"));
 });
 document.getElementById("panels-btn")!.addEventListener("click", () => {
   panelsOpen = !panelsOpen;
@@ -879,7 +1266,7 @@ if (standalone) {
     if (file?.type === "application/pdf" || file?.name.toLowerCase().endsWith(".pdf")) {
       event.preventDefault();
       event.stopPropagation();
-      void openDroppedPdf(file).catch((error) => setStatus(error instanceof Error ? error.message : "Could not open PDF"));
+      void openDroppedPdf(file).catch(() => setStatus(SYNC_COPY.couldNotOpen));
     }
   }, true);
 }
@@ -893,78 +1280,88 @@ app.onhostcontextchanged = (context) => {
 };
 
 /**
- * Tell the model what the user changed by hand, so a later "what did I
- * change?" or "now also fix page 2" works without re-reading the file. The
- * host keeps only the latest snapshot and shows it to the model on the next
- * turn; nothing is sent when the host does not accept context updates.
+ * Tell the model what the user changed by hand, which page & item they have
+ * selected, and whether unsaved edits or sync issues exist. Strictly < 4 KB,
+ * base64-free, and guarded against stale cross-mode updates.
  */
 let baseline: Baseline | null = null;
-let lastContext = "";
 /** Results of document actions done from the UI, so the model can find the files. */
 let splitResults: Array<{ docId: string; title: string; pages: string }> | null = null;
 let compressedFrom: { before: number; after: number } | null = null;
+
 function shareChanges() {
-  if (standalone || !baseline || !app.getHostCapabilities()?.updateModelContext) return;
+  if (standalone || surface !== "touchup" || !baseline || !editor.doc.id) return;
   const doc = editor.getDoc();
-  let text = describeChanges(doc, baseline);
+  if (!doc.id) return;
+  const extraNotes: string[] = [];
   if (splitResults) {
-    text += `\nThe user split the document from the editor into ${splitResults.length} files (use export_pdf with these docIds to hand them over): ${splitResults
-      .map((part) => `"${part.title}" pages ${part.pages} → docId ${part.docId}`)
-      .join("; ")}.`;
+    extraNotes.push(
+      `The user split the document from the editor into ${splitResults.length} files (use export_pdf with these ids to hand them over): ${splitResults
+        .map((part) => `"${part.title}" pages ${part.pages} → ${part.docId}`)
+        .join("; ")}.`,
+    );
   }
   if (compressedFrom) {
-    text += `\nThe user compressed the document from the editor (${Math.round(compressedFrom.before / 1024)} KB → ${Math.round(compressedFrom.after / 1024)} KB). The editor now shows the compressed copy, docId ${doc.id}; use that id for export_pdf.`;
+    extraNotes.push(
+      `The user compressed the document from the editor (${Math.round(compressedFrom.before / 1024)} KB → ${Math.round(compressedFrom.after / 1024)} KB). The editor now shows the compressed copy (${doc.id}); use that id for export_pdf.`,
+    );
   }
-  if (text === lastContext) return;
-  lastContext = text;
-  void app
-    .updateModelContext({ content: [{ type: "text", text }], structuredContent: { docId: doc.id } })
-    .catch(() => {
-      lastContext = "";
-    });
+  sendModelContext(
+    {
+      mode: "touchup",
+      docId: doc.id,
+      version: doc.version,
+      activePage: editor.pageIndex + 1,
+      pageCount: Math.max(1, doc.pages.length),
+      selection: editor.getSelectionSummary(),
+      hasUnsavedChanges: touchupDirty,
+      syncError: touchupSyncError,
+      recentEdits: describeChanges(doc, baseline),
+    },
+    extraNotes,
+  );
 }
 
 let hydration = 0;
 app.ontoolresult = async (result) => {
   const sequence = ++hydration;
-  const structured = result.structuredContent as { docId?: string; mode?: string } | undefined;
+  const structured = result.structuredContent as { docId?: string; mode?: string; version?: number } | undefined;
   if (structured?.mode === "design" && structured.docId) {
     void openAsset(structured.docId).catch(() => {
       /* the designer shows why in its status */
     });
     return;
   }
+
   let doc: PdfDoc | null = null;
   if (structured?.mode === "touchup" && structured.docId) {
     const docId = structured.docId;
-    if (surface === "touchup" && editor.doc.id === docId && baseline) return;
-    if (serverBase) {
-      try {
-        const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(docId)}`, { cache: "no-store" });
-        if (response.ok) doc = await response.json();
-      } catch {
-        /* use the app-only transport */
-      }
-    }
-    if (!doc) {
-      try {
-        doc = docFromToolResult(await app.callServerTool({ name: "load_doc", arguments: { docId } }));
-      } catch {
-        /* report below */
-      }
-    }
-    if (sequence !== hydration) return;
-    if (!doc) {
-      setStatus("Could not open the document. Try reopening it from the chat.");
+    const sameOpen = surface === "touchup" && editor.doc.id === docId && Boolean(baseline);
+    // True duplicate re-delivery from host chat re-render: ignore ONLY if version is not newer.
+    if (sameOpen && typeof structured.version === "number" && structured.version <= editor.doc.version) {
       return;
     }
-  } else doc = docFromToolResult(result);
+    doc = await fetchLatestTouchupDoc(docId);
+    if (sequence !== hydration) return;
+    if (!doc) {
+      setStatus(SYNC_COPY.couldNotOpen);
+      return;
+    }
+  } else {
+    doc = docFromToolResult(result);
+  }
   if (!doc) return;
-  // Hosts re-deliver the tool result when the chat re-renders. Same doc as
-  // the one on screen: keep the user's selection, history and unsaved edits.
-  if (surface === "touchup" && doc.id && doc.id === editor.doc.id && baseline) return;
+
+  // Same Touch-Up document already on screen: ignore stale/duplicate deliveries,
+  // and 3-way merge newer server versions while preserving Undo, selection, and local edits.
+  if (surface === "touchup" && doc.id && doc.id === editor.doc.id && baseline) {
+    if (doc.version <= editor.doc.version) return;
+    const merged = await applyRemoteTouchupDoc(doc);
+    if (merged.hadLocalChanges) scheduleTouchupAutosave(200);
+    return;
+  }
+
   baseline = captureBaseline(doc);
-  lastContext = "";
   splitResults = null;
   compressedFrom = null;
   void openDoc(doc, "Ready");
@@ -973,15 +1370,20 @@ app.ontoolresult = async (result) => {
 // Autosave, debounced, so a closed tab or a "give me the file" in chat never
 // sees stale edits.
 let autosave: number | undefined;
-editor.onChange = () => {
+function scheduleTouchupAutosave(delay = 800) {
   window.clearTimeout(autosave);
   autosave = window.setTimeout(() => {
-    const run = standalone ? saveStandalone() : saveHosted();
-    void run.catch(() => {
+    void flushTouchupSave().catch(() => {
       /* surfaced on explicit Save */
     });
-    shareChanges();
-  }, 800);
+  }, delay);
+}
+
+editor.onChange = () => {
+  touchupDirty = true;
+  touchupSyncError = null;
+  shareChanges();
+  scheduleTouchupAutosave(800);
 };
 
 async function start() {
@@ -1002,6 +1404,6 @@ async function start() {
   void app.sendSizeChanged({ width: window.innerWidth, height: mode === "inline" ? INLINE_HEIGHT : window.innerHeight });
 }
 
-void start().catch((error) => {
-  setStatus(error instanceof Error ? error.message : "Failed to start editor");
+void start().catch(() => {
+  setStatus("Couldn't start the editor");
 });

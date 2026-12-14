@@ -469,7 +469,49 @@ export function createServer(baseUrl = ""): McpServer {
     },
     async ({ docId }) => {
       const doc = docStore.get(docId);
-      return doc ? { content: [], structuredContent: { doc } } : unknownDoc(docId);
+      return doc ? { content: [], structuredContent: { doc, version: doc.version } } : unknownDoc(docId);
+    },
+  );
+  registerAppTool(
+    server,
+    "load_asset",
+    {
+      ...toolMeta("Load design asset (internal)", "read"),
+      inputSchema: { docId: docIdSchema, includeBackground: z.boolean().optional() },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ docId, includeBackground }) => {
+      const doc = assetStore.get(docId);
+      if (!doc) return unknownDoc(docId);
+      const bg = includeBackground === false ? undefined : assetStore.getBackground(docId);
+      return {
+        content: [],
+        structuredContent: {
+          doc,
+          version: doc.version,
+          ...(bg ? { backgroundBase64: Buffer.from(bg).toString("base64") } : {}),
+        },
+      };
+    },
+  );
+  registerAppTool(
+    server,
+    "load_doc_file",
+    { ...toolMeta("Load source PDF (internal)", "read"), inputSchema: { docId: docIdSchema }, _meta: { ui: { visibility: ["app"] } } },
+    async ({ docId }) => {
+      const doc = docStore.get(docId);
+      if (!doc) return unknownDoc(docId);
+      const source = docStore.getSource(docId);
+      if (!source) return errorResult("This document has no source PDF.");
+      return {
+        content: [],
+        structuredContent: {
+          docId,
+          mimeType: "application/pdf",
+          base64: Buffer.from(source).toString("base64"),
+          byteLength: source.byteLength,
+        },
+      };
     },
   );
 
@@ -703,11 +745,12 @@ export function createServer(baseUrl = ""): McpServer {
   );
 
   let origin: string | undefined;
+  const effectiveBaseUrl = baseUrl || process.env.PUBLIC_URL?.trim() || "";
   try {
-    const parsed = new URL(baseUrl);
+    const parsed = new URL(effectiveBaseUrl);
     if (parsed.origin && parsed.origin !== "null") origin = parsed.origin;
   } catch {
-    // baseUrl may be empty or invalid in non-HTTP contexts; omit server origin from CSP.
+    // baseUrl / PUBLIC_URL may be empty or invalid in non-HTTP contexts; omit server origin from CSP.
   }
   const editorCsp: McpUiResourceCsp = {
     resourceDomains: [...(origin ? [origin] : []), "https://fonts.googleapis.com", "https://fonts.gstatic.com"],
