@@ -13,7 +13,8 @@
     "smoke:ui": "node scripts/ui-smoke.mjs",
     "fidelity": "node scripts/fidelity.mjs",
     "bench:ocr": "tsx scripts/ocr-bench/run.ts",
-    "ocr:models": "node scripts/fetch-ocr-models.mjs"
+    "ocr:models": "node scripts/fetch-ocr-models.mjs",
+    "pretest": "test -f dist/mcp-app.html || pnpm build"
   },
   "engines": {
     "node": ">=20"
@@ -33,6 +34,7 @@
     "onnxruntime-node": "1.22.0",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.3.289",
+    "re2js": "^2.11.0",
     "sharp": "^0.35.4",
     "tsx": "^4.20.5",
     "zod": "^3.25.76"
@@ -48,5 +50,11 @@
     "typescript": "^5.9.2",
     "vite": "^7.1.5",
     "vite-plugin-singlefile": "^2.3.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "onnxruntime-node"
+    ]
   }
 }

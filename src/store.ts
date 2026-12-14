@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+export { VersionConflictError, MissingVersionError } from "./versions.ts";
+import { Versions, type RollbackOptions, type VersionEvent, checkVersion, clientId } from "./versions.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { PDFDocument } from "pdf-lib";
 import { validateImageDataUrl, validateLinkUrl } from "./asset/validate.ts";
@@ -41,7 +44,7 @@ export class UnknownDocumentError extends Error {
 
 type Entry<T> = { value: T; expires: number; bytes: number };
 
-const docs = new Map<string, Entry<PdfDoc>>();
+const docs = new Map<string, Entry<PdfDoc> & { versions: Versions<PdfDoc> }>();
 const sources = new Map<string, Entry<Uint8Array>>();
 const snapshots = new Map<string, Entry<{ doc: PdfDoc; source: Uint8Array | null }>>();
 
@@ -281,6 +284,12 @@ export function validatePdfDoc(doc: unknown): asserts doc is PdfDoc {
         if (comp.strokeWidth !== undefined && (!isFiniteNum(comp.strokeWidth) || comp.strokeWidth < 0 || comp.strokeWidth > 200)) {
           throw new Error(`Page ${pageNum}, component ${compIdx + 1} strokeWidth must be in [0, 200]`);
         }
+        if (
+          (comp.replaces !== undefined && typeof comp.replaces !== "string") ||
+          (comp.coverFor !== undefined && typeof comp.coverFor !== "string") ||
+          (comp.redact !== undefined && typeof comp.redact !== "boolean")
+        )
+          throw new Error("Invalid replacement or redaction properties");
         if (comp.text !== undefined && (typeof comp.text !== "string" || comp.text.length > 100_000)) {
           throw new Error(`Page ${pageNum}, component ${compIdx + 1} text exceeds maximum length`);
         }
@@ -308,11 +317,7 @@ export function validatePdfDoc(doc: unknown): asserts doc is PdfDoc {
           if (typeof comp.src !== "string") {
             throw new Error(`Page ${pageNum}, component ${compIdx + 1} src must be a string`);
           }
-          const imgCheck = validateImageDataUrl(
-            comp.src,
-            `Page ${pageNum}, component ${compIdx + 1} image`,
-            MAX_PDF_DOC_IMAGE_BYTES,
-          );
+          const imgCheck = validateImageDataUrl(comp.src, `Page ${pageNum}, component ${compIdx + 1} image`, MAX_PDF_DOC_IMAGE_BYTES);
           if (!imgCheck.ok) {
             throw new Error(imgCheck.message);
           }
@@ -328,8 +333,14 @@ export function validatePdfDoc(doc: unknown): asserts doc is PdfDoc {
 
 function normalize(doc: PdfDoc, id: string, source: DocSource, hasSource: boolean): PdfDoc {
   validatePdfDoc(doc);
+  doc = structuredClone(doc);
+  // Do not let a client-supplied Design discriminator change the tool route.
+  if ("origin" in doc) delete doc.origin;
   return {
     ...doc,
+    version: 1,
+    lastEditedBy: hasSource ? "import" : source === "agent" ? "agent" : "user",
+    lastEditedClientId: undefined,
     id,
     source,
     hasSource,
@@ -345,18 +356,23 @@ function normalize(doc: PdfDoc, id: string, source: DocSource, hasSource: boolea
   };
 }
 
-function put(doc: PdfDoc, nextSource?: Uint8Array): PdfDoc {
+function put(doc: PdfDoc, nextSource?: Uint8Array | null): PdfDoc {
   const expires = Date.now() + DOC_TTL_MS;
   pruneExpired();
 
-  const src = nextSource ?? sources.get(doc.id!)?.value;
-  const bytes = estimateDocBytes(doc, src);
+  const src = nextSource === null ? undefined : (nextSource ?? sources.get(doc.id!)?.value);
+  const previous = docs.get(doc.id!);
+  const versions = previous?.versions ?? new Versions<PdfDoc>();
+  const changed = previous && previous.value.version !== doc.version;
+  if (changed) versions.push(previous.value, sources.get(doc.id!)?.value);
+  const liveBytes = estimateDocBytes(doc, src);
+  const bytes = liveBytes + versions.bytes(src, maxDocStoreBytes() - liveBytes);
 
   // Re-insert so insertion order reflects most recent write for oldest-first eviction.
   docs.delete(doc.id!);
-  docs.set(doc.id!, { value: doc, expires, bytes });
+  docs.set(doc.id!, { value: doc, expires, bytes, versions });
+  sources.delete(doc.id!);
   if (src) {
-    sources.delete(doc.id!);
     sources.set(doc.id!, { value: src, expires, bytes: src.byteLength });
   }
 
@@ -376,7 +392,8 @@ function put(doc: PdfDoc, nextSource?: Uint8Array): PdfDoc {
     }
   }
 
-  return doc;
+  if (changed) versions.emit(doc);
+  return structuredClone(doc);
 }
 
 /** Page list of a PDF (displayed sizes, so /Rotate 90 pages come out landscape). */
@@ -384,7 +401,7 @@ export async function pagesFromPdf(bytes: Uint8Array): Promise<Page[]> {
   const pdf = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
   return pdf.getPages().map((page, index) => {
     const box = page.getCropBox();
-    const rotation = ((Math.round(page.getRotation().angle / 90) * 90) % 360 + 360) % 360;
+    const rotation = (((Math.round(page.getRotation().angle / 90) * 90) % 360) + 360) % 360;
     const swap = rotation === 90 || rotation === 270;
     return {
       ...blankPage(swap ? box.height : box.width, swap ? box.width : box.height, `Page ${index + 1}`),
@@ -394,10 +411,20 @@ export async function pagesFromPdf(bytes: Uint8Array): Promise<Page[]> {
 }
 
 export const docStore = {
+  subscribe(id: string, fn: (event: VersionEvent) => void) {
+    return docs.get(id)?.versions.subscribe(fn) ?? (() => {});
+  },
+  rollback(id: string, expectedVersion: number, opts: RollbackOptions = {}) {
+    pruneExpired();
+    const entry = docs.get(id);
+    if (!entry) throw new Error("Unknown document");
+    const { doc, source, restoredFromVersion } = entry.versions.restore(entry.value, expectedVersion, opts);
+    return { doc: put(doc, source ?? null), restoredFromVersion };
+  },
   get(id: string | undefined): PdfDoc | undefined {
     if (!id) return undefined;
     pruneExpired();
-    return docs.get(id)?.value;
+    return structuredClone(docs.get(id)?.value);
   },
 
   /** Original PDF for a doc, if it was created from one. */
@@ -420,12 +447,7 @@ export const docStore = {
     if (bytes.length > MAX_PDF_BYTES) throw new Error(`PDF is too large (${Math.round(bytes.length / 1e6)} MB, limit 40 MB)`);
     const pages = await pagesFromPdf(bytes);
     const id = newId();
-    const doc = normalize(
-      { ...emptyDoc(title ?? titleFromFileName(fileName)), fileName, pages },
-      id,
-      source,
-      true,
-    );
+    const doc = normalize({ ...emptyDoc(title ?? titleFromFileName(fileName)), fileName, pages }, id, source, true);
     return put(doc, bytes);
   },
 
@@ -456,10 +478,11 @@ export const docStore = {
    * Append every page of another PDF to an existing doc. Its edits are kept
    * (the original pages keep their indices; the new ones follow).
    */
-  async appendPdf(id: string, bytes: Uint8Array): Promise<PdfDoc> {
+  async appendPdf(id: string, bytes: Uint8Array, opts: { expectedVersion?: number; clientId?: string } = {}): Promise<PdfDoc> {
     const doc = this.get(id);
     if (!doc) throw new UnknownDocumentError(id);
     if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
+    checkVersion(doc, opts.expectedVersion, false);
     const existing = this.getSource(id);
     const offset = existing ? await pdfPageCount(existing) : 0;
     const merged = existing ? await mergePdfs([existing, bytes]) : bytes;
@@ -470,18 +493,51 @@ export const docStore = {
       sourceIndex: page.sourceIndex + offset,
     }));
     const normalized = normalize({ ...doc, pages: [...doc.pages, ...appended] }, id, doc.source, true);
-    return put(normalized, merged);
+    const current = this.get(id);
+    if (!current) throw new UnknownDocumentError(id);
+    checkVersion(current, doc.version);
+    return put(
+      { ...normalized, version: doc.version + 1, lastEditedBy: "ui-action", lastEditedClientId: clientId(opts.clientId) },
+      merged,
+    );
   },
 
   /**
    * Overwrite an existing doc. Unknown or evicted ids are rejected so clients
    * cannot mint or resurrect arbitrary ids. The source bytes stay with the id.
    */
-  save(doc: PdfDoc, source: DocSource = "user"): PdfDoc {
+  save(
+    doc: PdfDoc,
+    source: DocSource | "ui-action" | "import" = "user",
+    opts: { expectedVersion?: number; clientId?: string; requireVersion?: boolean } = {},
+  ): PdfDoc {
     const existing = this.get(doc.id);
     if (!existing) throw new UnknownDocumentError(doc.id);
     const bytes = sources.get(existing.id!)?.value;
-    return put(normalize({ ...doc, fileName: doc.fileName ?? existing.fileName }, existing.id!, source, !!bytes));
+    checkVersion(existing, opts.expectedVersion, opts.requireVersion ?? false);
+    const next = normalize(
+      { ...doc, title: doc.title ?? existing.title, fileName: doc.fileName ?? existing.fileName },
+      existing.id!,
+      source === "agent" ? "agent" : "user",
+      !!bytes,
+    );
+    const editable = ({ title, fileName, pages, watermark, metadata, headerFooter, formValues, flattenForms }: PdfDoc) => ({
+      title,
+      fileName,
+      pages,
+      watermark,
+      metadata,
+      headerFooter,
+      formValues,
+      flattenForms,
+    });
+    if (isDeepStrictEqual(editable(existing), editable(next))) return existing;
+    return put({
+      ...next,
+      version: existing.version + 1,
+      lastEditedBy: source === "sample" ? "import" : source,
+      lastEditedClientId: clientId(opts.clientId),
+    });
   },
 
   /** Immutable copy for a one-off download link. */
@@ -519,5 +575,10 @@ export const docStore = {
 };
 
 export function titleFromFileName(fileName: string): string {
-  return fileName.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ").trim() || "Imported PDF";
+  return (
+    fileName
+      .replace(/\.[^.]+$/, "")
+      .replace(/[-_]+/g, " ")
+      .trim() || "Imported PDF"
+  );
 }

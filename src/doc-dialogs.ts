@@ -1375,7 +1375,7 @@ export async function renderRedactedDocPngs(
 
   for (let pageIndex = 0; pageIndex < doc.pages.length; pageIndex++) {
     const page = doc.pages[pageIndex]!;
-    const hasWhiteout = page.components.some((c) => c.role === "whiteout");
+    const hasWhiteout = page.components.some((c) => c.redact === true || (c.role === "whiteout" && !c.coverFor));
     if (!hasWhiteout && !opts?.flattenAll) continue;
 
     const canvas = document.createElement("canvas");

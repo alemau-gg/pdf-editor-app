@@ -410,6 +410,11 @@ export class PdfEditor {
     requestAnimationFrame(() => this.fit());
   }
 
+  adoptVersion(id: string, version: number) {
+    if (this.doc.id !== id || version < this.doc.version) return;
+    for (const state of [this.doc, this.committed, ...this.history, ...this.future]) state.version = version;
+  }
+
   adoptId(id: string) {
     this.doc.id = id;
     this.committed.id = id;

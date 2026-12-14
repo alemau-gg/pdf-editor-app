@@ -25,6 +25,7 @@ interface FontInfo {
 }
 
 const SAVE_DELAY_MS = 800;
+const clientId = crypto.randomUUID();
 const RETRY_DELAY_MS = 3000;
 const GONE_MESSAGE = "This asset is no longer on the server. Download is unavailable; re-open the asset.";
 const MAX_SVG_BYTES = 5 * 1024 * 1024;
@@ -935,7 +936,7 @@ export class AssetEditor {
       response = await fetch(this.url(""), {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ baseVersion: this.version, pages }),
+        body: JSON.stringify({ baseVersion: this.version, clientId, pages }),
       });
     } catch {
       this.setStatus("Not saved · retrying");
@@ -2067,6 +2068,7 @@ export class AssetEditor {
 
       const payload: Record<string, unknown> = {
         baseVersion: this.version,
+        clientId,
         action,
         pageIndex,
       };

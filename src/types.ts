@@ -52,6 +52,7 @@ export type Component = {
   replaces?: string;
   /** Whiteout from "Edit text": id of the text layer it sits under. */
   coverFor?: string;
+  redact?: boolean;
   /** Polyline points in local pt relative to (x, y), for "arrow" and "pen". */
   points?: Point[];
   /** Optional endpoint X in page pt for "arrow" when `points` is omitted. */
@@ -124,6 +125,9 @@ export type HeaderFooterConfig = {
 };
 
 export type PdfDoc = {
+  version: number;
+  lastEditedBy: "user" | "agent" | "import" | "ui-action";
+  lastEditedClientId?: string;
   /** Server-assigned. Every tool call and save is scoped to this id. */
   id?: string;
   title: string;
@@ -277,7 +281,14 @@ export function blankPage(width: number = PAGE_SIZES.A4.width, height: number = 
 }
 
 export function emptyDoc(title = "Untitled document"): PdfDoc {
-  return { title, pages: [blankPage(undefined, undefined, "Page 1")], source: "user", updatedAt: new Date().toISOString() };
+  return {
+    version: 1,
+    lastEditedBy: "user",
+    title,
+    pages: [blankPage(undefined, undefined, "Page 1")],
+    source: "user",
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 export function clampComponent(component: Component, page: Page): Component {

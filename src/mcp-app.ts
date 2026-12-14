@@ -375,13 +375,15 @@ async function openDroppedPdf(file: File) {
 }
 
 /** Write the doc straight to our server (no host in between). */
+const clientId = crypto.randomUUID();
 async function putDoc(doc: PdfDoc): Promise<PdfDoc> {
   const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id!)}`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(doc),
+    body: JSON.stringify({ doc, baseVersion: doc.version, clientId }),
   });
-  if (!response.ok) throw new Error(`Save failed (${response.status})`);
+  if (!response.ok)
+    throw new Error(response.status === 409 ? "This document changed. Reopen it before saving." : "Could not save your changes.");
   return (await response.json()) as PdfDoc;
 }
 
@@ -393,7 +395,7 @@ async function saveStandalone() {
     editor.adoptId(created.id!);
   }
   const saved = await putDoc(doc);
-  editor.adoptId(saved.id!);
+  editor.adoptVersion(saved.id!, saved.version);
   rememberDocId(saved.id!);
   editor.status = `Saved ${saved.updatedAt}`;
 }
@@ -407,16 +409,16 @@ async function saveHosted() {
   const doc = editor.getDoc();
   if (serverBase && doc.id) {
     const saved = await putDoc(doc);
-    editor.adoptId(saved.id!);
+    editor.adoptVersion(saved.id!, saved.version);
     return;
   }
-  const result = await app.callServerTool({ name: "save_doc", arguments: { doc } });
+  const result = await app.callServerTool({ name: "save_doc", arguments: { doc, baseVersion: doc.version, clientId } });
   if (result.isError) {
     const text = result.content?.find((part) => part.type === "text");
     throw new Error(text && "text" in text ? String(text.text) : "Save failed");
   }
-  const saved = docFromToolResult(result);
-  if (saved?.id) editor.adoptId(saved.id);
+  const saved = result.structuredContent as { docId: string; version: number };
+  if (saved?.docId) editor.adoptVersion(saved.docId, saved.version);
 }
 
 async function save() {
@@ -510,13 +512,15 @@ async function postDocAction<T>(path: string, body: Record<string, unknown>): Pr
   const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(doc.id)}/${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...body, doc }),
+    body: JSON.stringify({ ...body, doc, baseVersion: doc.version, clientId }),
   });
   if (!response.ok) {
     const payload = (await response.json().catch(() => null)) as { error?: string } | null;
     throw new Error(payload?.error ?? `${path} failed (${response.status})`);
   }
-  return (await response.json()) as T;
+  const result = await response.json();
+  if (result.savedVersion) editor.adoptVersion(doc.id, result.savedVersion);
+  return result as T;
 }
 
 function readFileBase64(file: File): Promise<string> {
@@ -700,6 +704,8 @@ async function runOcrFlow() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           doc: editor.getDoc(),
+          baseVersion: editor.doc.version,
+          clientId,
           pages: opts.pages,
           lang: opts.lang,
           force: opts.force,
@@ -735,7 +741,7 @@ async function downloadRedactedPdf() {
     return;
   }
   const doc = editor.getDoc();
-  const hasAnyWhiteout = doc.pages.some((p) => p.components.some((c) => c.role === "whiteout"));
+  const hasAnyWhiteout = doc.pages.some((p) => p.components.some((c) => c.redact === true || (c.role === "whiteout" && !c.coverFor)));
   setStatus(hasAnyWhiteout ? "Rasterizing redacted pages…" : "Flattening pages…");
   const redactedPagePngs = await renderRedactedDocPngs(doc, editor.getSource(), {
     flattenAll: !hasAnyWhiteout,
@@ -918,7 +924,9 @@ function shareChanges() {
     });
 }
 
-app.ontoolresult = (result) => {
+let hydration = 0;
+app.ontoolresult = async (result) => {
+  const sequence = ++hydration;
   const structured = result.structuredContent as { docId?: string; mode?: string } | undefined;
   if (structured?.mode === "design" && structured.docId) {
     void openAsset(structured.docId).catch(() => {
@@ -926,7 +934,31 @@ app.ontoolresult = (result) => {
     });
     return;
   }
-  const doc = docFromToolResult(result);
+  let doc: PdfDoc | null = null;
+  if (structured?.mode === "touchup" && structured.docId) {
+    const docId = structured.docId;
+    if (surface === "touchup" && editor.doc.id === docId && baseline) return;
+    if (serverBase) {
+      try {
+        const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(docId)}`, { cache: "no-store" });
+        if (response.ok) doc = await response.json();
+      } catch {
+        /* use the app-only transport */
+      }
+    }
+    if (!doc) {
+      try {
+        doc = docFromToolResult(await app.callServerTool({ name: "load_doc", arguments: { docId } }));
+      } catch {
+        /* report below */
+      }
+    }
+    if (sequence !== hydration) return;
+    if (!doc) {
+      setStatus("Could not open the document. Try reopening it from the chat.");
+      return;
+    }
+  } else doc = docFromToolResult(result);
   if (!doc) return;
   // Hosts re-deliver the tool result when the chat re-renders. Same doc as
   // the one on screen: keep the user's selection, history and unsaved edits.

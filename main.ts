@@ -22,6 +22,8 @@ import {
   docStore,
   MAX_PDF_BYTES,
   UnknownDocumentError,
+  VersionConflictError,
+  MissingVersionError,
   validatePdfDoc,
 } from "./src/store.ts";
 import type { PdfDoc } from "./src/types.ts";
@@ -181,6 +183,18 @@ function createRateLimiter(defaultMax: number, windowMs = 60_000) {
 }
 
 function fail(res: Response, error: unknown, status = 400) {
+  if (error instanceof VersionConflictError || error instanceof MissingVersionError) {
+    const conflict = error instanceof VersionConflictError;
+    res
+      .status(conflict ? 409 : 400)
+      .json({
+        error: error.message,
+        code: conflict ? "version_conflict" : "missing_version",
+        currentVersion: error.currentVersion,
+        ...(conflict ? { doc: error.doc } : {}),
+      });
+    return;
+  }
   if (status >= 500) {
     console.error("Server error:", error);
     res.status(status).json({ error: "Internal server error" });
@@ -386,7 +400,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       res.status(404).json({ error: "Unknown asset" });
       return;
     }
-    res.json({ version: doc.version, lastEditedBy: doc.lastEditedBy });
+    res.json({ version: doc.version, lastEditedBy: doc.lastEditedBy, lastEditedClientId: doc.lastEditedClientId });
   });
 
   app.get("/api/assets/:id/background.pdf", (req, res) => {
@@ -398,14 +412,19 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     res.type("application/pdf").send(Buffer.from(bytes));
   });
 
+  const versionOptions = (req: Request) => ({
+    expectedVersion: req.body?.baseVersion ?? req.body?.expectedVersion ?? req.body?.expectedRevision,
+    clientId: req.body?.clientId,
+    requireVersion: true,
+  });
   app.put("/api/assets/:id", standardJson, (req, res) => {
-    const baseVersion = req.body?.baseVersion;
+    const baseVersion = versionOptions(req).expectedVersion;
     const pages = req.body?.pages as AssetPage[] | undefined;
     if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion) || !Array.isArray(pages)) {
       res.status(400).json({ error: "Expected baseVersion (integer) and pages (array)" });
       return;
     }
-    const result = assetStore.saveFromUser(String(req.params.id), baseVersion, pages);
+    const result = assetStore.saveFromUser(String(req.params.id), baseVersion, pages, req.body?.clientId);
     if (!result.ok) {
       if (result.reason === "unknown") {
         res.status(404).json({ error: "Unknown asset" });
@@ -415,14 +434,14 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
         res.status(400).json({ error: result.error ?? "Invalid asset pages" });
         return;
       }
-      res.status(409).json({ error: "conflict", doc: result.doc });
+      res.status(409).json({ error: "conflict", code: "version_conflict", currentVersion: result.doc?.version, doc: result.doc });
       return;
     }
     res.json({ doc: result.doc });
   });
 
   app.post("/api/assets/:id/pages", standardJson, async (req, res) => {
-    const baseVersion = req.body?.baseVersion;
+    const baseVersion = versionOptions(req).expectedVersion;
     const action = req.body?.action;
     const pageIndex = req.body?.pageIndex;
     const toIndex = req.body?.toIndex;
@@ -441,6 +460,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     try {
       const result = await assetStore.mutatePages(String(req.params.id), {
         baseVersion,
+        clientId: req.body?.clientId,
         action: action as PageMutationAction,
         pageIndex,
         toIndex,
@@ -451,7 +471,15 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
           return;
         }
         if (result.reason === "conflict") {
-          res.status(409).json({ ok: false, error: "version_conflict", doc: result.doc });
+          res
+            .status(409)
+            .json({
+              ok: false,
+              error: "version_conflict",
+              code: "version_conflict",
+              currentVersion: result.doc.version,
+              doc: result.doc,
+            });
           return;
         }
         res.status(400).json({ ok: false, error: result.error });
@@ -562,7 +590,8 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
         res.status(400).json({ error: "Expected JSON object body" });
         return;
       }
-      res.json(docStore.save({ ...req.body, id: String(req.params.id) }));
+      const { baseVersion, expectedVersion, expectedRevision, clientId, doc, ...flat } = req.body;
+      res.json(docStore.save({ ...(doc ?? flat), id: String(req.params.id) }, "user", versionOptions(req)));
     } catch (error) {
       if (error instanceof UnknownDocumentError) {
         res.status(404).json({ error: "Unknown document" });
@@ -578,8 +607,9 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     const id = String(req.params.id);
     if (!docStore.get(id)) return undefined;
     const doc = req.body?.doc as PdfDoc | undefined;
-    if (!doc || typeof doc !== "object" || Array.isArray(doc) || !doc.pages?.length) return undefined;
-    return docStore.save({ ...doc, id });
+    if (doc === undefined) return undefined;
+    if (!doc || typeof doc !== "object" || Array.isArray(doc) || !doc.pages?.length) throw new Error("Invalid document.");
+    return docStore.save({ ...doc, id }, "ui-action", versionOptions(req));
   };
   const downloadLink = (req: Request, doc: PdfDoc) => `${publicBaseUrl(req)}/download/${docStore.snapshot(doc)}`;
 
@@ -599,7 +629,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
         const part = await docStore.createFromPages(doc, group, `${doc.title} - Part ${index + 1}`);
         parts.push({ id: part.id, title: part.title, pages: describeIndices(group), pageCount: part.pages.length, downloadUrl: downloadLink(req, part) });
       }
-      res.json({ parts });
+      res.json({ parts, savedVersion: doc.version });
     } catch (error) {
       fail(res, error);
     }
@@ -619,7 +649,13 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
       const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
       if (bytes.length > MAX_PDF_BYTES) throw new Error("PDF is too large (limit 40 MB)");
       if (!Buffer.from(bytes.subarray(0, 1024)).toString("latin1").includes("%PDF-")) throw new Error("That file is not a PDF");
-      res.json(await docStore.appendPdf(doc.id!, bytes));
+      if (!req.body?.doc && !Number.isInteger(versionOptions(req).expectedVersion)) throw new MissingVersionError(doc.version);
+      res.json(
+        await docStore.appendPdf(doc.id!, bytes, {
+          expectedVersion: req.body?.doc ? doc.version : versionOptions(req).expectedVersion,
+          clientId: req.body?.clientId,
+        }),
+      );
     } catch (error) {
       fail(res, error);
     }
@@ -641,6 +677,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
         ? await docStore.createFromPdf(result.bytes, `${fileSlug(doc.title)}-compressed.pdf`, "user", `${doc.title} (compressed)`)
         : doc;
       res.json({
+        savedVersion: doc.version,
         doc: compressed,
         before: result.before,
         after: result.after,
@@ -781,6 +818,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
           : `${doc.title} (extracted)`;
       const extracted = await docStore.createFromPages(doc, indices, title, "user");
       res.json({
+        savedVersion: doc.version,
         doc: extracted,
         downloadUrl: downloadLink(req, extracted),
       });

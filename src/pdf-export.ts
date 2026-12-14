@@ -40,6 +40,10 @@ const REDACT_RASTER_DPI = 150;
 const REDACT_RASTER_TIMEOUT_MS = 15_000;
 
 export type ExportPdfOptions = {
+  /** Preserve page numbering when rendering just one page. */
+  pageContext?: { index: number; total: number };
+  /** Optional output collector; indices are one-based. */
+  rasterizedPages?: number[];
   /** Pre-rendered raster PNG bytes keyed by 0-based page index in `doc.pages`. */
   redactedPagePngs?: Map<number, Uint8Array> | Record<number, Uint8Array>;
   /** When true, flatten pages (using `redactedPagePngs` when provided) and flatten AcroForms. */
@@ -47,8 +51,14 @@ export type ExportPdfOptions = {
 };
 
 /** Whether any page in `doc` contains a whiteout/redaction rectangle. */
+export function requiresRaster(c: Component) {
+  return c.redact === true || (c.role === "whiteout" && !c.coverFor);
+}
+export function rasterizedPages(doc: PdfDoc) {
+  return doc.pages.flatMap((page, i) => (page.components.some(requiresRaster) ? [i + 1] : []));
+}
 export function hasRedactions(doc: PdfDoc): boolean {
-  return doc.pages.some((page) => page.components.some((c) => c.role === "whiteout"));
+  return doc.pages.some((page) => page.components.some(requiresRaster));
 }
 
 function getRedactedPng(
@@ -74,8 +84,8 @@ function fmt(n: number): string {
  * reordered, rotated, cropped, dropped, added blank, or raster-redacted.
  */
 async function rasterizeRedactedPagePng(
-  source: Uint8Array,
-  src: PDFDocument,
+  source: Uint8Array | null | undefined,
+  src: PDFDocument | null,
   doc: PdfDoc,
   page: Page,
   hasSourceAcroForm: boolean,
@@ -94,25 +104,43 @@ async function rasterizeRedactedPagePng(
 
   const tempDoc = await PDFDocument.create();
   let copyFrom = src;
-  if (hasSourceAcroForm) {
+  if (hasSourceAcroForm && source) {
     const formSrc = await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false });
     applyFormEdits(formSrc, doc.formValues, true);
     copyFrom = formSrc;
   }
-  const [copied] = await tempDoc.copyPages(copyFrom, [page.sourceIndex]);
-  if (!copied) {
-    throw new Error(`Failed to copy source page ${page.sourceIndex} for redaction`);
+  const fromSource = copyFrom && page.sourceIndex >= 0;
+  const tempPage = fromSource
+    ? tempDoc.addPage((await tempDoc.copyPages(copyFrom!, [page.sourceIndex]))[0])
+    : tempDoc.addPage([page.width, page.height]);
+  if (!fromSource) {
+    const bg = parseColor(page.background);
+    if (bg) tempPage.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: rgb(bg.r, bg.g, bg.b) });
   }
-  const tempPage = tempDoc.addPage(copied);
   const intrinsic = normalizeRotation(tempPage.getRotation().angle);
-  const total = normalizeRotation(intrinsic + page.rotation);
+  const total = fromSource ? normalizeRotation(intrinsic + page.rotation) : 0;
   tempPage.setRotation(degrees(total));
 
   const box = tempPage.getCropBox();
   const space = new DisplaySpace(total, box.x, box.y, box.x + box.width, box.y + box.height);
   const tempFonts = new FontCache(tempDoc);
   for (const component of page.components) {
-    await drawComponent(tempPage, component, space, tempFonts, tempDoc, page);
+    // Security covers must be opaque, regardless of the UI fill/opacity.
+    if (requiresRaster(component)) {
+      const fill = parseColor(component.background ?? "");
+      drawBox(
+        tempPage,
+        {
+          ...component,
+          type: "rect",
+          opacity: 1,
+          background: fill?.a === 1 ? component.background : "#ffffff",
+          blend: undefined,
+          borderRadius: 0,
+        },
+        space,
+      );
+    } else await drawComponent(tempPage, component, space, tempFonts, tempDoc, page);
   }
   const tempBytes = await tempDoc.save({ useObjectStreams: false });
 
@@ -139,37 +167,24 @@ async function rasterizeRedactedPagePng(
   }
 }
 
-export async function docToPdf(
-  doc: PdfDoc,
-  source?: Uint8Array | null,
-  options?: ExportPdfOptions,
-): Promise<Uint8Array> {
-  const src = source?.length
-    ? await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false })
-    : null;
-  const flattenForms = Boolean(doc.flattenForms || options?.flatten);
+export async function docToPdf(doc: PdfDoc, source?: Uint8Array | null, options?: ExportPdfOptions): Promise<Uint8Array> {
+  const src = source?.length ? await PDFDocument.load(source, { ignoreEncryption: true, updateMetadata: false }) : null;
+  // Never reuse the source document on redacted exports: detached objects
+  // in its original cross-reference table may still contain the old text.
+  const flattenForms = Boolean(doc.flattenForms || options?.flatten || hasRedactions(doc));
   const hasSourceAcroForm = Boolean(src && src.catalog.has(PDFName.of("AcroForm")));
 
   const srcCount = src ? src.getPageCount() : 0;
   const pagePlans = doc.pages.map((page, pageIndex) => {
     const redactedPng = getRedactedPng(options?.redactedPagePngs, pageIndex);
-    const hasWhiteout = page.components.some((c) => c.role === "whiteout");
+    const hasWhiteout = page.components.some(requiresRaster);
     const useRedactedPng = Boolean(redactedPng?.length && (hasWhiteout || options?.flatten));
-    const usesSourcePage = Boolean(
-      !useRedactedPng && src && page.sourceIndex >= 0 && page.sourceIndex < srcCount,
-    );
+    const usesSourcePage = Boolean(!useRedactedPng && src && page.sourceIndex >= 0 && page.sourceIndex < srcCount);
     return { page, pageIndex, hasWhiteout, redactedPng, useRedactedPng, usesSourcePage };
   });
 
   for (const plan of pagePlans) {
-    if (
-      plan.hasWhiteout &&
-      !plan.useRedactedPng &&
-      src &&
-      source?.length &&
-      plan.page.sourceIndex >= 0 &&
-      plan.page.sourceIndex < srcCount
-    ) {
+    if (plan.hasWhiteout && !plan.useRedactedPng) {
       const png = await rasterizeRedactedPagePng(source, src, doc, plan.page, hasSourceAcroForm);
       plan.redactedPng = png;
       plan.useRedactedPng = true;
@@ -177,6 +192,7 @@ export async function docToPdf(
     }
   }
 
+  options?.rasterizedPages?.push(...pagePlans.filter((p) => p.useRedactedPng).map((p) => p.pageIndex + 1));
   const anySourcePageKept = pagePlans.some((p) => p.usesSourcePage);
   const preserveInteractiveForms = Boolean(hasSourceAcroForm && !flattenForms && anySourcePageKept);
 
@@ -329,8 +345,8 @@ export async function docToPdf(
         doc.headerFooter,
         space,
         fonts,
-        pageIndex,
-        doc.pages.length,
+        options?.pageContext?.index ?? pageIndex,
+        options?.pageContext?.total ?? doc.pages.length,
         docTitle,
         visibleBox,
       );
