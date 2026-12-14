@@ -141,7 +141,7 @@ export type PdfDoc = {
   hasSource?: boolean;
   /** Optional diagonal watermark drawn across every page on export. */
   watermark?: WatermarkConfig | null;
-  /** Optional document metadata applied on export. */
+  /** Optional export metadata. Omitted title inherits the document name; empty strings explicitly clear fields. */
   metadata?: PdfMetadata | null;
   /** Optional repeating header/footer and page numbers applied on export. */
   headerFooter?: HeaderFooterConfig | null;

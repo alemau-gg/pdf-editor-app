@@ -43,6 +43,7 @@ function pruneAll() {
   for (const [key, entry] of docs) {
     if (entry.expires < now) {
       docs.delete(key);
+      entry.versions.dispose(entry.value);
       backgrounds.delete(key);
     }
   }
@@ -88,6 +89,7 @@ function put(doc: AssetDoc, background?: Uint8Array): AssetDoc {
       if (totalBytes <= cap) break;
       if (key === doc.id) continue;
       docs.delete(key);
+      entry.versions.dispose(entry.value);
       backgrounds.delete(key);
       totalBytes -= entry.bytes;
     }

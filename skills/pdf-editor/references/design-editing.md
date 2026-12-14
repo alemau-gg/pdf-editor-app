@@ -48,7 +48,7 @@ Use open_asset_editor when the PDF was generated from data or templates and its 
 - Images: attach JPEG or PNG in images and refer to them by 0-based index in set_image or add_block (type image).
 - Links must be http, https or mailto; an empty string removes the link.
 - A block may overlap a page edge but cannot be completely off the page.
-- Also accepted though not in the published schema (to keep it compact): table columnStyles and per-cell fontName, verticalAlignment, lineHeight, characterSpacing, padding, borderColor, borderWidth.
+- For table.headStyles and table.bodyStyles use only alignment, fontSize, fontColor and backgroundColor. bodyStyles also supports alternateBackgroundColor.
 
 ## Safety and verification
 - baseVersion is required unless dryRun is true. version_conflict returns currentVersion: call get_asset, reconcile with what the user changed, retry.

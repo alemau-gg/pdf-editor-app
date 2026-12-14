@@ -19,7 +19,8 @@ import {
   normalizeTouchupInput,
   normalizeUndoInput,
 } from "./edit-contract.ts";
-import { OP_EXAMPLES } from "./model-guides.ts";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { DESIGN_GUIDE_MD, TOUCHUP_GUIDE_MD, OP_EXAMPLES } from "./model-guides.ts";
 
 const server = createServer();
 const client = new Client({ name: "edit-contract-test", version: "1" });
@@ -110,6 +111,27 @@ test("published op enums match the internal schemas and unpublished fields are d
         assert.ok(props.has(key) || unpublished[mode]!.has(id), `${mode} ${id} is neither published nor listed as unpublished`);
       }
     }
+  }
+});
+
+test("guide requests and every operation validate against tools/list and runtime schemas", () => {
+  for (const [toolName, guide, examples, normalize, schema] of [
+    ["apply_asset_edits", DESIGN_GUIDE_MD, OP_EXAMPLES.design, normalizeDesignInput, assetOpSchema],
+    ["apply_pdf_edits", TOUCHUP_GUIDE_MD, OP_EXAMPLES.touchup, normalizeTouchupInput, pdfEditOpSchema],
+  ] as const) {
+    const published = tools.find(t => t.name === toolName)!.inputSchema;
+    const validate = new AjvJsonSchemaValidator().getValidator(published);
+    const requests = [{ docId: "x", baseVersion: 1, ops: examples }];
+    for (const [, lang, body] of guide.matchAll(/```(jsonl?)\n([\s\S]+?)\n```/g))
+      requests.push(lang === "json" ? JSON.parse(body) : { docId: "x", baseVersion: 1, ops: body.split("\n").map(line => JSON.parse(line)) });
+    for (const input of requests) {
+      const check = validate(input);
+      assert.ok(check.valid, check.errorMessage);
+      const normalized = normalize(input);
+      assert.ok("request" in normalized, JSON.stringify(normalized));
+      for (const op of normalized.request.ops) schema.parse(op);
+    }
+    assert.equal(validate({ docId: "x", ops: [{ ...examples[0], unknownField: true }] }).valid, false);
   }
 });
 

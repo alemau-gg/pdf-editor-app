@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { assembleFile, type FileChunk } from "./hydration.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import assert from "node:assert/strict";
@@ -20,6 +22,7 @@ import {
 } from "./model-context.ts";
 import { docStore } from "./store.ts";
 import {
+  EditingQueue,
   MAX_CONFLICT_RETRIES,
   SYNC_COPY,
   mergeAssetDocsThreeWay,
@@ -621,7 +624,12 @@ test("App-only load_asset/load_doc/load_doc_file, PUBLIC_URL connectDomains, and
   try {
     const editorRes = await fetch(`${baseUrl}/editor`);
     assert.equal(editorRes.status, 200);
-    await editorRes.text();
+    const html = await editorRes.text();
+    const built = await fs.readFile(path.join(rootDir, "dist/mcp-app.html"), "utf8");
+    const inline = built.match(/<script>([^<]+)<\/script>/)?.[1];
+    assert.ok(inline && html.includes(`<script>${inline}</script>`));
+    const hash = createHash("sha256").update(inline).digest("base64");
+    assert.ok(editorRes.headers.get("content-security-policy")?.includes(`'sha256-${hash}'`));
     const editorCsp = editorRes.headers.get("content-security-policy") ?? "";
     assert.match(editorCsp, /script-src 'self'/);
     assert.match(editorCsp, /'sha256-/);
@@ -711,6 +719,10 @@ test("User-facing status copy contains no forbidden technical jargon", async () 
     assert.doesNotMatch(value, FORBIDDEN_RE, `SYNC_COPY.${key} contains technical jargon: "${value}"`);
   }
 
+  const picker = await fs.readFile(path.join(rootDir, "src/color-picker.ts"), "utf8");
+  assert.match(picker, /hexInput.setAttribute\("aria-label", "Color"\)/);
+  const designer = await fs.readFile(path.join(rootDir, "src/asset-editor.ts"), "utf8");
+  assert.doesNotMatch(designer, /body\.error|setStatus\([^\n]*error\.message|(?:textContent = |showErr\()check(?:ed)?\.message/);
   const files = ["src/sync-merge.ts", "src/mcp-app.ts", "src/asset-editor.ts", "src/editor.ts"];
   const literalCallRe = /(?:setStatus\(\s*|editor\.status\s*=\s*|this\.status\s*=\s*)(["'`])([^"'`\n]+)\1/g;
 
@@ -721,5 +733,100 @@ test("User-facing status copy contains no forbidden technical jargon", async () 
       const literal = match[2]!;
       assert.doesNotMatch(literal, FORBIDDEN_RE, `${rel} status literal contains technical jargon: "${literal}"`);
     }
+  }
+});
+
+test("Touch-Up serializes pending remote merges behind saves and resumes after typing or dragging", async () => {
+  let busy = false;
+  const queue = new EditingQueue(() => busy);
+  const versions = [5];
+  let finishSave!: () => void;
+  const saving = new Promise<void>(resolve => { finishSave = resolve; });
+  const first = queue.run(async () => {
+    await saving;
+    versions.push(6);
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  busy = true;
+  const remote = queue.run(async () => { versions.push(7); });
+  finishSave();
+  await first;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(versions, [5, 6]);
+  busy = false;
+  queue.idle();
+  await remote;
+  assert.deepEqual(versions, [5, 6, 7]);
+  const app = await fs.readFile(path.join(rootDir, "src/mcp-app.ts"), "utf8");
+  assert.match(app.slice(app.indexOf("app.ontoolresult")), /queueRemoteTouchup\(doc.id, doc.version, doc\)/);
+  assert.doesNotMatch(app, /saved\?\.version \?\? doc.version \+ 1/);
+});
+
+test("app-only hydration caps large files and reassembles source and background chunks without mixing versions", async () => {
+  const server = createServer("");
+  const client = new Client({ name: "hydration-chunks", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  try {
+    const cap = 4 * 1024 * 1024;
+    const bytes = new Uint8Array(cap + 11);
+    bytes.set(await samplePdfBytes("Large"));
+    bytes[cap + 10] = 7;
+    const doc = await docStore.createFromPdf(bytes, "large.pdf", "user");
+    const asset = (await assetStore.createFromPdf(new Uint8Array(await fs.readFile(fixturePath)), "design.pdf")).doc!;
+    for (const [name, docId, length, original] of [
+      ["load_doc_file", doc.id!, undefined, bytes],
+      ["load_asset", asset.id, 257, assetStore.getBackground(asset.id)!],
+    ] as const) {
+      const load = async (offset: number) => {
+        const r = await client.callTool({ name, arguments: { docId, offset, length } });
+        assert.ok(!r.isError);
+        const part = r.structuredContent as FileChunk & { doc?: AssetDoc };
+        assert.equal(part.offset, offset);
+        if (offset) assert.equal(part.doc, undefined);
+        return part;
+      };
+      const first = await load(0);
+      assert.equal(first.length, length ?? cap);
+      assert.equal(first.hasMore, true);
+      assert.deepEqual(await assembleFile(first, load), Uint8Array.from(original));
+      await assert.rejects(assembleFile(first, async n => ({ ...await load(n), version: 99 })), /changed/);
+    }
+    const bad = await client.callTool({ name: "load_doc_file", arguments: { docId: doc.id, offset: -1 } });
+    assert.equal(bad.isError, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("both SSE routes share the stream cap and send gone on eviction or expiry", { timeout: 20000 }, async () => {
+  const prevCap = process.env.DOC_STORE_MAX_BYTES;
+  const app = createApp().listen(0, "127.0.0.1");
+  await new Promise<void>(resolve => app.once("listening", resolve));
+  const now = Date.now;
+  try {
+    const prefix = `http://127.0.0.1:${(app.address() as AddressInfo).port}/api`;
+    const doc = docStore.createBlank();
+    const asset = (await assetStore.createFromPdf(new Uint8Array(await fs.readFile(fixturePath)), "design.pdf")).doc!;
+    const urls = [`${prefix}/docs/${doc.id}/events`, `${prefix}/assets/${asset.id}/events`];
+    const streams = await Promise.all(Array.from({length: 20}, (_, i) => fetch(urls[i % 2])));
+    assert.equal(activeSseStreamCount(), 20);
+    for (const url of urls) assert.equal((await fetch(url)).status, 429);
+    process.env.DOC_STORE_MAX_BYTES = "1";
+    docStore.createBlank("Evict");
+    assert.equal(activeSseStreamCount(), 10);
+    Date.now = () => now() + 8 * 86400000;
+    assert.equal(assetStore.get(asset.id), undefined);
+    Date.now = now;
+    assert.equal(activeSseStreamCount(), 0);
+    for (const s of streams) assert.match(await s.text(), /event: gone\ndata: .*"gone":true/);
+  } finally {
+    Date.now = now;
+    if (prevCap === undefined) delete process.env.DOC_STORE_MAX_BYTES;
+    else process.env.DOC_STORE_MAX_BYTES = prevCap;
+    closeAllSseStreams();
+    app.close();
   }
 });

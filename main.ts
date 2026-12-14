@@ -106,6 +106,7 @@ const EDITOR_CSP =
 const API_CSP = "default-src 'none'; frame-ancestors 'none'";
 const SSE_KEEPALIVE_MS = 25_000;
 
+const streamsByIp = new Map<string, number>();
 const activeSseClosers = new Set<() => void>();
 
 export function closeAllSseStreams(): void {
@@ -129,6 +130,13 @@ function openVersionSse(
   initial: VersionEvent,
   subscribe: (fn: (event: VersionEvent) => void) => () => void,
 ) {
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const count = streamsByIp.get(ip) ?? 0;
+  if (count >= 20 || activeSseClosers.size >= 200) {
+    res.status(429).json({ error: "Too many open editors. Close one and try again." });
+    return;
+  }
+  streamsByIp.set(ip, count + 1);
   res.status(200);
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -144,6 +152,9 @@ function openVersionSse(
     if (closed) return;
     closed = true;
     activeSseClosers.delete(close);
+    const remaining = (streamsByIp.get(ip) ?? 1) - 1;
+    if (remaining) streamsByIp.set(ip, remaining);
+    else streamsByIp.delete(ip);
     if (heartbeat) clearInterval(heartbeat);
     heartbeat = undefined;
     try {
@@ -174,7 +185,9 @@ function openVersionSse(
   unsubscribe = subscribe((event) => {
     if (closed || res.writableEnded) return;
     try {
+      if (event.gone) res.write("event: gone\n");
       res.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (event.gone) close();
     } catch {
       close();
     }
@@ -1067,7 +1080,7 @@ export function createApp(options?: { requireEditorHtml?: boolean }): express.Ex
     pruneSnapshotOptions();
     const cachedOptions = snapshotOptions.get(snapshotId)?.options;
     try {
-      const bytes = await docToPdf(snapshot.doc, snapshot.source, cachedOptions);
+      const bytes = "pdfBytes" in snapshot ? snapshot.pdfBytes : await docToPdf(snapshot.doc, snapshot.source, cachedOptions);
       res.setHeader("Content-Disposition", `attachment; filename="${fileSlug(snapshot.doc.title)}.pdf"`);
       res.type("application/pdf").send(Buffer.from(bytes));
     } catch (error) {

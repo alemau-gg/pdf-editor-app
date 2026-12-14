@@ -1,6 +1,7 @@
 import { z } from "zod/v4";
 import type { DecodedOpImage } from "./asset/ops.ts";
 import { validateLinkUrl } from "./asset/validate.ts";
+import { checkRewriteGlyphs } from "./pdf-export.ts";
 import { findTextMatches } from "./pdf-text-search.ts";
 import { uid, type CropBox, type Page, type Point } from "./types.ts";
 import {
@@ -37,6 +38,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
     op: z.literal("rewrite_text"),
     ...anchor,
     text: z.string(),
+    fontFamily: z.string().optional(),
     fontSize: z.number().positive().optional(),
     redact: z.boolean().optional(),
   }),
@@ -308,6 +310,13 @@ export async function applyTouchupOps(
             occurrence: op.occurrence ?? (op.all ? undefined : 1),
           });
           if (!matches.length) throw new Error("No match. Check read_pdf for exact text or use ocr_pdf on scans.");
+          let fontFamily = TOUCHUP_DEFAULT_FONT_FAMILY;
+          if (op.op === "rewrite_text") {
+            const family = normalizeTouchUpFontFamily(op.fontFamily ?? fontFamily);
+            if (!family) throw new Error("Choose Helvetica or a bundled fontFamily such as NotoSans.");
+            fontFamily = family;
+            checkRewriteGlyphs(op.text, family);
+          }
           const ids: string[] = [];
           for (const m of matches) {
             if (op.op === "rewrite_text" || op.op === "redact_text") {
@@ -325,6 +334,7 @@ export async function applyTouchupOps(
                   width: Math.max(m.w + 6, 24),
                   height: Math.max(m.h, m.fontSize * 1.25),
                   text: op.text,
+                  fontFamily,
                   fontSize: op.fontSize ?? m.fontSize,
                   color: op.color ?? "#111111",
                   replaces: m.text,
@@ -407,7 +417,7 @@ export async function applyTouchupOps(
         }
         case "set_metadata": {
           if (!op.metadata) {
-            nextDoc.metadata = null;
+            nextDoc.metadata = { title: "", author: "", subject: "", keywords: "" };
           } else {
             const md: PdfMetadata = {
               ...(nextDoc.metadata ?? {}),

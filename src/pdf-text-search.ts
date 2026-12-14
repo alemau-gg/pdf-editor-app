@@ -65,10 +65,16 @@ async function linesFor(pdf: PDFDocumentProxy, ref: Page | number, precise = fal
   const number = typeof ref === "number" ? ref : ref.sourceIndex + 1;
   if (number < 1) return [];
   const page = await pdf.getPage(number);
+  // PDF.js multiplies the viewport by UserUnit; pdf-lib stores unscaled CropBox coordinates.
+  if (!Number.isFinite(page.userUnit) || page.userUnit <= 0) throw new Error("Invalid PDF page scale.");
   const viewport = page.getViewport({
-    scale: 1,
+    scale: 1 / page.userUnit,
     rotation: (page.rotate + (typeof ref === "number" ? 0 : ref.rotation)) % 360,
   });
+  if (![viewport.width, viewport.height].every((n) => Number.isFinite(n) && n > 0) ||
+      (typeof ref !== "number" && !(Math.abs(viewport.width - ref.width) < 0.01 && Math.abs(viewport.height - ref.height) < 0.01))) {
+    throw new Error("Cannot safely map text onto this page. Check its size and rotation before editing.");
+  }
   const crop = typeof ref === "number" ? null : ref.cropBox;
   const content = await page.getTextContent();
   const advance = precise ? await advances(page) : undefined;
@@ -99,7 +105,10 @@ async function linesFor(pdf: PDFDocumentProxy, ref: Page | number, precise = fal
         ys = pts.map((p) => p[1]);
       const x = Math.min(...xs),
         y = Math.min(...ys);
-      return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+      const w = Math.max(...xs) - x, h = Math.max(...ys) - y;
+      if (precise && (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0))
+        throw new Error("Cannot safely locate text on this page. Check the page before editing.");
+      return { x, y, w, h };
     };
     const rect = box(0, item.str.length);
     if (

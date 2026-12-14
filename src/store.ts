@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 export { VersionConflictError, MissingVersionError } from "./versions.ts";
 import { Versions, type RollbackOptions, type VersionEvent, checkVersion, clientId } from "./versions.ts";
 import { randomBytes, randomUUID } from "node:crypto";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, PDFName, PDFNumber } from "pdf-lib";
 import { validateImageDataUrl, validateLinkUrl } from "./asset/validate.ts";
 import { extractPages, mergePdfs, pdfPageCount } from "./pdf-pages.ts";
 import type { DocSource, Page, PdfDoc } from "./types.ts";
@@ -46,7 +46,8 @@ type Entry<T> = { value: T; expires: number; bytes: number };
 
 const docs = new Map<string, Entry<PdfDoc> & { versions: Versions<PdfDoc> }>();
 const sources = new Map<string, Entry<Uint8Array>>();
-const snapshots = new Map<string, Entry<{ doc: PdfDoc; source: Uint8Array | null }>>();
+type Snapshot = { doc: PdfDoc; source: Uint8Array | null } | { doc: { title: string }; pdfBytes: Uint8Array };
+const snapshots = new Map<string, Entry<Snapshot>>();
 
 function readPositiveIntEnv(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -80,6 +81,7 @@ function pruneExpired() {
   for (const [key, entry] of docs) {
     if (entry.expires < now) {
       docs.delete(key);
+      entry.versions.dispose(entry.value);
       sources.delete(key);
     }
   }
@@ -387,6 +389,7 @@ function put(doc: PdfDoc, nextSource?: Uint8Array | null): PdfDoc {
       if (totalBytes <= cap) break;
       if (key === doc.id) continue;
       docs.delete(key);
+      entry.versions.dispose(entry.value);
       sources.delete(key);
       totalBytes -= entry.bytes;
     }
@@ -400,6 +403,9 @@ function put(doc: PdfDoc, nextSource?: Uint8Array | null): PdfDoc {
 export async function pagesFromPdf(bytes: Uint8Array): Promise<Page[]> {
   const pdf = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
   return pdf.getPages().map((page, index) => {
+    const unit = page.node.lookup(PDFName.of("UserUnit"));
+    if (unit && (!(unit instanceof PDFNumber) || !Number.isFinite(unit.asNumber()) || unit.asNumber() <= 0))
+      throw new Error("Cannot safely map this page: invalid PDF page scale.");
     const box = page.getCropBox();
     const rotation = (((Math.round(page.getRotation().angle / 90) * 90) % 360) + 360) % 360;
     const swap = rotation === 90 || rotation === 270;
@@ -544,11 +550,16 @@ export const docStore = {
   snapshot(doc: PdfDoc): string {
     validatePdfDoc(doc);
     pruneExpired();
-    const id = randomUUID();
     const source = this.getSource(doc.id) ?? null;
     const cloned = structuredClone(doc);
-    const bytes = estimateDocBytes(cloned, source);
-    snapshots.set(id, { value: { doc: cloned, source }, expires: Date.now() + SNAPSHOT_TTL_MS, bytes });
+    return this.storeSnapshot({ doc: cloned, source });
+  },
+
+  storeSnapshot(value: Snapshot): string {
+    const bytes = "pdfBytes" in value ? value.pdfBytes.byteLength : estimateDocBytes(value.doc, value.source);
+    pruneExpired();
+    const id = randomUUID();
+    snapshots.set(id, { value, expires: Date.now() + SNAPSHOT_TTL_MS, bytes });
 
     const maxCount = maxSnapshotCount();
     const maxBytes = maxSnapshotStoreBytes();
@@ -568,7 +579,7 @@ export const docStore = {
     return id;
   },
 
-  readSnapshot(id: string): { doc: PdfDoc; source: Uint8Array | null } | undefined {
+  readSnapshot(id: string): Snapshot | undefined {
     pruneExpired();
     return snapshots.get(id)?.value;
   },

@@ -9,6 +9,7 @@ import { z } from "zod/v4";
 import { diagnoseAssetPage, diagnoseTouchupPage } from "./asset/diagnostics.ts";
 import { exportAssetPdf } from "./asset/pdf-export.ts";
 import type { AssetDoc } from "./asset/types.ts";
+import { blockBounds, componentBounds } from "./rendered-bounds.ts";
 import { docToPdf } from "./pdf-export.ts";
 import type { PdfDoc } from "./types.ts";
 
@@ -134,9 +135,10 @@ export async function snapshotPdf(doc: PdfDoc | AssetDoc, source: Uint8Array | u
       p = doc.pages[i];
     if (!p) throw new Error(`Page ${o.page} outside the document.`);
     const design = "blocks" in p;
+    const box = (id: string, b: ReturnType<typeof blockBounds>) => ({ id, x: b.x, y: b.y, w: b.width, h: b.height });
     const boxes = design
-      ? p.blocks.map((b) => ({ id: b.name, ...b.position, w: b.width, h: b.height }))
-      : p.components.map((c) => ({ id: c.id, x: c.x, y: c.y, w: c.width, h: c.height }));
+      ? p.blocks.map((b) => box(b.name, blockBounds(b)))
+      : p.components.map((c) => box(c.id, componentBounds(c)));
     const diagnostics = design ? diagnoseAssetPage(p, o.page) : diagnoseTouchupPage(p, o.page);
     const crop = !design ? p.cropBox : null;
     const visible = { x: crop?.x ?? 0, y: crop?.y ?? 0, w: crop?.width ?? p.width, h: crop?.height ?? p.height };

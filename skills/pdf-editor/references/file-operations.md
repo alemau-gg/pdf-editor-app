@@ -15,7 +15,7 @@ All file tools accept the attached PDF in `file` or an earlier docId (Design or 
 - Fill them with apply_pdf_edits set_form_values; set_flatten_forms {flatten:true} makes the values permanent.
 
 ## Sharing safely
-- Redact sensitive text with redact_text (real redaction), add set_metadata to clear author or title, add a watermark if needed, then export_pdf and check rasterizedPages and a snapshot_pdf of every affected page.
+- Redact sensitive text with redact_text (real redaction), use set_metadata with clear: true to remove document details, add a watermark if needed, then export_pdf and check rasterizedPages and a snapshot_pdf of every affected page.
 - For Design assets, export_asset {clean:true} omits the embedded editable source so the file is smaller and shareable.
 
 ## Export and previews

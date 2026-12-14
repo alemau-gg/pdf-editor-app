@@ -908,6 +908,7 @@ function applySingleOp(
   allowPageOps: boolean,
 ): OpResult {
   const fail = (message: string): OpResult => ({ index, op: op.op, ok: false, message });
+  let placeText: ((size: TextBlock) => { x: number; y: number }) | undefined;
   if ((op.op === "move" || op.op === "add_block") && op.place) {
     const { relativeTo, position, gapMm: gap = 2, align } = op.place;
     const anchor = findBlock(pages, relativeTo);
@@ -918,15 +919,17 @@ function applySingleOp(
     )
       return fail("Placement needs a different anchor on the same page.");
     const ref = anchor.block;
-    const size = op.op === "move" ? target!.block : op;
     const ratio = align === "center" ? 0.5 : ["end", "right", "bottom"].includes(align ?? "") ? 1 : 0;
-    const x =
-      ref.position.x +
-      (position === "left_of" ? -size.width - gap : position === "right_of" ? ref.width + gap : (ref.width - size.width) * ratio);
-    const y =
-      ref.position.y +
-      (position === "above" ? -size.height - gap : position === "below" ? ref.height + gap : (ref.height - size.height) * ratio);
-    op = { ...op, x, y };
+    const place = (size: { width: number; height: number }) => ({
+      x: ref.position.x +
+        (position === "left_of" ? -size.width - gap : position === "right_of" ? ref.width + gap : (ref.width - size.width) * ratio),
+      y: ref.position.y +
+        (position === "above" ? -size.height - gap : position === "below" ? ref.height + gap : (ref.height - size.height) * ratio),
+    });
+    if (op.op === "add_block" && op.type === "text") {
+      placeText = place;
+      op = { ...op, x: 0, y: 0 }; // apply placement after fitting
+    } else op = { ...op, ...place(op.op === "move" ? target!.block : op) };
   }
   switch (op.op) {
     case "invalid":
@@ -1207,7 +1210,7 @@ function applySingleOp(
       if (!isFiniteNum(op.width) || op.width <= 0 || !isFiniteNum(op.height) || op.height <= 0) {
         return { index, op: op.op, block: op.name, ok: false, message: "width and height must be > 0 mm." };
       }
-      if (!overlapsPage(op.x, op.y, op.width, op.height, page)) {
+      if (op.type !== "text" && !overlapsPage(op.x, op.y, op.width, op.height, page)) {
         return {
           index,
           op: op.op,
@@ -1265,7 +1268,11 @@ function applySingleOp(
           ...(stylePatch.backgroundColor !== undefined ? { backgroundColor: stylePatch.backgroundColor } : {}),
           ...linkProp,
         };
+        if (stylePatch.rotate !== undefined) block.rotate = stylePatch.rotate;
         fitText(block, op.autoFit);
+        if (placeText) block.position = placeText(block);
+        if (!overlapsPage(block.position.x, block.position.y, block.width, block.height, page))
+          return fail(`Block is completely outside page ${op.page}. Move it closer to the page.`);
         page.blocks.push(block);
         return { index, op: op.op, block: name, ok: true };
       }

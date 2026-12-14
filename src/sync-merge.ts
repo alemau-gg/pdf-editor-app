@@ -898,3 +898,31 @@ export async function runWithConflictRetry<TDoc>(
   }
   return { ok: false, exhausted: true, lastRemoteDoc: lastRemote!, retries: maxRetries };
 }
+
+/** One writer for saves, conflicts, tool results and version notifications.
+ * Entering a job (or resuming a network read) must not finish an inline edit. */
+export class EditingQueue {
+  private tail = Promise.resolve();
+  private resume?: () => void;
+  constructor(private busy: () => boolean) {}
+
+  idle() {
+    if (!this.busy()) {
+      this.resume?.();
+      this.resume = undefined;
+    }
+  }
+
+  async waitUntilIdle() {
+    while (this.busy()) await new Promise<void>((resolve) => { this.resume = resolve; });
+  }
+
+  run(job: () => Promise<void>) {
+    const next = this.tail.then(async () => {
+      await this.waitUntilIdle();
+      await job();
+    });
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}

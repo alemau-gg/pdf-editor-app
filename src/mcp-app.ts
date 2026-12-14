@@ -1,3 +1,4 @@
+import { assembleFile, type FileChunk } from "./hydration.ts";
 import { App } from "@modelcontextprotocol/ext-apps";
 import type { AssetEditor } from "./asset-editor.ts";
 import type { AssetDoc } from "./asset/types.ts";
@@ -14,6 +15,7 @@ import {
 } from "./model-context.ts";
 import type { PdfFormFieldInfo } from "./pdf-forms.ts";
 import {
+  EditingQueue,
   MAX_CONFLICT_RETRIES,
   mergePdfDocsThreeWay,
   pdfDocsEditableEqual,
@@ -46,15 +48,6 @@ if (standalone) (window as unknown as { __editor?: PdfEditor }).__editor = edito
 const TOUCHUP_POLL_CONNECTED_MS = 5000;
 const TOUCHUP_POLL_DISCONNECTED_MS = 1500;
 const TOUCHUP_RETRY_DELAY_MS = 3000;
-
-function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
 
 /**
  * Three hosted surfaces (MCP Apps display modes) plus the standalone page:
@@ -249,7 +242,7 @@ applyTheme();
 
 function setStatus(text: string) {
   editor.status = text;
-  editor.render();
+  if (!editor.isBusyEditing()) editor.render();
 }
 
 // ---- Model context guard & sender (both modes, < 4 KB, base64-free) ----
@@ -280,16 +273,16 @@ async function loadAssetViaTool(
 ): Promise<{ doc: AssetDoc; background?: Uint8Array<ArrayBuffer> } | null> {
   if (standalone) return null;
   try {
-    const result = await app.callServerTool({
-      name: "load_asset",
-      arguments: { docId, includeBackground },
-    });
-    if (result.isError) return null;
-    const structured = result.structuredContent as { doc?: AssetDoc; backgroundBase64?: string } | undefined;
-    if (!structured?.doc) return null;
+    const load = async (offset: number) => {
+      const result = await app.callServerTool({ name: "load_asset", arguments: { docId, includeBackground, offset } });
+      if (result.isError) throw new Error(SYNC_COPY.couldNotOpen);
+      return result.structuredContent as FileChunk & { doc?: AssetDoc };
+    };
+    const first = await load(0);
+    if (!first.doc) return null;
     return {
-      doc: structured.doc,
-      ...(structured.backgroundBase64 ? { background: base64ToBytes(structured.backgroundBase64) } : {}),
+      doc: first.doc,
+      ...(first.backgroundBase64 ? { background: await assembleFile(first, load) } : {}),
     };
   } catch {
     return null;
@@ -308,11 +301,12 @@ async function loadDocViaTool(docId: string): Promise<PdfDoc | null> {
 async function loadDocFileViaTool(docId: string): Promise<Uint8Array<ArrayBuffer> | null> {
   if (standalone) return null;
   try {
-    const result = await app.callServerTool({ name: "load_doc_file", arguments: { docId } });
-    if (result.isError) return null;
-    const structured = result.structuredContent as { base64?: string } | undefined;
-    if (!structured?.base64) return null;
-    return base64ToBytes(structured.base64);
+    const load = async (offset: number) => {
+      const result = await app.callServerTool({ name: "load_doc_file", arguments: { docId, offset } });
+      if (result.isError) throw new Error(SYNC_COPY.couldNotOpen);
+      return result.structuredContent as FileChunk;
+    };
+    return await assembleFile(await load(0), load);
   } catch {
     return null;
   }
@@ -417,7 +411,7 @@ async function checkScannedBanner(doc: PdfDoc) {
       languages: string[];
       scannedPages: number[];
     };
-    if (editor.getDoc().id !== doc.id) return;
+    if (editor.doc.id !== doc.id) return;
     if (!data.available || !data.scannedPages?.length || dismissedOcrDocs.has(doc.id)) return;
     const banner = document.getElementById("ocr-banner");
     const bannerText = document.getElementById("ocr-banner-text");
@@ -441,7 +435,8 @@ async function checkScannedBanner(doc: PdfDoc) {
 let lastSyncedDoc: PdfDoc | null = null;
 let touchupDirty = false;
 let touchupSyncError: string | null = null;
-let touchupSaveQueue: Promise<void> = Promise.resolve();
+const touchupSaveQueue = new EditingQueue(() => editor.isBusyEditing());
+editor.onEditingFinished = () => touchupSaveQueue.idle();
 let touchupEventSource: EventSource | undefined;
 let touchupPoll: number | undefined;
 let touchupChecking = false;
@@ -454,6 +449,7 @@ function scheduleTouchupPoll(intervalMs: number) {
 }
 
 function disconnectTouchupSync() {
+  pendingRemote = undefined;
   if (touchupEventSource) {
     touchupEventSource.close();
     touchupEventSource = undefined;
@@ -491,11 +487,17 @@ function connectTouchupSync(docId: string) {
         const data = JSON.parse(String(event.data)) as { version?: number; clientId?: string };
         if (typeof data.version !== "number" || data.version <= editor.doc.version) return;
         if (data.clientId && data.clientId === clientId) return;
-        void handleRemoteTouchupVersion(docId, data.version);
+        void queueRemoteTouchup(docId, data.version).catch(() => undefined);
       } catch {
         // ignore malformed event frames
       }
     };
+    es.addEventListener("gone", () => {
+      if (touchupEventSource !== es) return;
+      disconnectTouchupSync();
+      touchupSyncError = SYNC_COPY.documentGone;
+      setStatus(SYNC_COPY.documentGone);
+    });
     es.onerror = () => {
       if (touchupEventSource !== es || surface !== "touchup" || editor.doc.id !== docId) return;
       if (touchupSseConnected) touchupSseDisconnected = true;
@@ -525,33 +527,34 @@ async function applyRemoteTouchupDoc(remoteDoc: PdfDoc) {
   if (remoteDoc.hasSource && (!editor.getSource() || merged.pageStructureChanged)) {
     const bytes = await loadTouchupSourceBytes(remoteDoc);
     if (bytes && surface === "touchup" && editor.doc.id === remoteDoc.id) {
-      await editor.setSource(bytes);
+      await editor.setSource(bytes, () => touchupSaveQueue.waitUntilIdle());
     }
   }
   shareChanges();
   return merged;
 }
 
-async function handleRemoteTouchupVersion(docId: string, remoteVersion: number) {
-  if (surface !== "touchup" || editor.doc.id !== docId || remoteVersion <= editor.doc.version || touchupChecking) return;
-  if (document.hidden || editor.isBusyEditing()) return;
-  touchupChecking = true;
-  try {
-    if (touchupDirty) {
-      await flushTouchupSave();
-      return;
-    }
-    const remoteDoc = await fetchLatestTouchupDoc(docId);
-    if (!remoteDoc || surface !== "touchup" || editor.doc.id !== docId || editor.isBusyEditing() || remoteDoc.version <= editor.doc.version) {
-      return;
-    }
-    const merged = await applyRemoteTouchupDoc(remoteDoc);
-    if (merged.hadLocalChanges) {
-      scheduleTouchupAutosave(200);
-    }
-  } finally {
-    touchupChecking = false;
+// Keep only the newest notification while the user is typing or dragging.
+let pendingRemote: { docId: string; version: number; doc?: PdfDoc } | undefined;
+async function queueRemoteTouchup(docId: string, version: number, doc?: PdfDoc) {
+  if (surface !== "touchup" || editor.doc.id !== docId || version <= editor.doc.version) return;
+  if (pendingRemote?.docId === docId) {
+    if (version > pendingRemote.version || (version === pendingRemote.version && doc))
+      pendingRemote = { docId, version, doc };
+    return;
   }
+  pendingRemote = { docId, version, doc };
+  return touchupSaveQueue.run(async () => {
+    if (pendingRemote?.docId !== docId) return;
+    const notification = pendingRemote;
+    pendingRemote = undefined;
+    if (editor.doc.id !== docId || notification.version <= editor.doc.version) return;
+    const remote = notification.doc ?? (await fetchLatestTouchupDoc(docId));
+    await touchupSaveQueue.waitUntilIdle();
+    if (!remote || surface !== "touchup" || editor.doc.id !== docId || remote.version <= editor.doc.version) return;
+    const merged = await applyRemoteTouchupDoc(remote);
+    if (merged.hadLocalChanges) scheduleTouchupAutosave(200);
+  });
 }
 
 async function checkTouchupVersion() {
@@ -561,10 +564,7 @@ async function checkTouchupVersion() {
   try {
     if (!serverBase) {
       const remoteDoc = await loadDocViaTool(docId);
-      if (remoteDoc && surface === "touchup" && editor.doc.id === docId && !editor.isBusyEditing() && remoteDoc.version > editor.doc.version) {
-        const merged = await applyRemoteTouchupDoc(remoteDoc);
-        if (merged.hadLocalChanges) scheduleTouchupAutosave(200);
-      }
+      if (remoteDoc) await queueRemoteTouchup(docId, remoteDoc.version, remoteDoc);
       return;
     }
     const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(docId)}/version`, { cache: "no-store" });
@@ -577,18 +577,8 @@ async function checkTouchupVersion() {
     }
     if (!response.ok) return;
     const { version, lastEditedClientId } = (await response.json()) as { version: number; lastEditedClientId?: string };
-    if (version <= editor.doc.version) return;
-    if (lastEditedClientId && lastEditedClientId === clientId && version <= editor.doc.version) return;
-    if (touchupDirty) {
-      await flushTouchupSave();
-      return;
-    }
-    const remoteDoc = await fetchLatestTouchupDoc(docId);
-    if (!remoteDoc || surface !== "touchup" || editor.doc.id !== docId || editor.isBusyEditing() || remoteDoc.version <= editor.doc.version) {
-      return;
-    }
-    const merged = await applyRemoteTouchupDoc(remoteDoc);
-    if (merged.hadLocalChanges) scheduleTouchupAutosave(200);
+    if (lastEditedClientId === clientId || version <= editor.doc.version) return;
+    await queueRemoteTouchup(docId, version);
   } catch {
     /* offline or restarting: next tick retries */
   } finally {
@@ -727,14 +717,9 @@ async function attemptSaveTouchupDoc(doc: PdfDoc): Promise<SaveAttemptResult<Pdf
     }
     throw new Error(SYNC_COPY.couldNotSave);
   }
-  const saved = result.structuredContent as { docId?: string; version?: number } | undefined;
-  const savedDoc: PdfDoc = {
-    ...doc,
-    id: saved?.docId ?? doc.id,
-    version: saved?.version ?? doc.version + 1,
-    updatedAt: new Date().toISOString(),
-  };
-  return { kind: "saved", doc: savedDoc };
+  const saved = result.structuredContent as { doc?: PdfDoc; version?: number } | undefined;
+  if (!saved?.doc || saved.version !== saved.doc.version) throw new Error(SYNC_COPY.couldNotSave);
+  return { kind: "saved", doc: saved.doc };
 }
 
 async function runTouchupSave(explicit: boolean): Promise<void> {
@@ -748,7 +733,7 @@ async function runTouchupSave(explicit: boolean): Promise<void> {
     contextGuard.activate("touchup", created.id!);
     connectTouchupSync(created.id!);
   }
-  if (!explicit && lastSyncedDoc && pdfDocsEditableEqual(editor.getDoc(), lastSyncedDoc)) {
+  if (!explicit && lastSyncedDoc && pdfDocsEditableEqual(editor.doc, lastSyncedDoc)) {
     touchupDirty = false;
     return;
   }
@@ -759,10 +744,14 @@ async function runTouchupSave(explicit: boolean): Promise<void> {
 
   const outcome = await runWithConflictRetry<PdfDoc>(
     async () => {
+      await touchupSaveQueue.waitUntilIdle();
       const current = editor.getDoc();
       return await attemptSaveTouchupDoc(current);
     },
     async (remoteDoc) => {
+      await touchupSaveQueue.waitUntilIdle();
+      if (surface !== "touchup" || editor.doc.id !== remoteDoc.id || remoteDoc.version <= editor.doc.version)
+        throw new Error(SYNC_COPY.couldNotSave);
       const merged = await applyRemoteTouchupDoc(remoteDoc);
       if (merged.hadLocalChanges) {
         combinedWithAssistant = true;
@@ -790,13 +779,14 @@ async function runTouchupSave(explicit: boolean): Promise<void> {
   }
 
   const saved = outcome.doc;
+  if (surface !== "touchup" || saved.id !== editor.doc.id || saved.version < (lastSyncedDoc?.version ?? 0)) return;
   if (saved.id) {
     editor.adoptVersion(saved.id, saved.version);
     if (standalone) rememberDocId(saved.id);
   }
   lastSyncedDoc = structuredClone(saved);
   touchupSyncError = null;
-  touchupDirty = !pdfDocsEditableEqual(editor.getDoc(), lastSyncedDoc);
+  touchupDirty = !pdfDocsEditableEqual(editor.doc, lastSyncedDoc);
   setStatus(combinedWithAssistant ? SYNC_COPY.combinedChanges : SYNC_COPY.saved);
   shareChanges();
   if (touchupDirty) scheduleTouchupAutosave(800);
@@ -805,9 +795,10 @@ async function runTouchupSave(explicit: boolean): Promise<void> {
 function flushTouchupSave(options?: { explicit?: boolean }): Promise<void> {
   window.clearTimeout(autosave);
   autosave = undefined;
-  const run = touchupSaveQueue.catch(() => undefined).then(() => runTouchupSave(Boolean(options?.explicit)));
-  touchupSaveQueue = run;
-  return run;
+  const id = editor.doc.id;
+  return touchupSaveQueue.run(async () => {
+    if (id === editor.doc.id) await runTouchupSave(Boolean(options?.explicit));
+  });
 }
 
 async function save() {
@@ -907,7 +898,7 @@ async function postDocAction<T>(path: string, body: Record<string, unknown>): Pr
     throw new Error("Couldn't complete that action right now");
   }
   const result = await response.json();
-  if (result.savedVersion) {
+  if (result.savedVersion && doc.id === editor.doc.id && result.savedVersion >= (lastSyncedDoc?.version ?? 0)) {
     editor.adoptVersion(doc.id, result.savedVersion);
     lastSyncedDoc = { ...doc, version: result.savedVersion };
     touchupDirty = false;
@@ -1133,6 +1124,7 @@ async function downloadRedactedPdf() {
   setStatus(hasAnyWhiteout ? "Securing redacted pages…" : "Finalizing pages…");
   const redactedPagePngs = await renderRedactedDocPngs(doc, editor.getSource(), {
     flattenAll: !hasAnyWhiteout,
+    skipServerRedactions: true,
   });
   setStatus("Preparing PDF…");
   const response = await fetch(`${serverBase}/api/snapshots`, {
@@ -1291,7 +1283,7 @@ let compressedFrom: { before: number; after: number } | null = null;
 
 function shareChanges() {
   if (standalone || surface !== "touchup" || !baseline || !editor.doc.id) return;
-  const doc = editor.getDoc();
+  const doc = editor.doc;
   if (!doc.id) return;
   const extraNotes: string[] = [];
   if (splitResults) {
@@ -1338,7 +1330,8 @@ app.ontoolresult = async (result) => {
     const docId = structured.docId;
     const sameOpen = surface === "touchup" && editor.doc.id === docId && Boolean(baseline);
     // True duplicate re-delivery from host chat re-render: ignore ONLY if version is not newer.
-    if (sameOpen && typeof structured.version === "number" && structured.version <= editor.doc.version) {
+    if (sameOpen && typeof structured.version === "number") {
+      await queueRemoteTouchup(docId, structured.version);
       return;
     }
     doc = await fetchLatestTouchupDoc(docId);
@@ -1356,8 +1349,7 @@ app.ontoolresult = async (result) => {
   // and 3-way merge newer server versions while preserving Undo, selection, and local edits.
   if (surface === "touchup" && doc.id && doc.id === editor.doc.id && baseline) {
     if (doc.version <= editor.doc.version) return;
-    const merged = await applyRemoteTouchupDoc(doc);
-    if (merged.hadLocalChanges) scheduleTouchupAutosave(200);
+    await queueRemoteTouchup(doc.id, doc.version, doc);
     return;
   }
 

@@ -5,10 +5,12 @@ import {
   PDFDocument,
   PDFFont,
   PDFName,
+  PDFNumber,
   PDFPage,
   PDFRef,
   PDFString,
   StandardFonts,
+  StandardFontEmbedder,
   clip,
   degrees,
   endPath,
@@ -18,6 +20,7 @@ import {
   rgb,
   setLineJoin,
 } from "pdf-lib";
+import { arrowGeometry } from "./rendered-bounds.ts";
 import * as fontkitNs from "fontkit";
 import { getFontRegistry } from "./asset/fonts.ts";
 import { renderBarcodePngBytes, validateBarcodeValue } from "./barcode.ts";
@@ -91,7 +94,7 @@ async function rasterizeRedactedPagePng(
   hasSourceAcroForm: boolean,
 ): Promise<Uint8Array> {
   if (typeof process === "undefined" || !process.versions?.node) {
-    throw new Error("True redaction requires pre-rendered page PNGs in non-Node environments");
+    throw new Error("True redaction requires server export.");
   }
   const [{ execFile }, fsp, os, path, { promisify }] = await Promise.all([
     import("node:child_process"),
@@ -117,6 +120,8 @@ async function rasterizeRedactedPagePng(
     const bg = parseColor(page.background);
     if (bg) tempPage.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: rgb(bg.r, bg.g, bg.b) });
   }
+  // Render at the stored CropBox scale, independent of renderer UserUnit support.
+  tempPage.node.delete(PDFName.of("UserUnit"));
   const intrinsic = normalizeRotation(tempPage.getRotation().angle);
   const total = fromSource ? normalizeRotation(intrinsic + page.rotation) : 0;
   tempPage.setRotation(degrees(total));
@@ -134,7 +139,8 @@ async function rasterizeRedactedPagePng(
           ...component,
           type: "rect",
           opacity: 1,
-          background: fill?.a === 1 ? component.background : "#ffffff",
+          background: component.redact ? "#000000" : fill?.a === 1 ? component.background : "#ffffff",
+          border: undefined,
           blend: undefined,
           borderRadius: 0,
         },
@@ -176,7 +182,10 @@ export async function docToPdf(doc: PdfDoc, source?: Uint8Array | null, options?
 
   const srcCount = src ? src.getPageCount() : 0;
   const pagePlans = doc.pages.map((page, pageIndex) => {
-    const redactedPng = getRedactedPng(options?.redactedPagePngs, pageIndex);
+    // A client preview is never authoritative for a page containing a real redaction.
+    const redactedPng = page.components.some((c) => c.redact === true)
+      ? undefined
+      : getRedactedPng(options?.redactedPagePngs, pageIndex);
     const hasWhiteout = page.components.some(requiresRaster);
     const useRedactedPng = Boolean(redactedPng?.length && (hasWhiteout || options?.flatten));
     const usesSourcePage = Boolean(!useRedactedPng && src && page.sourceIndex >= 0 && page.sourceIndex < srcCount);
@@ -262,8 +271,13 @@ export async function docToPdf(doc: PdfDoc, source?: Uint8Array | null, options?
     out = await PDFDocument.create();
   }
 
-  const docTitle = doc.metadata?.title?.trim() || doc.title;
+  const docTitle = doc.metadata?.title?.trim() ?? doc.title;
   out.setTitle(docTitle);
+  // When retaining interactive forms, out can be the original PDF.
+  if (doc.metadata?.title === "") out.catalog.delete(PDFName.of("Metadata"));
+  if (doc.metadata?.author === "") out.setAuthor("");
+  if (doc.metadata?.subject === "") out.setSubject("");
+  if (doc.metadata?.keywords === "") out.setKeywords([]);
   out.setProducer("Langdock PDF editor");
   if (doc.metadata?.author?.trim()) out.setAuthor(doc.metadata.author.trim());
   if (doc.metadata?.subject?.trim()) out.setSubject(doc.metadata.subject.trim());
@@ -284,6 +298,10 @@ export async function docToPdf(doc: PdfDoc, source?: Uint8Array | null, options?
 
     if (useRedactedPng && redactedPng) {
       target = out.addPage([page.width, page.height]);
+      if (src && page.sourceIndex >= 0 && page.sourceIndex < srcCount) {
+        const unit = src.getPage(page.sourceIndex).node.lookup(PDFName.of("UserUnit"));
+        if (unit instanceof PDFNumber) target.node.set(PDFName.of("UserUnit"), PDFNumber.of(unit.asNumber()));
+      }
       const embedded = await embedRasterBytes(out, redactedPng);
       if (embedded) {
         target.drawImage(embedded, { x: 0, y: 0, width: page.width, height: page.height });
@@ -789,38 +807,14 @@ function drawBox(page: PDFPage, component: Component, space: DisplaySpace): void
 }
 
 function drawArrow(page: PDFPage, component: Component, space: DisplaySpace): void {
-  const { x, y, width, height } = component;
-  let pts: Point[];
-  if (component.points && component.points.length >= 2) {
-    pts = component.points.slice(0, MAX_DRAW_POINTS).map((p) => ({ x: x + p.x, y: y + p.y }));
-  } else if (component.x2 != null && component.y2 != null) {
-    pts = [
-      { x, y },
-      { x: component.x2, y: component.y2 },
-    ];
-  } else {
-    pts = [
-      { x, y: y + height / 2 },
-      { x: x + width, y: y + height / 2 },
-    ];
-  }
-
-  const sw = Math.max(0.5, component.strokeWidth ?? 2.5);
+  const { pts, sw, end, dx, dy, segLen, headLen } = arrowGeometry(component);
   const color =
     parseColor(component.color ?? "#dc2626") ?? { r: 220 / 255, g: 38 / 255, b: 38 / 255, a: 1 };
   const alpha = color.a * component.opacity;
   if (alpha <= 0) return;
 
-  const prev = pts[pts.length - 2]!;
-  const end = pts[pts.length - 1]!;
-  const dx = end.x - prev.x;
-  const dy = end.y - prev.y;
-  const segLen = Math.hypot(dx, dy);
   if (segLen < 0.01 && pts.length === 2) return;
-
-  const drawHead = component.arrowhead !== false && segLen >= 1;
-  const headLen = drawHead ? Math.min(segLen * 0.45, Math.max(8, sw * 4)) : 0;
-
+  const drawHead = headLen > 0;
   const shaftPts = pts.map((p) => ({ ...p }));
   let ux = 0;
   let uy = 0;
@@ -1033,6 +1027,7 @@ async function drawComponent(
   const lineHeight = (component.lineHeight ?? 1.25) * size;
   const pad = component.padding ?? 0;
   const color = parseColor(component.color ?? "#111111") ?? { r: 0.07, g: 0.07, b: 0.07, a: 1 };
+  if (component.replaces !== undefined) checkRewriteGlyphs(component.text ?? "", component.fontFamily, component.fontWeight);
   const lines = wrap(sanitize(component.text ?? "", font), font, size, Math.max(1, width - 2 * pad));
   const extraY =
     component.role === "stamp"
@@ -1060,7 +1055,7 @@ async function drawComponent(
   });
 }
 
-function wrap(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
+function wrap(text: string, font: Pick<PDFFont, "widthOfTextAtSize">, size: number, maxWidth: number): string[] {
   const out: string[] = [];
   for (const paragraph of text.split("\n")) {
     const words = paragraph.split(/(\s+)/).filter((w) => w.length);
@@ -1077,6 +1072,49 @@ function wrap(text: string, font: PDFFont, size: number, maxWidth: number): stri
     out.push(line.trimEnd());
   }
   return out;
+}
+
+// pdf-lib exposes the same standard names through two distinct string enums.
+type FontName = Parameters<typeof StandardFontEmbedder.for>[0];
+const helvetica = StandardFontEmbedder.for("Helvetica" as FontName);
+const helveticaBold = StandardFontEmbedder.for("Helvetica-Bold" as FontName);
+const faces = new Map<string, fontkitNs.Font>();
+function bundledFace(key: string) {
+  let face = faces.get(key);
+  if (!face) {
+    const parsed = fontkitNs.create(Buffer.from(getFontRegistry().bytes(key)));
+    face = "unitsPerEm" in parsed ? parsed : parsed.fonts[0];
+    faces.set(key, face);
+  }
+  return face;
+}
+
+/** Reject the entire rewrite before hiding even one match. */
+export function checkRewriteGlyphs(text: string, family?: string, weight = 400) {
+  const font = resolveTouchUpPdfFont(family, weight);
+  const face = font.kind === "bundled" ? bundledFace(font.fontKey) : undefined;
+  for (const ch of new Set(text.replace(/[\r\n\t]/g, ""))) {
+    const cp = ch.codePointAt(0)!;
+    if (!(face ? face.hasGlyphForCodePoint(cp) : helvetica.encoding.canEncodeUnicodeCodePoint(cp)))
+      throw new Error(`The selected font cannot print “${ch}”. Choose a different fontFamily such as NotoSans or change the replacement text.`);
+  }
+}
+
+export function touchupTextOverflows(c: Component) {
+  const font = resolveTouchUpPdfFont(c.fontFamily, c.fontWeight);
+  const size = c.fontSize ?? 12, pad = c.padding ?? 0, width = Math.max(1, c.width - 2 * pad);
+  let text = (c.text ?? "").replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+  let metrics: Pick<PDFFont, "widthOfTextAtSize">;
+  if (font.kind === "standard") {
+    metrics = font.standardFont === "HelveticaBold" ? helveticaBold : helvetica;
+    text = Array.from(text, ch => ch === "\n" || helvetica.encoding.canEncodeUnicodeCodePoint(ch.codePointAt(0)!) ? ch : "?").join("");
+  } else {
+    const face = bundledFace(font.fontKey);
+    metrics = { widthOfTextAtSize: (s, pt) => face.layout(s).glyphs.reduce((n, g) => n + g.advanceWidth, 0) * pt / face.unitsPerEm };
+  }
+  const lines = wrap(text, metrics, size, width);
+  return lines.length * size * (c.lineHeight ?? 1.25) + 2 * pad > c.height + 0.01 ||
+    lines.some(line => metrics.widthOfTextAtSize(line, size) > width + 0.01);
 }
 
 /** Standard fonts are WinAnsi only; swap what they cannot encode. */

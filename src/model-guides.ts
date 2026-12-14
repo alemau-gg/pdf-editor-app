@@ -52,7 +52,7 @@ export const OP_EXAMPLES: { design: Example[]; touchup: Example[] } = {
     { op: "reorder_block", block: "p1-rect1", order: "back" },
   ],
   touchup: [
-    { op: "rewrite_text", page: 1, query: "Invoice 1001", text: "Invoice 1002" },
+    { op: "rewrite_text", page: 1, query: "Invoice 1001", text: "Invoice 1002", fontFamily: "NotoSans" },
     { op: "highlight_text", page: 1, query: "Total due", color: "#fff176" },
     { op: "redact_text", page: 1, query: "123-45-6789", all: true },
     { op: "link_text", page: 1, query: "our website", link: "https://example.com" },
@@ -64,6 +64,7 @@ export const OP_EXAMPLES: { design: Example[]; touchup: Example[] } = {
     { op: "reorder_component", id: "c1", order: "front" },
     { op: "set_watermark", watermark: { text: "DRAFT", opacity: 0.15 } },
     { op: "set_metadata", metadata: { title: "Q4 report", author: "Finance team" } },
+    { op: "set_metadata", clear: true },
     { op: "set_header_footer", headerFooter: { footerCenter: "Confidential", pageNumbers: true } },
     { op: "set_form_values", values: { full_name: "Ada Lovelace", newsletter: true } },
     { op: "set_flatten_forms", flatten: true },
@@ -100,7 +101,7 @@ ${fence("jsonl", OP_EXAMPLES.design.map((op) => J(op)).join("\n"))}
 - Images: attach JPEG or PNG in images and refer to them by 0-based index in set_image or add_block (type image).
 - Links must be http, https or mailto; an empty string removes the link.
 - A block may overlap a page edge but cannot be completely off the page.
-- Also accepted though not in the published schema (to keep it compact): table columnStyles and per-cell fontName, verticalAlignment, lineHeight, characterSpacing, padding, borderColor, borderWidth.
+- For table.headStyles and table.bodyStyles use only alignment, fontSize, fontColor and backgroundColor. bodyStyles also supports alternateBackgroundColor.
 
 ## Safety and verification
 - baseVersion is required unless dryRun is true. version_conflict returns currentVersion: call get_asset, reconcile with what the user changed, retry.
@@ -124,7 +125,7 @@ ${fence("json", J({ docId: "doc-1", baseVersion: 1, ops: [OP_EXAMPLES.touchup[0]
 ${fence("jsonl", OP_EXAMPLES.touchup.map((op) => J(op)).join("\n"))}
 
 ## Text-anchored edits (preferred over coordinates)
-- rewrite_text finds the text with query (plain text; regex: true for patterns; occurrence picks the Nth match, all: true takes every match) and replaces it with text.
+- rewrite_text finds the text with query (plain text; regex: true for patterns; occurrence picks the Nth match, all: true takes every match) and replaces it with text. Choose fontFamily for special characters; unsupported characters are rejected before covering the original.
 - highlight_text, redact_text and link_text use the same query fields.
 - A failed match tells you to check read_pdf for the exact text. Copy it from read_pdf rather than from memory.
 
@@ -140,7 +141,7 @@ ${fence("jsonl", OP_EXAMPLES.touchup.map((op) => J(op)).join("\n"))}
 
 ## Document settings
 - Components support borderRadius and padding. Use blend: "multiply" when adding a highlight. headerFooter supports fontSize and color.
-- set_watermark {watermark:{text,opacity,fontSize,color,angle}}, set_metadata, set_header_footer (pageNumbers, startPage). Send clear: true to remove one.
+- set_watermark {watermark:{text,opacity,fontSize,color,angle}}, set_metadata, set_header_footer {headerFooter:{pageNumbers,startPage}}. Send clear: true to remove one.
 - Forms: get_pdf_forms lists AcroForm fields; set_form_values {values:{field: text|true|false|null}}; set_flatten_forms {flatten:true} makes values permanent on export.
 - Pages: rotate_page (by 90, -90, 180, 270), crop_page (cropBox in displayed pt, or clear: true), add_page, delete_page, move_page.
 
@@ -166,7 +167,7 @@ All file tools accept the attached PDF in \`file\` or an earlier docId (Design o
 - Fill them with apply_pdf_edits set_form_values; set_flatten_forms {flatten:true} makes the values permanent.
 
 ## Sharing safely
-- Redact sensitive text with redact_text (real redaction), add set_metadata to clear author or title, add a watermark if needed, then export_pdf and check rasterizedPages and a snapshot_pdf of every affected page.
+- Redact sensitive text with redact_text (real redaction), use set_metadata with clear: true to remove document details, add a watermark if needed, then export_pdf and check rasterizedPages and a snapshot_pdf of every affected page.
 - For Design assets, export_asset {clean:true} omits the embedded editable source so the file is smaller and shareable.
 
 ## Export and previews

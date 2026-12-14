@@ -1,6 +1,8 @@
 import { createTextMeasurer } from "./pdf-import.ts";
 import { getFontRegistry } from "./fonts.ts";
 import type { AssetPage, TextBlock } from "./types.ts";
+import { blockBounds, componentBounds } from "../rendered-bounds.ts";
+import { parseColor, touchupTextOverflows } from "../pdf-export.ts";
 import type { Page } from "../types.ts";
 
 const mm = 25.4 / 72;
@@ -65,13 +67,21 @@ type Box = {
   size?: number;
   bold?: boolean;
   skip?: boolean;
+  opacity?: number;
 };
-function luminance(color: string) {
-  if (!/^#(?:[a-f\d]{3}|[a-f\d]{6})$/i.test(color)) return;
-  const hex = color.length === 4 ? color.slice(1).replace(/./g, "$&$&") : color.slice(1);
-  const [r, g, b] = [0, 2, 4]
-    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
-    .map((n) => (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4));
+const white = { r: 1, g: 1, b: 1 };
+function composite(color: string | undefined, opacity = 1, below = white) {
+  const fg = parseColor(color ?? "");
+  if (!fg) return below;
+  const alpha = fg.a * opacity;
+  return {
+    r: fg.r * alpha + below.r * (1 - alpha),
+    g: fg.g * alpha + below.g * (1 - alpha),
+    b: fg.b * alpha + below.b * (1 - alpha),
+  };
+}
+function luminance(color: typeof white) {
+  const [r, g, b] = [color.r, color.g, color.b].map((n) => (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4));
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 function diagnose(
@@ -94,7 +104,7 @@ function diagnose(
     if (edge < -0.01) out.push({ ...base, kind: "out_of_bounds", suggestion: "Move inside the visible page." });
     else if (edge < margin && !b.container)
       out.push({ ...base, kind: "near_edge", suggestion: "Increase the page margin." });
-    let background = bg;
+    let background = composite(bg);
     for (let i = 0; i < index && out.length < 200; i++) {
       const a = boxes[i]!;
       if (a.coverFor === b.id || b.coverFor === a.id || a.skip || b.skip) continue;
@@ -102,15 +112,14 @@ function diagnose(
         dy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
       if (dx <= 0.01 || dy <= 0.01) continue;
       if (a.container && dx >= b.width - 0.01 && dy >= b.height - 0.01) {
-        background = a.fill || background;
+        background = composite(a.fill, a.opacity, background);
         continue;
       }
       out.push({ ...base, kind: "overlap", other: a.id, suggestion: "Check stacking or move the objects apart." });
     }
     if (b.ink) {
-      const a = luminance(b.ink),
-        c = luminance(b.fill || background);
-      if (a === undefined || c === undefined) continue;
+      const paper = composite(b.fill, b.opacity, background);
+      const a = luminance(composite(b.ink, b.opacity, paper)), c = luminance(paper);
       const ratio = (Math.max(a, c) + 0.05) / (Math.min(a, c) + 0.05);
       const threshold = (b.size ?? 0) >= (b.bold ? 14 : 18) ? 3 : 4.5;
       if (ratio < threshold)
@@ -128,7 +137,7 @@ function diagnose(
 export function diagnoseAssetPage(p: AssetPage, page = 1) {
   const out: Diagnostic[] = [];
   const boxes = p.blocks.map((b) => {
-    const box = { id: b.name, ...b.position, width: b.width, height: b.height };
+    const box = { id: b.name, ...blockBounds(b), opacity: b.opacity };
     if (b.type === "text") {
       const height = estimatedHeightMm(b);
       if (height > b.height + 0.01)
@@ -154,10 +163,14 @@ export function diagnoseAssetPage(p: AssetPage, page = 1) {
   return out.concat(diagnose(boxes, page, { x: 0, y: 0, width: p.width, height: p.height }, 3, "#ffffff"));
 }
 export function diagnoseTouchupPage(p: Page, page = 1) {
-  return diagnose(
+  const overflow: Diagnostic[] = p.components.filter(c => c.type === "text" && touchupTextOverflows(c)).map(c => ({
+    page, block: c.id, kind: "overflow", suggestion: "Enlarge the text box or reduce the text size.",
+  }));
+  return overflow.concat(diagnose(
     p.components.map((c) => ({
       ...c,
-      ink: c.type === "text" ? c.color : undefined,
+      ...componentBounds(c),
+      ink: c.type === "text" ? c.color ?? "#111111" : undefined,
       fill: c.background,
       size: c.fontSize,
       bold: (c.fontWeight ?? 0) >= 700,
@@ -168,5 +181,5 @@ export function diagnoseTouchupPage(p: Page, page = 1) {
     p.cropBox ?? { x: 0, y: 0, width: p.width, height: p.height },
     8,
     p.background,
-  );
+  ));
 }

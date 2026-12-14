@@ -55,17 +55,9 @@ function is1dBarcodeType(type: BarcodeType): boolean {
   return BARCODE_1D_TYPES.has(type);
 }
 
-/** The server's `{ error }` text, or the status text when the body is not JSON (e.g. a proxy's 413 page). */
-async function errorText(response: Response): Promise<string> {
-  try {
-    const body = (await response.json()) as { error?: unknown };
-    if (typeof body.error === "string" && body.error && !/\b(?:409|404|500|HTTP|JSON|SSE|DOM|CSS|API)\b/i.test(body.error)) {
-      return body.error;
-    }
-  } catch {
-    // Not JSON: fall through.
-  }
-  return SYNC_COPY.couldNotSave;
+// Never echo a server or library error into the editor.
+function saveProblem(status: number) {
+  return status === 413 ? "This file is too large to save. Try using smaller pictures." : SYNC_COPY.couldNotSave;
 }
 const HISTORY_LIMIT = 50;
 /** Right-hand property panel starts open from this width up; below it the page needs the room. */
@@ -413,7 +405,7 @@ export class AssetEditor {
       const input = event.target as HTMLInputElement;
       const file = input.files?.[0];
       input.value = "";
-      if (file) void this.addImage(file).catch((error) => this.setStatus(error instanceof Error ? error.message : "Could not add the image"));
+      if (file) void this.addImage(file).catch(() => this.setStatus("Could not add the image"));
     });
     this.el("design-undo").addEventListener("click", () => this.step(-1));
     this.el("design-redo").addEventListener("click", () => this.step(1));
@@ -635,7 +627,8 @@ export class AssetEditor {
       this.fontKeys.clear();
       this.linkByBlockName.clear();
       this.docId = undefined;
-      this.setStatus(error instanceof Error && error.message === GONE_MESSAGE ? GONE_MESSAGE : SYNC_COPY.couldNotOpen);
+      const gone = error instanceof Error && error.message === GONE_MESSAGE;
+      this.setStatus(gone ? GONE_MESSAGE : SYNC_COPY.couldNotOpen);
       throw error;
     }
   }
@@ -915,7 +908,7 @@ export class AssetEditor {
     if (!file) return;
     event.preventDefault();
     this.pendingImagePosition = undefined;
-    void this.addImage(file).catch((error) => this.setStatus(error instanceof Error ? error.message : "Could not paste the image"));
+    void this.addImage(file).catch(() => this.setStatus("Could not paste the image"));
   }
 
   // ---- user edits -> server ----
@@ -1030,8 +1023,7 @@ export class AssetEditor {
           return { kind: "noop", doc: { id: this.docId!, title: "", version: this.version, lastEditedBy: "user", updatedAt: "", pages: this.local, origin: "import" } };
         }
         if (response.status === 400 || response.status === 413) {
-          const reason = await errorText(response);
-          const msg = reason === SYNC_COPY.couldNotSave ? reason : `Couldn't save: ${reason}`;
+          const msg = saveProblem(response.status);
           this.blocked = { message: msg, json: lastLocalAtSend };
           this.syncError = msg;
           this.setStatus(msg);
@@ -1245,6 +1237,13 @@ export class AssetEditor {
           // ignore malformed SSE frames
         }
       };
+      es.addEventListener("gone", () => {
+        if (this.eventSource !== es) return;
+        this.disconnectSse();
+        this.blocked = { message: GONE_MESSAGE, json: null };
+        this.syncError = GONE_MESSAGE;
+        this.setStatus(GONE_MESSAGE);
+      });
       es.onerror = () => {
         if (this.eventSource !== es || this.docId !== docId) return;
         if (this.sseConnected) this.sseDisconnected = true;
@@ -1473,7 +1472,7 @@ export class AssetEditor {
       fileInput.value = "";
       if (!file) return;
       if (file.size > MAX_SVG_BYTES) {
-        showErr("SVG file exceeds maximum size of 5 MB.");
+        showErr("Choose a drawing smaller than 5 MB.");
         return;
       }
       void file.text().then(
@@ -1482,7 +1481,7 @@ export class AssetEditor {
           errorEl.hidden = true;
           errorEl.textContent = "";
         },
-        () => showErr("Could not read the SVG file."),
+        () => showErr("Could not open this drawing."),
       );
     });
 
@@ -1494,7 +1493,7 @@ export class AssetEditor {
     submitBtn.addEventListener("click", () => {
       const checked = validateBrowserSvg(textarea.value);
       if (!checked.ok) {
-        showErr(checked.message);
+        showErr("Choose a different picture or check the drawing and try again.");
         return;
       }
       const at = this.pendingSvgPosition;
@@ -1544,7 +1543,7 @@ export class AssetEditor {
       if (!target) return;
       const checked = validateBrowserLinkUrl(input.value);
       if (!checked.ok) {
-        errorEl.textContent = checked.message;
+        errorEl.textContent = "Enter a website or email link.";
         errorEl.hidden = false;
         return;
       }
@@ -2193,7 +2192,7 @@ export class AssetEditor {
     }
     const check = validateBarcodeContent(target.type, textarea.value);
     if (!check.ok) {
-      errorEl.textContent = check.message;
+      errorEl.textContent = "Check the length and characters for this barcode.";
       errorEl.hidden = false;
       applyBtn.disabled = true;
       return;

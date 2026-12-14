@@ -8,12 +8,12 @@ Use open_pdf_editor for arbitrary PDFs: marking up, signing, whiting out, redact
 4. snapshot_pdf {docId, page} to verify; export_pdf when the user wants the file.
 
 ```json
-{"docId":"doc-1","baseVersion":1,"ops":[{"op":"rewrite_text","page":1,"query":"Invoice 1001","text":"Invoice 1002"},{"op":"highlight_text","page":1,"query":"Total due","color":"#fff176"}]}
+{"docId":"doc-1","baseVersion":1,"ops":[{"op":"rewrite_text","page":1,"query":"Invoice 1001","text":"Invoice 1002","fontFamily":"NotoSans"},{"op":"highlight_text","page":1,"query":"Total due","color":"#fff176"}]}
 ```
 
 ## Operations (copy only the lines you need into ops)
 ```jsonl
-{"op":"rewrite_text","page":1,"query":"Invoice 1001","text":"Invoice 1002"}
+{"op":"rewrite_text","page":1,"query":"Invoice 1001","text":"Invoice 1002","fontFamily":"NotoSans"}
 {"op":"highlight_text","page":1,"query":"Total due","color":"#fff176"}
 {"op":"redact_text","page":1,"query":"123-45-6789","all":true}
 {"op":"link_text","page":1,"query":"our website","link":"https://example.com"}
@@ -25,6 +25,7 @@ Use open_pdf_editor for arbitrary PDFs: marking up, signing, whiting out, redact
 {"op":"reorder_component","id":"c1","order":"front"}
 {"op":"set_watermark","watermark":{"text":"DRAFT","opacity":0.15}}
 {"op":"set_metadata","metadata":{"title":"Q4 report","author":"Finance team"}}
+{"op":"set_metadata","clear":true}
 {"op":"set_header_footer","headerFooter":{"footerCenter":"Confidential","pageNumbers":true}}
 {"op":"set_form_values","values":{"full_name":"Ada Lovelace","newsletter":true}}
 {"op":"set_flatten_forms","flatten":true}
@@ -36,7 +37,7 @@ Use open_pdf_editor for arbitrary PDFs: marking up, signing, whiting out, redact
 ```
 
 ## Text-anchored edits (preferred over coordinates)
-- rewrite_text finds the text with query (plain text; regex: true for patterns; occurrence picks the Nth match, all: true takes every match) and replaces it with text.
+- rewrite_text finds the text with query (plain text; regex: true for patterns; occurrence picks the Nth match, all: true takes every match) and replaces it with text. Choose fontFamily for special characters; unsupported characters are rejected before covering the original.
 - highlight_text, redact_text and link_text use the same query fields.
 - A failed match tells you to check read_pdf for the exact text. Copy it from read_pdf rather than from memory.
 
@@ -52,7 +53,7 @@ Use open_pdf_editor for arbitrary PDFs: marking up, signing, whiting out, redact
 
 ## Document settings
 - Components support borderRadius and padding. Use blend: "multiply" when adding a highlight. headerFooter supports fontSize and color.
-- set_watermark {watermark:{text,opacity,fontSize,color,angle}}, set_metadata, set_header_footer (pageNumbers, startPage). Send clear: true to remove one.
+- set_watermark {watermark:{text,opacity,fontSize,color,angle}}, set_metadata, set_header_footer {headerFooter:{pageNumbers,startPage}}. Send clear: true to remove one.
 - Forms: get_pdf_forms lists AcroForm fields; set_form_values {values:{field: text|true|false|null}}; set_flatten_forms {flatten:true} makes values permanent on export.
 - Pages: rotate_page (by 90, -90, 180, 270), crop_page (cropBox in displayed pt, or clear: true), add_page, delete_page, move_page.
 

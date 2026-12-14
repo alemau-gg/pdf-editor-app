@@ -1,7 +1,7 @@
 export type Source = "user" | "agent" | "import" | "ui-action";
 type Versioned = { id?: string; version: number; lastEditedBy: Source; lastEditedClientId?: string; updatedAt: string };
 export type RollbackOptions = { steps?: number; targetVersion?: number; clientId?: string };
-export type VersionEvent = { docId: string; version: number; source: Source; clientId?: string; updatedAt: string };
+export type VersionEvent = { gone?: boolean; docId: string; version: number; source: Source; clientId?: string; updatedAt: string };
 export class VersionConflictError<T extends Versioned = Versioned> extends Error {
   constructor(
     public currentVersion: number,
@@ -34,10 +34,16 @@ export class Versions<T extends Versioned> {
       this.listeners.delete(fn);
     };
   }
-  emit(doc: T) {
+  dispose(doc: T) {
+    this.history.length = 0;
+    this.emit(doc, true);
+    this.listeners.clear();
+  }
+  emit(doc: T, gone = false) {
     for (const fn of this.listeners) {
       try {
         fn({
+          ...(gone ? { gone } : {}),
           docId: doc.id!,
           version: doc.version,
           source: doc.lastEditedBy,
@@ -72,6 +78,10 @@ export class Versions<T extends Versioned> {
     checkVersion(current, expected);
     if (opts.steps !== undefined && opts.targetVersion !== undefined)
       throw new Error("Choose either steps or targetVersion.");
+    if (opts.steps !== undefined && (!Number.isSafeInteger(opts.steps) || opts.steps < 1))
+      throw new Error("Use a whole number of steps of at least 1.");
+    if (opts.targetVersion !== undefined && (!Number.isSafeInteger(opts.targetVersion) || opts.targetVersion < 1 || opts.targetVersion >= current.version))
+      throw new Error(`Choose a positive targetVersion earlier than the current version (${current.version}).`);
     const target = opts.targetVersion ?? current.version - (opts.steps ?? 1);
     const old = this.history.find((h) => h.doc.version === target);
     if (!old) throw new Error(`Version ${target} is not in the available history (up to 20 changes).`);

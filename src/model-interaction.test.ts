@@ -3,14 +3,15 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { PDFDocument, StandardFonts, degrees } from "pdf-lib";
+import { execFileSync } from "node:child_process";
+import { PDFName, PDFNumber, PDFDocument, StandardFonts, degrees } from "pdf-lib";
 import sharp from "sharp";
 import { createServer } from "../server.ts";
 import { createApp } from "../main.ts";
 import { assetStore } from "./asset/store.ts";
 import { docStore, VersionConflictError, MissingVersionError } from "./store.ts";
 import { defaultComponent, blankPage } from "./types.ts";
-import { rotatePage } from "./touchup-ops.ts";
+import { applyTouchupOps, rotatePage } from "./touchup-ops.ts";
 import { budgetToolResult } from "./model-protocol.ts";
 import { findTextMatches, extractTextLines } from "./pdf-text-search.ts";
 import { docToPdf } from "./pdf-export.ts";
@@ -127,6 +128,7 @@ test("Touch-up HTTP and app save require a matching baseVersion, return current 
     doc.title = "saved via MCP";
     const saved = await call("save_doc", { doc, expectedVersion: 2, clientId: "clientB" });
     assert.equal(saved.version, 3);
+    assert.deepEqual(saved.doc, docStore.get(doc.id));
     assert.equal(docStore.get(doc.id!)?.lastEditedClientId, "clientB");
     assert.equal((await call("save_doc", { doc, expectedVersion: 2 }, true)).code, "version_conflict");
   } finally {
@@ -410,4 +412,140 @@ test("Visual cover plus explicit redaction on a new page flattens staged text", 
   const bytes = await docToPdf(doc, undefined, { rasterizedPages });
   assert.deepEqual(rasterizedPages, [1]);
   assert.deepEqual(await extractTextLines(bytes, 1), []);
+});
+
+test("UserUnit 2: unscaled text coordinates and opaque server redaction despite a client raster", async () => {
+  const pdf = await PDFDocument.load(await sample());
+  pdf.getPage(0).node.set(PDFName.of("UserUnit"), PDFNumber.of(2));
+  const source = await pdf.save();
+  const doc = await docStore.createFromPdf(source, "test.pdf", "user");
+  pdf.getPage(0).node.set(PDFName.of("UserUnit"), PDFNumber.of(0));
+  await assert.rejects(docStore.createFromPdf(await pdf.save(), "invalid.pdf", "user"), /invalid PDF page scale/);
+  const [match] = await findTextMatches(source, doc.pages[0], "Invoice");
+  assert.equal(match.x, 40);
+  assert.ok(match.y < 100 && match.y > 80 && match.w < 55);
+  const op = { op: "redact_text", query: "Invoice", page: 1 } as const;
+  const invalid = structuredClone(doc);
+  invalid.pages[0].width /= 2;
+  const rejected = await applyTouchupOps(invalid, [op], [], source);
+  assert.equal(rejected.results[0].ok, false);
+  assert.equal(rejected.nextDoc.pages[0].components.length, 0);
+  const { nextDoc } = await applyTouchupOps(doc, [op], [], source);
+  Object.assign(nextDoc.pages[0].components[0], { opacity: 0, background: "transparent", borderRadius: 5 });
+  const render = (bytes: Uint8Array) => execFileSync("pdftoppm", ["-f","1","-l","1","-singlefile","-r","72","-png","-"], { input: bytes });
+  const unredacted = render(source);
+  const exported = await docToPdf(nextDoc, source, { flatten: true, redactedPagePngs: { 0: unredacted } });
+  assert.deepEqual(await extractTextLines(exported, 1), []);
+  const unit = (await PDFDocument.load(exported)).getPage(0).node.lookup(PDFName.of("UserUnit"), PDFNumber);
+  assert.equal(unit.asNumber(), 2);
+  const pixels = await sharp(render(exported)).resize(400, 500).extract({ left: 42, top: 93, width: 30, height: 5 }).raw().toBuffer();
+  assert.ok(pixels.every(v => v < 15), "the entire word area must be solid black");
+});
+
+test("export resource stays byte-identical through live edits and undo", async () => {
+  const doc = docStore.createBlank("Original");
+  const docId = doc.id!;
+  doc.pages[0].components.push({ ...defaultComponent("rect", 5, 5), redact: true });
+  const saved = docStore.save(doc);
+  const result = await client.callTool({ name: "export_pdf", arguments: { docId } });
+  const link = (result.content as { type: string; uri: string }[]).find(c => c.type === "resource_link")!;
+  const data = result.structuredContent as { snapshotId: string; version: number; rasterizedPages: number[] };
+  assert.equal(link.uri, `file:///export/${data.snapshotId}.pdf`);
+  assert.deepEqual(data.rasterizedPages, [1]);
+  assert.equal(data.version, saved.version);
+  const read = async () => {
+    const file = (await client.readResource({ uri: link.uri })).contents[0];
+    assert.ok("blob" in file && file.blob.length > 0);
+    return file.blob;
+  };
+  const first = await read();
+  const changed = docStore.save({ ...saved, title: "Later", pages: [blankPage()] });
+  assert.equal(await read(), first);
+  docStore.rollback(docId, changed.version);
+  assert.equal(await read(), first);
+});
+
+test("rewrite_text checks font coverage before creating any cover", async () => {
+  const source = await sample();
+  const doc = await docStore.createFromPdf(source, "source.pdf", "user");
+  const op = { op: "rewrite_text", page: 1, query: "Invoice", text: "東京" } as const;
+  for (const text of ["東京", "🦄"]) {
+    const failed = await applyTouchupOps(doc, [{ ...op, text }], [], source);
+    assert.match(failed.results[0].message!, /fontFamily/);
+    assert.equal(failed.nextDoc.pages[0].components.length, 0);
+  }
+  const r = await applyTouchupOps(doc, [{ ...op, fontFamily: "NotoSans", text: "Café" }], [], source);
+  assert.equal(r.nextDoc.pages[0].components[1].fontFamily, "NotoSans");
+  const lines = await extractTextLines(await docToPdf(r.nextDoc, source), 1);
+  assert.ok(lines.some(l => l.text.includes("Café")));
+});
+
+test("explicit metadata scrub does not restore the editor title", async () => {
+  for (const fields of [{ clear: true }, { metadata: { title: "" } }]) {
+    const doc = docStore.createBlank("Sensitive name");
+    await call("apply_pdf_edits", { docId: doc.id, baseVersion: 1, ops: [{ op: "set_metadata", ...fields }] });
+    const current = docStore.get(doc.id)!;
+    assert.equal(current.title, doc.title);
+    assert.equal((await PDFDocument.load(await docToPdf(current))).getTitle() ?? "", "");
+  }
+});
+
+test("budget compaction drops trailing objects without shortening target names", () => {
+  const name = "東".repeat(240);
+  const targets = Object.fromEntries(["id","docId","name","block","blockName","componentId","lineId","snapshotId","uri"].map(k => [k, name]));
+  const compact = budgetToolResult({ content: [], structuredContent: { objects: Array(400).fill(targets) } });
+  const objects = compact.structuredContent?.objects as unknown[];
+  assert.ok(objects.length > 0 && objects.length < 400);
+  assert.deepEqual(objects[0], targets);
+});
+
+test("fitted text above an anchor uses final height; rotated block crops match rendered bounds", async () => {
+  const doc = await design();
+  await call("apply_asset_edits", { docId: doc.id, baseVersion: 1, ops: [
+    { op: "add_block", page: 1, type: "text", name: "anchor", text: "A", x: 30, y: 110, width: 40, height: 10, style: { rotate: 90 } },
+    { op: "add_block", page: 1, type: "text", name: "above", width: 28, height: 1, text: "Text wrapping across multiple lines", autoFit: "expand_height",
+      place: { relativeTo: "anchor", position: "above", gapMm: 3 } },
+  ] });
+  const page = assetStore.get(doc.id)!.pages[0];
+  const above = page.blocks.find(b => b.name === "above")!;
+  assert.ok(above.height > 1);
+  assert.equal(above.position.y + above.height, 107);
+  const crop = await call("snapshot_pdf", { docId: doc.id, page: 1, blockNames: ["anchor"], overlay: "blocks" });
+  assert.ok(Math.abs(crop.clip.w - 10) < 0.001 && Math.abs(crop.clip.h - 40) < 0.001);
+  const anchor = page.blocks.find(b => b.name === "anchor")!;
+  anchor.position.y = 0;
+  assert.ok(diagnoseAssetPage(page).some(d => d.block === "anchor" && d.kind === "out_of_bounds"));
+});
+
+test("arrow endpoint, shaft and arrowhead affect snapshot crops and page diagnostics", async () => {
+  const doc = docStore.createBlank();
+  const arrow = { ...defaultComponent("arrow", 40, 50), points: undefined, x2: 310, y2: 50, strokeWidth: 5, width: 10, height: 5 };
+  doc.pages[0].components.push(arrow);
+  docStore.save(doc);
+  const r = await call("snapshot_pdf", { docId: doc.id, page: 1, componentIds: [arrow.id], overlay: "blocks" });
+  assert.ok(r.clip.x < 40 && r.clip.x + r.clip.w >= 310 && r.clip.h > 16);
+  arrow.x2 = doc.pages[0].width;
+  assert.ok(diagnoseTouchupPage(doc.pages[0]).some(d => d.kind === "out_of_bounds"));
+});
+
+test("Touch-Up text overflow includes padding, wrapping and unbreakable words; contrast composites opacity", () => {
+  const p = blankPage();
+  const c = { ...defaultComponent("text", 20, 40), color: "#000000", background: "#fff", opacity: 0.2, padding: 3,
+    width: 40, height: 18, text: "one two three" };
+  p.components.push(c);
+  const kinds = diagnoseTouchupPage(p).map(d => d.kind);
+  assert.ok(kinds.includes("overflow") && kinds.includes("low_contrast"));
+  c.text = "Unbreakable";
+  c.height = 100;
+  c.opacity = 1;
+  assert.deepEqual(diagnoseTouchupPage(p).map(d => d.kind), ["overflow"]);
+});
+
+test("undo rejects invalid ranges in the contract and the version store", async () => {
+  const doc = docStore.createBlank();
+  const current = docStore.save({ ...doc, title: "Changed" });
+  for (const opts of [{ steps: 0 }, { steps: -1 }, { steps: 1.2 }, { targetVersion: 2 }, { targetVersion: 3 }]) {
+    assert.throws(() => docStore.rollback(doc.id!, current.version, opts), /whole number|earlier/);
+    assert.equal((await call("undo_pdf", { docId: doc.id, baseVersion: 2, ...opts }, true)).code, "invalid_args");
+  }
 });

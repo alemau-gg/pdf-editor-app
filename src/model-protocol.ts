@@ -79,6 +79,7 @@ export function toolFailure(error: unknown, tool = "read_pdf"): CallToolResult {
   };
 }
 const size = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
+const targetKeys = new Set(["id", "docId", "name", "block", "blockName", "componentId", "lineId", "snapshotId", "uri", "other", "coverFor", "relativeTo"]);
 const clean = (s: string) => s.replace(/data:image\/[^;,\s]+;base64,[A-Za-z0-9+/=]+/gi, "[image]");
 // Keep complete objects and ordering in the common case. For large documents
 // progressively limit nested lists and strings, never slice serialized JSON.
@@ -86,24 +87,24 @@ export function budgetToolResult(result: CallToolResult): CallToolResult {
   const content = result.content.map((p) => (p.type === "text" ? { ...p, text: clean(p.text) } : p));
   const structuredContent =
     result.structuredContent &&
-    JSON.parse(JSON.stringify(result.structuredContent, (_k, v) => (typeof v === "string" ? clean(v) : v)));
+    JSON.parse(JSON.stringify(result.structuredContent, (k, v) => (typeof v === "string" && !targetKeys.has(k) ? clean(v) : v)));
   const text = content.filter((p) => p.type === "text");
   if (size({ content: text, structuredContent }) < 47500) return { ...result, content, structuredContent };
   const hint = "Result shortened. Filter by page, name or query for more detail.";
-  const summary =
-    text
-      .map((t) => t.text)
-      .join("\n")
-      .slice(0, 1200) +
-    "\n" +
-    hint;
+  // Text may itself contain a target name. Never publish a partial line.
+  let summary = "";
+  for (const line of text.map((t) => t.text).join("\n").split("\n")) {
+    if (size(summary + line) > 1200) break;
+    summary += line + "\n";
+  }
+  summary += hint;
   const shortened = [{ type: "text" as const, text: summary }, ...content.filter((p) => p.type !== "text")];
   for (const cap of [200, 80, 40, 20, 10, 5, 2, 1]) {
     const compact = JSON.parse(
       JSON.stringify(structuredContent ?? {}, (k, v) =>
         Array.isArray(v)
           ? v.slice(0, cap)
-          : typeof v === "string" && k !== "docId" && v.length > Math.max(100, cap * 8)
+          : typeof v === "string" && !targetKeys.has(k) && !/^\d+$/.test(k) && v.length > Math.max(100, cap * 8)
             ? v.slice(0, Math.max(100, cap * 8)) + "…"
             : v,
       ),

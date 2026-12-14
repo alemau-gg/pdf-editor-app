@@ -664,7 +664,7 @@ test("MCP export_asset and export_pdf with clean: true omit embedded source whil
     })) as ToolCallResult;
     assert.ok(!cleanPdfExp.isError, firstText(cleanPdfExp));
     const cleanPdfLink = (cleanPdfExp.content ?? []).find((c) => c.type === "resource_link");
-    assert.equal(cleanPdfLink?.uri, `file:///asset/${docId}-clean.pdf`);
+    assert.equal(cleanPdfLink?.uri, `file:///export/${cleanPdfExp.structuredContent?.snapshotId}.pdf`);
     assert.equal(cleanPdfLink?.name, "brochure-clean.pdf");
     const cleanPdfRead = await client.readResource({ uri: cleanPdfLink!.uri! });
     const cleanPdfBytes = new Uint8Array(Buffer.from((cleanPdfRead.contents[0] as { blob: string }).blob, "base64"));

@@ -26,7 +26,7 @@ import { base64DecodedLength } from "./src/asset/validate.ts";
 export { MAX_OP_IMAGE_BYTES, MAX_OP_IMAGES_PER_CALL, MAX_OP_IMAGES_TOTAL_BYTES };
 import { isOcrAvailable, ocrPdf } from "./src/ocr.ts";
 import { compressPdf, formatBytes } from "./src/pdf-compress.ts";
-import { docToPdf, rasterizedPages } from "./src/pdf-export.ts";
+import { docToPdf } from "./src/pdf-export.ts";
 import { inspectPdfForms } from "./src/pdf-forms.ts";
 import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, validatePdfDoc, MAX_PDF_BYTES, titleFromFileName } from "./src/store.ts";
@@ -75,6 +75,13 @@ const fileSchema = z
 type FileInput = z.infer<typeof fileSchema>;
 
 const docIdSchema = z.string();
+const byteRange = { offset: z.number().optional(), length: z.number().optional() };
+function chunk(bytes: Uint8Array, offset = 0, length = 4 * 1024 * 1024) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length || !Number.isSafeInteger(length) || length < 1)
+    throw new Error("Use a byte offset inside the file and a positive whole length.");
+  const part = bytes.subarray(offset, offset + Math.min(length, 4 * 1024 * 1024));
+  return { base64: Buffer.from(part).toString("base64"), offset, length: part.length, totalBytes: bytes.length, hasMore: offset + part.length < bytes.length };
+}
 
 const inspection = {
   docId: docIdSchema,
@@ -476,19 +483,20 @@ export function createServer(baseUrl = ""): McpServer {
     "load_asset",
     {
       ...toolMeta("Load design asset", "read"),
-      inputSchema: closedShape({ docId: docIdSchema, includeBackground: z.boolean().optional() }),
+      inputSchema: closedShape({ docId: docIdSchema, includeBackground: z.boolean().optional(), ...byteRange }),
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ docId, includeBackground }) => {
+    async ({ docId, includeBackground, offset, length }) => {
       const doc = assetStore.get(docId);
       if (!doc) return unknownDoc(docId);
       const bg = includeBackground === false ? undefined : assetStore.getBackground(docId);
+      const { base64: backgroundBase64, ...range } = bg ? chunk(bg, offset, length) : { base64: undefined };
       return {
         content: [],
         structuredContent: {
-          doc,
+          ...(!offset ? { doc } : {}),
           version: doc.version,
-          ...(bg ? { backgroundBase64: Buffer.from(bg).toString("base64") } : {}),
+          ...(bg ? { backgroundBase64, ...range } : {}),
         },
       };
     },
@@ -496,8 +504,8 @@ export function createServer(baseUrl = ""): McpServer {
   registerAppTool(
     server,
     "load_doc_file",
-    { ...toolMeta("Load source PDF", "read"), inputSchema: closedShape({ docId: docIdSchema }), _meta: { ui: { visibility: ["app"] } } },
-    async ({ docId }) => {
+    { ...toolMeta("Load source PDF", "read"), inputSchema: closedShape({ docId: docIdSchema, ...byteRange }), _meta: { ui: { visibility: ["app"] } } },
+    async ({ docId, offset, length }) => {
       const doc = docStore.get(docId);
       if (!doc) return unknownDoc(docId);
       const source = docStore.getSource(docId);
@@ -507,7 +515,8 @@ export function createServer(baseUrl = ""): McpServer {
         structuredContent: {
           docId,
           mimeType: "application/pdf",
-          base64: Buffer.from(source).toString("base64"),
+          version: doc.version,
+          ...chunk(source, offset, length),
           byteLength: source.byteLength,
         },
       };
@@ -690,7 +699,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Export design PDF", "read"),
       description:
-        "Export a Design asset as a PDF resource link (clean: no editable source). Only when the user wants the file.",
+        "Export Design PDF on request (clean: omit editable source).",
       inputSchema: closed({ docId: docIdSchema, clean: z.boolean().optional() }),
     },
     budgeted(async ({ docId, clean }) => {
@@ -766,37 +775,34 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Export PDF", "read"),
       description:
-        "Export either mode as a PDF resource link; reports rasterizedPages. Only when the user wants the file.",
+        "Export either mode on request; reports rasterizedPages.",
       inputSchema: closed({ docId: docIdSchema, clean: z.boolean().optional().describe("Design: omit editable source") }),
     },
     budgeted(async ({ docId, clean }) => {
       const doc = docStore.get(docId);
-      if (doc) {
-        const id = docStore.snapshot(doc);
+      const asset = doc ? undefined : assetStore.get(docId);
+      const target = doc ?? asset;
+      if (target) {
+        // Freeze the actual bytes, not just the document: re-rendering may change
+        // timestamps or font subsets. HTTP and MCP share the same retention budget.
+        const rasterizedPages: number[] = [];
+        const bytes = doc
+          ? await docToPdf(doc, docStore.getSource(docId), { rasterizedPages })
+          : await assetStore.exportPdf(docId, { includeSource: !clean });
+        const title = target.title + (asset && clean ? "-clean" : "");
+        const snapshotId = docStore.storeSnapshot({ doc: { title }, pdfBytes: bytes });
+        const uri = `file:///export/${snapshotId}.pdf`;
         return {
           content: [
-            { type: "text" as const, text: `${docSummary(doc)}. Read the linked resource to attach the PDF.` },
-            fileLink(doc, "Read this resource to attach the edited PDF as a downloadable file"),
+            { type: "text" as const, text: `Exported "${title}" (version ${target.version}). Read the linked resource to attach the PDF.` },
+            { type: "resource_link" as const, uri, mimeType: "application/pdf", name: `${fileSlug(title)}.pdf` },
           ],
           structuredContent: {
-            docId: doc.id,
-            version: doc.version,
-            rasterizedPages: rasterizedPages(doc),
-            downloadUrl: baseUrl ? `${baseUrl}/download/${id}` : undefined,
+            docId, snapshotId, uri, version: target.version, rasterizedPages,
+            ...(asset ? { clean: Boolean(clean) } : {}),
+            downloadUrl: baseUrl ? `${baseUrl}/download/${snapshotId}` : undefined,
           },
         };
-      }
-      const asset = assetStore.get(docId);
-      if (asset) {
-        const isClean = Boolean(clean);
-        return assetExportResult(
-          asset,
-          baseUrl,
-          isClean
-            ? "Read this resource to attach the clean edited PDF (-clean, without embedded source) as a downloadable file"
-            : "Read this resource to attach the edited PDF as a downloadable file",
-          isClean,
-        );
       }
       return unknownDoc(docId);
     }),
@@ -807,7 +813,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Split PDF", "create"),
       description:
-        'Split a PDF by afterPage or ranges like ["1-3","4-"]. Takes file or docId; one resource link per part.',
+        'Split by afterPage or ranges; one link per part.',
       inputSchema: closed({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
@@ -1200,6 +1206,17 @@ export function createServer(baseUrl = ""): McpServer {
     }),
   );
 
+  server.registerResource(
+    "pdf-export",
+    new ResourceTemplate("file:///export/{snapshotId}.pdf", { list: undefined }),
+    { title: "Exported PDF", mimeType: "application/pdf" },
+    async (uri, { snapshotId }) => {
+      const snapshot = docStore.readSnapshot(String(snapshotId));
+      if (!snapshot || !("pdfBytes" in snapshot)) throw new Error("This export expired. Export the PDF again.");
+      return { contents: [{ uri: uri.href, mimeType: "application/pdf", blob: Buffer.from(snapshot.pdfBytes).toString("base64") }] };
+    },
+  );
+
   // Per-doc download resource (touch-up mode). Langdock turns resources/read
   // contents into an attachment; the last path segment becomes the filename.
   server.registerResource(
@@ -1262,10 +1279,10 @@ export function createServer(baseUrl = ""): McpServer {
     async ({ doc: rawDoc, ...opts }) => {
       try {
         const doc = docSchema.parse(rawDoc);
-        return docResult(
-          docStore.save(doc as PdfDoc, "user", { expectedVersion: opts.baseVersion ?? opts.expectedVersion, clientId: opts.clientId, requireVersion: true }),
-          "Saved.",
-        );
+        const saved = docStore.save(doc as PdfDoc, "user", {
+          expectedVersion: opts.baseVersion ?? opts.expectedVersion, clientId: opts.clientId, requireVersion: true,
+        });
+        return { content: [], structuredContent: { docId: saved.id, doc: saved, version: saved.version } };
       } catch (error) {
         const failure = toolFailure(error);
         if (error instanceof VersionConflictError) failure.structuredContent = { ...failure.structuredContent, doc: error.doc };

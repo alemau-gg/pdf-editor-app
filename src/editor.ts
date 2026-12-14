@@ -217,6 +217,7 @@ export class PdfEditor {
   panX = 48;
   panY = 36;
   status = "Ready";
+  onEditingFinished?: () => void;
   onChange: ((doc: PdfDoc) => void) | null = null;
   /** Split / merge / compress need the server; the host page handles them. */
   onAction: ((action: DocAction) => void) | null = null;
@@ -347,6 +348,7 @@ export class PdfEditor {
     this.cancelEyedropper();
     this.finishTextEdit();
     this.drag = null;
+    queueMicrotask(() => this.onEditingFinished?.());
     this.el("viewport").classList.remove("panning");
     this.doc = structuredClone(doc);
     this.committed = structuredClone(doc);
@@ -394,9 +396,14 @@ export class PdfEditor {
   }
 
   /** The original PDF bytes for `doc`; pages render from these. */
-  async setSource(bytes: Uint8Array | null) {
+  async setSource(bytes: Uint8Array | null, beforeRender?: () => Promise<void>) {
+    const id = this.doc.id;
+    const source = bytes ? await PdfSource.load(bytes) : null;
+    // Opening a large PDF can outlast the network update that requested it.
+    if (beforeRender) await beforeRender();
+    if (this.doc.id !== id) return;
     this.textItems.clear();
-    this.source = bytes ? await PdfSource.load(bytes) : null;
+    this.source = source;
     this.render();
     if (this.source) void this.ensureTextItems();
     if (this.findOpen) void this.runFind(false);
@@ -1226,6 +1233,7 @@ export class PdfEditor {
     if (!this.drag) return;
     const drag = this.drag;
     this.drag = null;
+    queueMicrotask(() => this.onEditingFinished?.());
     if (drag.kind === "pan") {
       this.el("viewport").classList.remove("panning");
       this.syncPageFromView();
@@ -1580,6 +1588,7 @@ export class PdfEditor {
     const wrap = this.root.querySelector(`.el[data-id="${this.selectedId}"]`);
     if (!node || !wrap) {
       this.editing = false;
+      queueMicrotask(() => this.onEditingFinished?.());
       return;
     }
     wrap.classList.add("editing");
@@ -1599,6 +1608,7 @@ export class PdfEditor {
     const node = this.textNode();
     const text = node?.innerText.replace(/\u00a0/g, " ") ?? this.selected()?.text ?? "";
     this.editing = false;
+    queueMicrotask(() => this.onEditingFinished?.());
     node?.removeAttribute("contenteditable");
     this.root.querySelector(".el.editing")?.classList.remove("editing");
     const selected = this.selected();
@@ -2543,6 +2553,12 @@ export class PdfEditor {
     if (component.role) el.dataset.role = component.role;
     if (component.link) el.dataset.hasLink = "1";
     this.positionNode(el, component);
+    if (component.redact) {
+      el.style.opacity = "1";
+      el.style.background = "#000000";
+      el.style.borderRadius = "0";
+      return el;
+    }
     el.style.opacity = String(component.opacity);
     el.style.borderRadius = component.borderRadius != null ? `${component.borderRadius}px` : "";
     el.style.background = component.background ?? "";
@@ -3683,6 +3699,7 @@ export class PdfEditor {
     page.components[index] = updated;
     const el = this.root.querySelector<HTMLElement>(`.el[data-id="${updated.id}"]`);
     if (!el) return;
+    if (updated.redact) return;
     if (patch.background !== undefined) {
       el.style.background = updated.background ?? "";
     }

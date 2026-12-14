@@ -831,6 +831,10 @@ export function normalizeUndoInput(raw: unknown): { request: { docId: string; ba
   const bad = coerceTop(top.input);
   if (bad) return { issue: bad };
   if (typeof top.input.docId !== "string" || !top.input.docId) return issueOf("docId", "docId is required.", "Pass the docId of the document to roll back.");
+  const { steps, targetVersion, baseVersion } = top.input;
+  if (typeof steps === "number" && steps < 1) return issueOf("steps", "Use at least 1 step.", "Send steps: 1 to undo the last edit.");
+  if (typeof targetVersion === "number" && (targetVersion < 1 || (typeof baseVersion === "number" && targetVersion >= baseVersion)))
+    return issueOf("targetVersion", "Choose a positive targetVersion earlier than baseVersion.", "Read the current version, then choose an earlier version.");
   return { request: top.input as { docId: string; baseVersion?: number; steps?: number; targetVersion?: number }, notes };
 }
 
