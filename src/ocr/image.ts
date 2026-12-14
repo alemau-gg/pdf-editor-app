@@ -1,6 +1,7 @@
 import sharp from "sharp";
 import type { RawImage, Rotation } from "./types.ts";
 
+export const MAX_PNM_PIXELS = 64_000_000;
 const isWs = (b: number) => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
 
 /** Parse a binary PGM (P5) or PPM (P6) as written by `pdftoppm`. The pixel data is not copied. */
@@ -29,6 +30,9 @@ export function parsePnm(buf: Buffer): RawImage {
   const maxval = Number.parseInt(tokens[3]!, 10);
   if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
     throw new Error(`Invalid PNM dimensions: ${tokens[1]}x${tokens[2]}`);
+  }
+  if (width * height > MAX_PNM_PIXELS) {
+    throw new Error(`PNM dimensions exceed maximum pixel limit (${width}x${height})`);
   }
   if (!Number.isInteger(maxval) || maxval <= 0 || maxval > 255) {
     throw new Error(`Unsupported PNM maxval: ${tokens[3]}`);

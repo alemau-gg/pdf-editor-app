@@ -12,6 +12,7 @@ export const MIN_AUTO_DPI = 150;
 export const MAX_AUTO_DPI = 300;
 /** Largest raster we are willing to hold in memory (pixels): about A4 at 450 dpi. */
 export const MAX_RASTER_PIXELS = 36_000_000;
+const MAX_PNM_FILE_BYTES = 192 * 1024 * 1024;
 
 /**
  * Native resolution (ppi) of the largest embedded image on the page, from `pdfimages -list`; null if there is none.
@@ -80,7 +81,12 @@ export async function renderPage(pdfPath: string, page: number, dpi: number, gra
       ],
       { timeoutMs: SUBPROCESS_TIMEOUT_MS },
     );
-    const buf = await fsp.readFile(`${prefix}.${gray ? "pgm" : "ppm"}`);
+    const pnmPath = `${prefix}.${gray ? "pgm" : "ppm"}`;
+    const stat = await fsp.stat(pnmPath);
+    if (stat.size > MAX_PNM_FILE_BYTES) {
+      throw new Error(`Rasterized PNM exceeds maximum file size (${stat.size} > ${MAX_PNM_FILE_BYTES})`);
+    }
+    const buf = await fsp.readFile(pnmPath);
     const img = parsePnm(buf);
     // Detach from the file buffer so the file contents are not retained longer than the pixels need.
     return { ...img, data: Uint8Array.from(img.data) };

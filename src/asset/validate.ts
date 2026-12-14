@@ -11,12 +11,28 @@ const EAN13_RE = /^\d{12}$|^\d{13}$/;
 const UPCA_RE = /^\d{11}$|^\d{12}$/;
 const FULL_DATE_TIME_RE = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/;
 const SVG_START_RE = /^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg(?:\s|>|\/)/i;
-const SVG_SCRIPT_RE = /<script\b/i;
+const SVG_DOCTYPE_OR_ENTITY_RE = /<!(?:DOCTYPE|ENTITY)\b/i;
+const SVG_DISALLOWED_TAG_RE =
+  /<(?:script|foreignObject|iframe|object|embed|audio|video|animate|animateTransform|animateMotion|set)\b/i;
+const SVG_EVENT_HANDLER_RE = /<[^>]*(?:[\s/])on[a-z]+\s*=/i;
+const SVG_DANGEROUS_URI_RE = /(?:\b(?:javascript|vbscript)\s*:|data\s*:\s*(?:text\/html|image\/svg\+xml))/i;
+const SVG_EXTERNAL_REF_RE =
+  /(?:\b(?:xlink:href|href|src)\s*=\s*["']?\s*(?:https?:|file:|ftp:|\/\/)|url\(\s*["']?\s*(?:https?:|file:|ftp:|\/\/)|@import\b)/i;
 
 /** Tolerance in mm when comparing submitted page sizes against stored/background page sizes. */
 export const PAGE_SIZE_TOLERANCE_MM = 0.5;
-/** Max byte length of an SVG block string (5 MB). */
-export const MAX_SVG_BYTES = 5 * 1024 * 1024;
+/** Max byte length of an SVG block string (2 MB). */
+export const MAX_SVG_BYTES = 2 * 1024 * 1024;
+export const MAX_ASSET_PAGES = 200;
+export const MAX_BLOCKS_PER_PAGE = 500;
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_DOC_IMAGE_BYTES = 40 * 1024 * 1024;
+export const MAX_BLOCK_NAME_LENGTH = 256;
+export const MAX_TEXT_CONTENT_LENGTH = 100_000;
+export const MAX_LINK_LENGTH = 2048;
+export const MAX_TABLE_ROWS = 500;
+export const MAX_TABLE_COLS = 50;
+export const MAX_TABLE_CELL_LENGTH = 10_000;
 
 export interface ValidatePagesExpect {
   pageSizes: ReadonlyArray<{ width: number; height: number }>;
@@ -101,6 +117,9 @@ export function validateLinkUrl(raw: unknown): { ok: true; link: string } | { ok
   if (!trimmed) {
     return { ok: true, link: "" };
   }
+  if (trimmed.length > MAX_LINK_LENGTH) {
+    return { ok: false, message: `link exceeds maximum length of ${MAX_LINK_LENGTH} characters.` };
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -135,7 +154,10 @@ export function validateSvgContent(raw: unknown): { ok: true; content: string } 
     return { ok: false, message: "SVG content must not be empty." };
   }
   if (Buffer.byteLength(trimmed, "utf8") > MAX_SVG_BYTES) {
-    return { ok: false, message: "SVG content exceeds maximum size of 5 MB." };
+    return { ok: false, message: "SVG content exceeds maximum size of 2 MB." };
+  }
+  if (SVG_DOCTYPE_OR_ENTITY_RE.test(trimmed)) {
+    return { ok: false, message: "SVG content must not contain DOCTYPE or ENTITY declarations." };
   }
   if (!SVG_START_RE.test(trimmed)) {
     return { ok: false, message: "SVG content must start with an <svg> root element." };
@@ -144,8 +166,17 @@ export function validateSvgContent(raw: unknown): { ok: true; content: string } 
   if (!lower.includes("</svg>") && !/<svg\b[^>]*\/>/i.test(trimmed)) {
     return { ok: false, message: "SVG content must include a closing </svg> tag." };
   }
-  if (SVG_SCRIPT_RE.test(trimmed)) {
-    return { ok: false, message: "SVG content must not contain <script> tags." };
+  if (SVG_DISALLOWED_TAG_RE.test(trimmed)) {
+    return { ok: false, message: "SVG content contains disallowed active or embedded elements." };
+  }
+  if (SVG_EVENT_HANDLER_RE.test(trimmed)) {
+    return { ok: false, message: "SVG content must not contain inline event handlers." };
+  }
+  if (SVG_DANGEROUS_URI_RE.test(trimmed)) {
+    return { ok: false, message: "SVG content contains a disallowed URI scheme." };
+  }
+  if (SVG_EXTERNAL_REF_RE.test(trimmed)) {
+    return { ok: false, message: "SVG content must not reference external URLs." };
   }
   return { ok: true, content: raw };
 }
@@ -267,14 +298,27 @@ export function validateTableContent(
   if (!Array.isArray(parsed)) {
     return { ok: false, message: "table content must be a JSON array of rows." };
   }
+  if (parsed.length > MAX_TABLE_ROWS) {
+    return { ok: false, message: `table cannot exceed ${MAX_TABLE_ROWS} rows.` };
+  }
   for (let r = 0; r < parsed.length; r++) {
     const row = parsed[r];
     if (!Array.isArray(row)) {
       return { ok: false, message: `table row ${r + 1} must be an array of strings.` };
     }
+    if (row.length > MAX_TABLE_COLS) {
+      return { ok: false, message: `table row ${r + 1} cannot exceed ${MAX_TABLE_COLS} columns.` };
+    }
     for (let c = 0; c < row.length; c++) {
-      if (typeof row[c] !== "string") {
+      const cell = row[c];
+      if (typeof cell !== "string") {
         return { ok: false, message: `table cell (${r + 1}, ${c + 1}) must be a string.` };
+      }
+      if (cell.length > MAX_TABLE_CELL_LENGTH) {
+        return {
+          ok: false,
+          message: `table cell (${r + 1}, ${c + 1}) exceeds maximum length of ${MAX_TABLE_CELL_LENGTH} characters.`,
+        };
       }
     }
   }
@@ -361,6 +405,9 @@ export function validatePages(
   if (!Array.isArray(pages)) {
     return { ok: false, error: "pages must be an array." };
   }
+  if (pages.length > MAX_ASSET_PAGES) {
+    return { ok: false, error: `Document cannot exceed ${MAX_ASSET_PAGES} pages.` };
+  }
   if (expect.pageSizes.length === 0) {
     return { ok: false, error: "Document must have at least one page." };
   }
@@ -372,6 +419,7 @@ export function validatePages(
   }
 
   const seenNames = new Set<string>();
+  let totalImageBytes = 0;
 
   for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
     const pageNum = pageIdx + 1;
@@ -398,6 +446,9 @@ export function validatePages(
     if (!Array.isArray(page.blocks)) {
       return { ok: false, error: `Page ${pageNum} blocks must be an array.` };
     }
+    if (page.blocks.length > MAX_BLOCKS_PER_PAGE) {
+      return { ok: false, error: `Page ${pageNum} cannot exceed ${MAX_BLOCKS_PER_PAGE} blocks.` };
+    }
 
     for (let blockIdx = 0; blockIdx < page.blocks.length; blockIdx++) {
       const rawBlock = page.blocks[blockIdx];
@@ -408,6 +459,12 @@ export function validatePages(
 
       if (typeof block.name !== "string" || block.name.trim().length === 0) {
         return { ok: false, error: `Page ${pageNum}, block ${blockIdx + 1} must have a non-empty string name.` };
+      }
+      if (block.name.length > MAX_BLOCK_NAME_LENGTH) {
+        return {
+          ok: false,
+          error: `Page ${pageNum}, block ${blockIdx + 1} name exceeds maximum length of ${MAX_BLOCK_NAME_LENGTH} characters.`,
+        };
       }
       if (seenNames.has(block.name)) {
         return { ok: false, error: `Duplicate block name "${block.name}".` };
@@ -449,11 +506,17 @@ export function validatePages(
         if (typeof block.content !== "string") {
           return { ok: false, error: `Text block "${block.name}" content must be a string.` };
         }
-        if (!isFiniteNum(block.fontSize) || block.fontSize <= 0) {
-          return { ok: false, error: `Text block "${block.name}" fontSize must be a positive finite number.` };
+        if (block.content.length > MAX_TEXT_CONTENT_LENGTH) {
+          return {
+            ok: false,
+            error: `Text block "${block.name}" content exceeds maximum length of ${MAX_TEXT_CONTENT_LENGTH} characters.`,
+          };
         }
-        if (block.lineHeight !== undefined && (!isFiniteNum(block.lineHeight) || block.lineHeight <= 0)) {
-          return { ok: false, error: `Text block "${block.name}" lineHeight must be a positive finite number.` };
+        if (!isFiniteNum(block.fontSize) || block.fontSize <= 0 || block.fontSize > 400) {
+          return { ok: false, error: `Text block "${block.name}" fontSize must be a finite number between 0 and 400.` };
+        }
+        if (block.lineHeight !== undefined && (!isFiniteNum(block.lineHeight) || block.lineHeight <= 0 || block.lineHeight > 20)) {
+          return { ok: false, error: `Text block "${block.name}" lineHeight must be a finite number between 0 and 20.` };
         }
         if (block.characterSpacing !== undefined && !isFiniteNum(block.characterSpacing)) {
           return { ok: false, error: `Text block "${block.name}" characterSpacing must be a finite number.` };
@@ -471,9 +534,13 @@ export function validatePages(
           return { ok: false, error: `Image block "${block.name}" content must be a string.` };
         }
         if (block.content !== "") {
-          const imgCheck = validateImageDataUrl(block.content, `Image block "${block.name}"`);
+          const imgCheck = validateImageDataUrl(block.content, `Image block "${block.name}"`, MAX_IMAGE_BYTES);
           if (!imgCheck.ok) {
             return { ok: false, error: imgCheck.message };
+          }
+          totalImageBytes += imgCheck.byteLength;
+          if (totalImageBytes > MAX_DOC_IMAGE_BYTES) {
+            return { ok: false, error: "Total embedded image size exceeds 40 MB limit." };
           }
         }
       } else if (block.type === "rectangle" || block.type === "ellipse") {
@@ -540,11 +607,14 @@ export function validatePages(
         if (!dtCheck.ok) {
           return { ok: false, error: `Block "${block.name}": ${dtCheck.message}` };
         }
-        if (typeof block.format !== "string" || block.format.trim().length === 0) {
-          return { ok: false, error: `Block "${block.name}" must have a non-empty format string.` };
+        if (typeof block.content === "string" && block.content.length > 256) {
+          return { ok: false, error: `Block "${block.name}" content exceeds maximum length.` };
         }
-        if (!isFiniteNum(block.fontSize) || block.fontSize <= 0) {
-          return { ok: false, error: `Block "${block.name}" fontSize must be a positive finite number.` };
+        if (typeof block.format !== "string" || block.format.trim().length === 0 || block.format.length > 128) {
+          return { ok: false, error: `Block "${block.name}" must have a valid format string.` };
+        }
+        if (!isFiniteNum(block.fontSize) || block.fontSize <= 0 || block.fontSize > 400) {
+          return { ok: false, error: `Block "${block.name}" fontSize must be a finite number between 0 and 400.` };
         }
         if (block.characterSpacing !== undefined && !isFiniteNum(block.characterSpacing)) {
           return { ok: false, error: `Block "${block.name}" characterSpacing must be a finite number.` };
@@ -567,8 +637,13 @@ export function validatePages(
         if (!tblCheck.ok) {
           return { ok: false, error: `Table block "${block.name}": ${tblCheck.message}` };
         }
-        if (!Array.isArray(block.head) || block.head.length === 0 || !block.head.every((h) => typeof h === "string")) {
-          return { ok: false, error: `Table block "${block.name}" head must be a non-empty array of strings.` };
+        if (
+          !Array.isArray(block.head) ||
+          block.head.length === 0 ||
+          block.head.length > MAX_TABLE_COLS ||
+          !block.head.every((h) => typeof h === "string" && h.length <= MAX_TABLE_CELL_LENGTH)
+        ) {
+          return { ok: false, error: `Table block "${block.name}" head must be a valid array of 1-${MAX_TABLE_COLS} strings.` };
         }
         if (
           !Array.isArray(block.headWidthPercentages) ||

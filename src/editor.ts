@@ -2565,13 +2565,17 @@ export class PdfEditor {
         backgroundColor: bg,
         includeText: component.includeText ?? true,
       });
-      wrap.innerHTML = svgMarkup;
-      const svgEl = wrap.querySelector("svg");
-      if (svgEl) {
+      const parsed = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
+      const rootEl = !parsed.querySelector("parsererror") ? parsed.documentElement : null;
+      if (rootEl && rootEl.localName.toLowerCase() === "svg") {
+        const svgEl = document.importNode(rootEl, true) as unknown as SVGSVGElement;
         svgEl.style.width = "100%";
         svgEl.style.height = "100%";
         svgEl.style.display = "block";
         svgEl.style.pointerEvents = "none";
+        wrap.replaceChildren(svgEl);
+      } else {
+        wrap.replaceChildren();
       }
     } catch (err) {
       const fallback = document.createElement("div");

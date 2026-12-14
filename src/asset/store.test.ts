@@ -26,7 +26,7 @@ test("createFromPdf imports fixture into design mode with 17 text blocks and 1 i
   const bytes = await loadFixture();
   const created = await assetStore.createFromPdf(bytes, "maverik-test.pdf");
   assert.ok(created.doc, `expected designMode true, got reason: ${created.report?.reason}`);
-  assert.equal(created.doc.id.length, 20);
+  assert.match(created.doc.id, /^[0-9a-f]{32}$/);
   assert.equal(created.doc.version, 1);
   assert.equal(created.doc.origin, "import");
   assert.equal(created.doc.lastEditedBy, "import");

@@ -2,7 +2,7 @@
 // processes) with Tesseract as the fallback engine.
 export { MAX_OCR_PAGES, ocrPdf } from "./ocr/job.ts";
 export { isOcrAvailable } from "./ocr/availability.ts";
-export { detectScannedPages } from "./ocr/scanned.ts";
+export { detectScannedPages, MAX_SCAN_INSPECT_PAGES } from "./ocr/scanned.ts";
 export type {
   DetectScannedPagesOptions,
   DetectScannedPagesResult,

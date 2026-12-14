@@ -18,6 +18,8 @@ import type { EngineName, PageRecognition, PageTask } from "./types.ts";
 
 export const MAX_OCR_PAGES = 25;
 const MAX_CONCURRENT_OCR_JOBS = 2;
+const MAX_OCR_QUEUE_DEPTH = 10;
+const OCR_QUEUE_TIMEOUT_MS = 60_000;
 const DEFAULT_DPI = 200;
 const LANG_REGEX = /^[a-z]{3}(?:_[a-z]+)?(?:\+[a-z]{3}(?:_[a-z]+)?)*$/;
 
@@ -38,21 +40,38 @@ export type OcrDeps = {
 
 // Process-level concurrency semaphore (max 2 concurrent OCR jobs).
 let activeJobs = 0;
-const waitQueue: Array<() => void> = [];
+const waitQueue: Array<{ resolve: () => void; timer: ReturnType<typeof setTimeout> }> = [];
 
 async function acquireJobSlot(): Promise<() => void> {
   if (activeJobs < MAX_CONCURRENT_OCR_JOBS) {
     activeJobs++;
   } else {
-    await new Promise<void>((resolve) => waitQueue.push(resolve));
+    if (waitQueue.length >= MAX_OCR_QUEUE_DEPTH) {
+      throw new Error("OCR queue is full; try again shortly");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const entry = {
+        resolve,
+        timer: setTimeout(() => {
+          const idx = waitQueue.indexOf(entry);
+          if (idx !== -1) waitQueue.splice(idx, 1);
+          reject(new Error("OCR queue wait timed out"));
+        }, OCR_QUEUE_TIMEOUT_MS),
+      };
+      waitQueue.push(entry);
+    });
   }
   let released = false;
   return () => {
     if (released) return;
     released = true;
     const next = waitQueue.shift();
-    if (next) next();
-    else activeJobs--;
+    if (next) {
+      clearTimeout(next.timer);
+      next.resolve();
+    } else {
+      activeJobs--;
+    }
   };
 }
 

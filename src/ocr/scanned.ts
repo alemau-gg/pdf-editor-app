@@ -3,10 +3,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { DetectScannedPagesOptions, DetectScannedPagesResult } from "./public-types.ts";
 
+export const MAX_SCAN_INSPECT_PAGES = 200;
 const DEFAULT_MIN_DIGITAL_CHARS = 20;
 
 type PdfjsModule = {
-  getDocument(params: { data: Uint8Array; verbosity?: number; standardFontDataUrl?: string; cMapUrl?: string }): {
+  getDocument(params: { data: Uint8Array; verbosity?: number; isEvalSupported?: boolean; standardFontDataUrl?: string; cMapUrl?: string }): {
     promise: Promise<{
       numPages: number;
       getPage(pageNumber: number): Promise<{
@@ -55,6 +56,7 @@ export async function detectScannedPages(
   const loadingTask = pdfjs.getDocument({
     data: bytes.slice(),
     verbosity: 0,
+    isEvalSupported: false,
     ...(standardFontDataUrl ? { standardFontDataUrl } : {}),
     ...(cMapUrl ? { cMapUrl } : {}),
   });
@@ -62,9 +64,10 @@ export async function detectScannedPages(
   try {
     const doc = await loadingTask.promise;
     const totalPages = doc.numPages;
+    const inspectPages = Math.min(totalPages, MAX_SCAN_INSPECT_PAGES);
     const scannedPages: number[] = [];
     const digitalPages: number[] = [];
-    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    for (let pageNum = 1; pageNum <= inspectPages; pageNum++) {
       const page = await doc.getPage(pageNum);
       const content = await page.getTextContent();
       let charCount = 0;

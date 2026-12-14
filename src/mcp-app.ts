@@ -339,7 +339,7 @@ function rememberDocId(id: string) {
 }
 
 async function createStandaloneDoc(body: Record<string, unknown>): Promise<PdfDoc> {
-  const response = await fetch("/api/docs", {
+  const response = await fetch(`${serverBase}/api/docs`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -352,7 +352,7 @@ async function loadStandalone() {
   const id = urlDocId();
   let doc: PdfDoc | null = null;
   if (id) {
-    const response = await fetch(`/api/docs/${encodeURIComponent(id)}`);
+    const response = await fetch(`${serverBase}/api/docs/${encodeURIComponent(id)}`);
     if (response.ok) doc = (await response.json()) as PdfDoc;
   }
   if (!doc) doc = await createStandaloneDoc({});

@@ -146,7 +146,41 @@ function validateBrowserLinkUrl(raw: string): { ok: true; link: string } | { ok:
   };
 }
 
-function validateBrowserSvg(
+const SVG_DISALLOWED_TAGS = new Set([
+  "script",
+  "foreignobject",
+  "iframe",
+  "object",
+  "embed",
+  "animate",
+  "set",
+]);
+
+function hasDangerousSvgUrl(rawValue: string): boolean {
+  const normalized = rawValue.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+  return (
+    normalized.startsWith("javascript:") ||
+    normalized.startsWith("vbscript:") ||
+    normalized.startsWith("data:text/html") ||
+    normalized.startsWith("http:") ||
+    normalized.startsWith("https:") ||
+    normalized.startsWith("file:") ||
+    normalized.startsWith("//")
+  );
+}
+
+function hasDangerousCssUrl(cssText: string): boolean {
+  for (const match of cssText.matchAll(/url\(\s*(['"]?)([^)'"]*)\1\s*\)/gi)) {
+    const target = (match[2] ?? "").trim();
+    if (!target) continue;
+    if (!target.startsWith("#") || hasDangerousSvgUrl(target)) {
+      return true;
+    }
+  }
+  return /@import\b/i.test(cssText);
+}
+
+export function validateBrowserSvg(
   raw: string,
 ): { ok: true; content: string; width: number; height: number } | { ok: false; message: string } {
   const trimmed = raw.trim();
@@ -155,6 +189,9 @@ function validateBrowserSvg(
   }
   if (new TextEncoder().encode(trimmed).byteLength > MAX_SVG_BYTES) {
     return { ok: false, message: "SVG content exceeds maximum size of 5 MB." };
+  }
+  if (/<!(?:DOCTYPE|ENTITY)\b/i.test(trimmed)) {
+    return { ok: false, message: "SVG content must not contain DOCTYPE or ENTITY declarations." };
   }
   if (!SVG_START_RE.test(trimmed)) {
     return { ok: false, message: "SVG content must start with an <svg> root element." };
@@ -173,19 +210,25 @@ function validateBrowserSvg(
   if (!rootEl || rootEl.localName.toLowerCase() !== "svg") {
     return { ok: false, message: "SVG content must have an <svg> root element." };
   }
-  if (rootEl.querySelector("script")) {
-    return { ok: false, message: "SVG content must not contain <script> tags." };
-  }
   const elements = [rootEl, ...Array.from(rootEl.querySelectorAll("*"))];
   for (const el of elements) {
+    const tagName = (el.localName || el.tagName).toLowerCase();
+    if (SVG_DISALLOWED_TAGS.has(tagName)) {
+      return { ok: false, message: `SVG content must not contain <${tagName}> elements.` };
+    }
+    if (tagName === "style" && hasDangerousCssUrl(el.textContent ?? "")) {
+      return { ok: false, message: "SVG <style> must not reference external or dangerous URLs." };
+    }
     for (const attr of Array.from(el.attributes)) {
       const attrName = attr.name.toLowerCase();
-      const attrVal = attr.value.trim().toLowerCase();
       if (attrName.startsWith("on")) {
         return { ok: false, message: `SVG content must not contain event handler attribute "${attr.name}".` };
       }
-      if ((attrName === "href" || attrName === "xlink:href" || attrName === "src") && attrVal.startsWith("javascript:")) {
-        return { ok: false, message: "SVG content must not contain javascript: URLs." };
+      if ((attrName === "href" || attrName === "xlink:href" || attrName === "src") && hasDangerousSvgUrl(attr.value)) {
+        return { ok: false, message: "SVG content must not contain dangerous or external URLs." };
+      }
+      if (attrName === "style" && hasDangerousCssUrl(attr.value)) {
+        return { ok: false, message: "SVG style attribute must not contain external or dangerous URLs." };
       }
     }
   }
