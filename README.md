@@ -1,224 +1,149 @@
-# Langdock PDF editor (MCP App)
+# Langdock PDF Editor (MCP App)
 
-Sister app of the slide canvas: same chrome, same behaviour, for PDFs. The
-user attaches a PDF in chat, the agent opens it, and the file shows as an
-editable document inside the conversation.
+An interactive PDF editor built as an MCP App and standalone web application. Users attach a PDF in chat (or open it in the browser), and both the user and the AI model can inspect, edit, annotate, fill forms, OCR, split, merge, compress, and export the document.
 
-## Two modes
+## How It Works: Two Editing Modes
 
-- **Design mode** (`open_asset_editor`): the PDF is imported on the server
-  into editable text and image blocks over a background PDF. The blocks open
-  in a pdfme Designer. The model and the user edit the same document.
-- **Touch-up mode** (`open_pdf_editor`): the overlay editor described below
-  (annotate, sign, page operations). It is also the automatic fallback when
-  `open_asset_editor` gets a PDF the importer cannot handle (result has
-  `mode: "touchup"` and the reason).
+- **Design mode (`open_asset_editor`)** — Imports a PDF on the server into editable blocks (text, images, shapes, QR/barcodes, tables, SVGs, form-like fields) over a cleaned vector background PDF, rendered in a full-featured Designer UI (`@pdfme/ui`). The model and user collaborate on the same versioned document with conflict detection and lossless round-trip export. If a PDF cannot be imported into design mode (for example, encrypted, rotated, scanned, or vector-only documents), it automatically falls back to touch-up mode (`mode: "touchup"` with the reason).
+- **Touch-up mode (`open_pdf_editor`)** — Non-destructive overlay and page editor built on `pdf.js` and `pdf-lib`. Original pages (vectors, fonts, links) are preserved while edits, annotations, signatures, redactions, watermarks, headers/footers, form values, and page operations are applied on top.
 
+## Features
 
-## Touch-up mode: what you can do
+### Design Mode
+- **Lossless reopen & PDF import**: Restores previously exported PDFs via an embedded editable-source JSON attachment, or imports standard PDFs by extracting text blocks and images onto a clean background PDF (preserving vector shapes, rules, and color bars).
+- **Rich block types**: Text (with font family, size, color, alignment, vertical alignment, line height, character spacing, background color), images (PNG/JPEG), rectangles, ellipses, lines, QR codes, linear barcodes (`code128`, `ean13`, `code39`, `upca`, `pdf417`), tables, SVGs, dates, times, checkboxes, radio groups, and clickable URI links (`http:`, `https:`, `mailto:`).
+- **Page & layout operations**: Add, duplicate, delete, and reorder pages; align, distribute, move, resize, and reorder blocks (z-order); snap-to-grid, zoom controls, undo/redo.
+- **Model + UI collaboration**: Optimistic concurrency via `version` / `baseVersion`, automatic UI sync (800 ms autosave, 1.5 s polling), and concise model context diffs on user saves (never leaking image base64 data).
+- **Clean or editable export**: Exports with embedded font subsets and editable-source attachment by default, or `clean: true` to omit the source attachment.
 
-- **Edit text** (E): click a line of the original and rewrite it. The line is
-  covered with a page-coloured rectangle and an editable text layer with the
-  same words, size and weight sits on top.
-- Add **text**, **images**, **rectangles**, **highlights** (multiply blend),
-  **whiteouts**
-- **Sign** (S): draw a signature or type your name in a cursive face (Dancing
-  Script, Caveat, Great Vibes), black or blue ink. Placed as a transparent
-  image layer; the last signature is remembered for one-click reuse.
-- Move, resize, nudge, duplicate, reorder layers; undo/redo
-- Pages: reorder, rotate, duplicate, delete, add blank
-- Document (properties panel with no layer selected):
-  **Split after this page** (two downloads, edits kept in each part),
-  **Merge PDF…** (append another PDF's pages to this document),
-  **Compress** (light / medium / strong; opens the smaller copy)
-- Download: the original pages are copied as-is (vectors, fonts, links stay
-  intact) and the edits are drawn on top with pdf-lib
+### Touch-Up Mode
+- **Inline text rewrite**: Click any original text line to cover it with a page-colored patch and edit an aligned overlay text layer (supports bundled Regular/Bold fonts as well as standard Helvetica).
+- **Annotations & markup**: Text boxes, images, rectangles (with optional rounded corners), highlights (multiply blend), whiteouts, true redactions (rasterizing underlying page content via `pdftoppm` or client snapshots), stamps, arrows, freehand pen strokes, QR/barcodes, and clickable links.
+- **Signatures**: Draw a signature or type your name in cursive styles (Dancing Script, Caveat, Great Vibes) in black or blue ink, saved for one-click reuse.
+- **Page & document tools**: Reorder, rotate (90°/180°/270°), crop, duplicate, delete, and insert blank pages; find text; apply watermarks, headers/footers, page numbers, and PDF metadata.
+- **AcroForm support**: Inspect interactive PDF form fields (`text`, `checkbox`, `radio`, `dropdown`, `list`) and fill or flatten them via the UI or `apply_pdf_edits`.
+- **OCR (`ocr_pdf`)**: Detect scanned pages and run Tesseract OCR to embed an invisible searchable text layer while keeping page visuals untouched (with auto-orientation support).
+- **Split, merge & compress**: Split by page cut or ranges (`"1-3"`, `"4-"`), merge multiple PDFs while preserving staged edits, and compress images inside PDFs (`light`, `medium`, `strong`).
 
-## Stack
+## Prerequisites
 
-- `pdfjs-dist` renders pages and reads text positions in the browser
-  (main-thread worker, because the app runs inside the host's sandboxed iframe)
-- `pdf-lib` writes the result, in the browser-independent `src/pdf-export.ts`
-  that the MCP tool and the Download button share; `src/pdf-pages.ts` does
-  the page copying for merge and split
-- `sharp` (server only, `src/pdf-compress.ts`) downsamples and re-encodes
-  the images inside a PDF for compression; the pages are then copied into a
-  fresh document so unreferenced objects fall away
-- Design mode: `pdfjs-dist` (Node, legacy build) for the importer,
-  `@pdfme/ui` for the Designer, `@pdfme/generator` and `@pdfme/schemas` for
-  export, `fontkit` for font metrics. `@pdfme/converter` is replaced by a
-  small shim (`src/pdfme-converter-shim.ts`) that renders the background
-  with pdf.js
-- Express + `@modelcontextprotocol/sdk` + `ext-apps`, Vite single-file build
+- **Node.js** `>= 20` and **pnpm** `10` (via Corepack or global install)
+- **System binaries** (required for server-side OCR and true redaction fallback; also included in the provided `Dockerfile`):
+  - `poppler-utils` (`pdftoppm`, `pdffonts`)
+  - `tesseract-ocr` plus desired language data packages (for example `tesseract-ocr-deu`, `tesseract-ocr-fra`, `tesseract-ocr-spa`, `tesseract-ocr-ita`)
 
-## Tools
+Example installation on Debian/Ubuntu:
 
-| Tool | UI tool | For |
+```sh
+sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr
+```
+
+## Setup & Run
+
+### Local Development
+
+```sh
+cp .env.example .env
+pnpm install
+pnpm build          # Builds the single-file UI into dist/mcp-app.html
+pnpm start          # Starts server at http://localhost:8789/editor and MCP at /mcp
+```
+
+Development watch mode (rebuilds UI and restarts server on changes):
+
+```sh
+pnpm dev
+```
+
+### Verification & Utility Scripts
+
+| Command | Requirements | Description |
 | --- | --- | --- |
-| `open_asset_editor` | yes | Design mode. `file` or `docId` (asset or overlay doc id), optional `title`. Falls back to touch-up mode if the import is not possible |
-| `open_pdf_editor` | yes | Touch-up mode. `file`, `docId` to reopen, or nothing for a blank A4 |
-| `merge_pdfs` | yes | `files` (attached PDFs) and/or `docIds`, in order. Opens the merged doc in the touch-up editor; edits of merged docs are kept |
-| `save_doc` | yes (app only) | Internal, called by the touch-up UI. The model must not call it |
-| `get_asset` | no | Read a design-mode asset: version, and per page every block with geometry in mm, font, size, colour, alignment and full text. Images: type and size only |
-| `apply_asset_edits` | no | Change an asset with an `ops` list and `baseVersion`; optional `images` for image ops |
-| `export_asset` | no | Resource link to the exported PDF (`file:///asset/{docId}.pdf`) |
-| `export_pdf` | no | Resource link to the edited PDF (`file:///pdf/{docId}.pdf`). Also takes an asset `docId` |
-| `split_pdf` | no | `file` or `docId`, plus `afterPage` (two parts) or `ranges` like `["1-3", "4-"]`. One resource link per part; each part is also a doc |
-| `compress_pdf` | no | `file` or `docId`, `level` light / medium / strong. Returns the smaller file as a new doc with a resource link |
+| `./node_modules/.bin/tsc --noEmit` | | TypeScript typecheck |
+| `pnpm test` | `poppler-utils`, `tesseract-ocr` (for OCR/redaction tests) | Runs unit, security, and in-memory MCP tests (`tsx --test`) |
+| `pnpm build` | | Vite single-file build into `dist/mcp-app.html` |
+| `pnpm smoke:mcp [baseUrl]` | Running server (default `http://localhost:8789`) | Exercises the MCP tools end to end over `/mcp` |
+| `pnpm smoke:ui [baseUrl]` | Running server (default `http://127.0.0.1:8789`), Chrome/Chromium (`CHROME` env or system browser), `pdftotext` | Drives the UI in headless Chrome across design mode, touch-up mode, sync/conflict, and sandboxed iframe |
+| `pnpm fidelity <in.pdf> [outDir]` | `poppler-utils` (`pdftoppm`, `pdffonts`) | Imports and exports a PDF, rasterizes both at 100 dpi, and reports pixel diffs, blocks, and fonts |
 
-`export_pdf`, `split_pdf`, `compress_pdf` and `merge_pdfs` also accept an
-asset `docId`: the asset is exported to PDF first, then handled as a file.
+### Docker
 
-Everything is scoped by `docId`; there is no server-wide current document.
-Docs and assets expire after 7 days (in memory).
+The included `Dockerfile` builds the app and packages it on `node:22-slim` with `poppler-utils` and `tesseract-ocr` pre-installed (listening on port `8080` by default):
 
-Compression re-encodes 8-bit RGB / gray images (Flate or JPEG) to JPEG at a
-pixel cap: light 2400 px / q85, medium 1600 px / q72, strong 1000 px / q55.
-Stencil masks, indexed / CMYK images, and images with a `Decode` array are
-left alone; images with a soft mask are re-encoded but not resized. Text and
-vectors are never touched. Form fields and outlines do not survive the page
-copy (same as every export from this editor).
+```sh
+docker build -t langdock-pdf-editor .
+docker run --rm -p 8080:8080 -e REQUIRE_MCP_AUTH=true -e MCP_AUTH_TOKEN=your-secret-token langdock-pdf-editor
+```
 
-## Design mode
+## Deployment & Security Hardening
 
-1. **Open.** `open_asset_editor` first looks for an embedded source in the
-   PDF (`maverik-editor-source.json`, written by our own export). If found,
-   the exact blocks and background are restored.
-2. **Import.** Otherwise the pdf.js importer runs on the server. It reads text
-   and image positions, builds one pdfme block per text line group and per
-   image, and writes a background PDF: the original with that text and those
-   images removed. Vector shapes, rules and colour bars stay in the
-   background. Block names are `p{page}-t{n}` and `p{page}-img{n}`, 1-based,
-   in reading order. Units are mm. Text blocks are widened into the free space
-   on their right when that does not change the original line breaks.
-3. **Fallback.** If the PDF is encrypted, has no text or image to import, has
-   rotated pages, or text and operators cannot be aligned, the import reports
-   `designMode: false` with a reason and the touch-up editor opens instead.
-4. **Edit (model).** `get_asset` returns the blocks and the current `version`.
-   `apply_asset_edits` takes that version as `baseVersion` and a list of ops:
-   `set_text`, `set_image`, `set_style`, `move`, `resize`, `add_block`,
-   `delete_block`. An op that fails is skipped and reported; the others
-   apply. If `baseVersion` is not current, the call fails with "document
-   changed (now version N)"; call `get_asset` and retry. Always read before
-   writing.
-5. **Edit (user).** The Designer autosaves 800 ms after the last change with
-   `PUT /api/assets/:id` and its `baseVersion`. It polls
-   `GET /api/assets/:id/version` every 1.5 s and loads the new document when
-   the model changed it. On a conflict the server version wins and the
-   pending local edit is dropped. After a save the model gets a short diff as
-   model context (text up to 200 characters; never image data).
-6. **Export.** `export_asset` and the Download button render the blocks over
-   the background with `@pdfme/generator`. The fonts are embedded as subsets
-   and `maverik-editor-source.json` is attached. Opening that PDF again
-   restores the same blocks and background.
+Configure behavior via environment variables (see `.env.example`):
 
-Every accepted change raises `version` by 1. A change with no effective
-difference does not.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `8789` (`8080` in Docker) | HTTP listening port |
+| `PUBLIC_URL` | Derived from request host | Canonical public base URL (e.g. `https://pdf.example.com`) used for download links and CSP/CORS origin matching |
+| `MCP_AUTH_TOKEN` | unset | Bearer token required on `/mcp` when set (`Authorization: Bearer <token>`) |
+| `REQUIRE_MCP_AUTH` | `false` | Set to `true` to refuse startup without `MCP_AUTH_TOKEN` and return `503` if unconfigured (recommended for public deployments) |
+| `DISABLE_STANDALONE_CREATE` | `false` | Set to `true` to block unauthenticated `POST /api/docs` and `POST /api/assets` with `403` (requests with a valid `MCP_AUTH_TOKEN` Bearer header still succeed) |
+| `TRUST_PROXY` | `false` | Express `trust proxy` setting (`false`, `true`, hop count, or CIDR/IP). Enable behind a reverse proxy for `X-Forwarded-*` and per-client rate limiting |
+| `ALLOWED_HOSTS` | unset | Comma-separated allowlist of `Host[:port]` values accepted when deriving `PUBLIC_URL` from request headers |
+| `ALLOWED_ORIGINS` | unset | Comma-separated allowlist of additional CORS origins permitted for `/api` and `/mcp` (the server origin and `"null"` for sandboxed MCP iframes are always allowed) |
+| `RATE_LIMIT_MAX` | `60` (`/api` heavy) / `240` (`/mcp`) | Overrides the per-IP requests-per-minute limit on rate-limited endpoints |
+| `DOC_STORE_MAX_BYTES` | `536870912` (512 MiB) | Max total memory for stored touch-up documents before oldest-first eviction |
+| `ASSET_STORE_MAX_BYTES` | `536870912` (512 MiB) | Max total memory for stored design-mode assets before oldest-first eviction |
+| `SNAPSHOT_STORE_MAX_BYTES` | `268435456` (256 MiB) | Max total memory for temporary download snapshots |
+| `MAX_SNAPSHOT_COUNT` | `200` | Max number of cached download snapshots (15-minute TTL) |
 
 ## Fonts
 
-Fonts live in `fonts/`. `fonts/fonts.json` lists the static `.ttf` font files
-(one is the fallback) and the rules that map font names found in a PDF to a
-registry key.
+Static `.ttf` font files live in `fonts/` and are mapped via `fonts/fonts.json`. Out of the box, 47 faces across 19 open-source families (SIL OFL 1.1, see `fonts/OFL.txt`) are bundled, including metric-compatible replacements for common office/PDF fonts (`Carlito` for Calibri, `LiberationSerif` for Times New Roman, `LiberationMono` for Courier, `NotoSans` for Helvetica/Arial).
 
-Shipped out of the box (47 faces across 19 families, all SIL OFL 1.1 in
-`fonts/OFL.txt`):
+To bundle custom or corporate brand fonts in your own deployment, add the `.ttf` files to `fonts/`, register them in `fonts/fonts.json` (keeping exactly one `"fallback": true`), and restart the server. See [fonts/README.md](fonts/README.md) for details.
 
-- **Sans-serif:** `NotoSans` (`NotoSans-Regular` fallback, Bold, Italic,
-  BoldItalic), `Inter`, `Roboto`, `OpenSans`, `Lato`, `Montserrat`, `Poppins`,
-  `SourceSans3`, `IBMPlexSans`, `DMSans`, `FiraSans`, `WorkSans`, and `Carlito`
-  (metric-compatible with Calibri)
-- **Serif:** `NotoSerif`, `LiberationSerif` (metric-compatible with Times New
-  Roman), `Merriweather`, `PlayfairDisplay`
-- **Monospace:** `LiberationMono` (metric-compatible with Courier),
-  `JetBrainsMono`
+## Architecture & Tools Overview
 
-Standard PDF/Office names (`Helvetica`, `Arial`, `Calibri`, `Times-Roman`,
-`TimesNewRoman`, `Courier`) and family weight/style variants resolve to the
-closest shipped face; unmapped names fall back to `NotoSans-Regular` (or
-`NotoSans-Bold` / `NotoSans-Italic` / `NotoSans-BoldItalic`). Mappings that are
-not exact are listed as warnings in the import report. An unknown `fontName`
-in a block is exported with the fallback.
+### Stack
+- **Server (`main.ts`, `server.ts`)**: Express + `@modelcontextprotocol/sdk` (`StreamableHTTPServerTransport`) + `@modelcontextprotocol/ext-apps`.
+- **Frontend (`mcp-app.html`, `src/mcp-app.ts`, `src/asset-editor.ts`, `src/editor.ts`)**: Bundled with Vite + `vite-plugin-singlefile` into `dist/mcp-app.html` so it works inside sandboxed MCP host iframes as well as standalone at `/editor`.
+- **PDF & Image Processing**: `pdfjs-dist` (browser rendering + Node legacy build for design-mode import), `pdf-lib`, `@pdfme/ui` / `@pdfme/generator` / `@pdfme/schemas` (with `src/pdfme-converter-shim.ts`), `fontkit`, `bwip-js`, and `sharp`.
 
-**Customer custom/brand fonts:** Customers are expected to upload/bundle their
-own custom or corporate brand `.ttf` fonts into `fonts/` and register them in
-`fonts/fonts.json` in their own deployment wherever needed (proprietary or
-licensed fonts are not redistributed in this repository). Keep exactly one
-`"fallback": true` and restart the server — no code change is required. Steps
-and a commented example: [fonts/README.md](fonts/README.md). Only registry
-fonts can be chosen in the Designer.
+### MCP Tools
 
-## HTTP routes
-
-Design mode (no auth, like `/api/docs`):
-
-| Route | Returns |
-| --- | --- |
-| `POST /api/assets` | Body `{ fileName, base64, title? }`. Standalone import: `{ mode: "design", doc }` or `{ mode: "touchup", report }` |
-| `GET /api/assets/:id` | `{ doc }` or 404 |
-| `GET /api/assets/:id/version` | `{ version, lastEditedBy }` or 404 |
-| `GET /api/assets/:id/background.pdf` | Background PDF bytes |
-| `PUT /api/assets/:id` | Body `{ baseVersion, pages }`. 200 `{ doc }`; 400 `{ error }` if the pages fail validation (page count and size, unique block names, finite geometry, registry font, PNG/JPEG data URL); 409 `{ error: "conflict", doc }` with the server document; 404 |
-| `GET /api/assets/:id/export.pdf` | Exported PDF as attachment |
-| `GET /api/fonts` | `{ fonts: [{ key, url, fallback }] }` |
-| `GET /fonts/:file` | TTF bytes, only for files in the registry; `max-age=3600` |
-
-`/editor?asset=<id>` opens design mode for that asset in the standalone page.
-
-## Run
-
-```sh
-pnpm install
-pnpm build
-pnpm start          # http://localhost:8789/editor, MCP at /mcp
-pnpm dev            # watch build + server
-pnpm test           # unit and MCP tests, no server needed
-```
-
-Scripts:
-
-| Script | Needs | What it does |
+| Tool | UI | Description |
 | --- | --- | --- |
-| `pnpm build` | | Vite single-file build into `dist/mcp-app.html` |
-| `pnpm test` | | `tsx --test` over `src/*.test.ts` and `src/asset/*.test.ts` |
-| `pnpm smoke:mcp [baseUrl]` | running server (default `http://localhost:8789`) | Calls the tools over `/mcp` end to end |
-| `pnpm smoke:ui [baseUrl]` | running server (default `http://127.0.0.1:8789`), Chrome (`CHROME` env, default `/opt/langdock-browser/chrome-linux64/chrome`), `pdftotext` | Drives the design UI in headless Chrome: open, edit, drag, style, add text, model edit sync, conflict, download, sandboxed iframe, touch-up |
-| `pnpm fidelity <in.pdf> [outDir]` | poppler tools (`pdftoppm`, `pdffonts`) | Imports and exports a PDF, rasterises both at 100 dpi, reports differing pixels, block counts and fonts |
+| `open_asset_editor` | yes | Open a PDF in design mode (`file` or `docId`). Automatically falls back to touch-up mode if the PDF cannot be imported as editable blocks |
+| `get_asset` | no | Read a design-mode asset's `version`, page sizes, and all block properties (without image base64 payloads) |
+| `apply_asset_edits` | no | Apply structured ops (`set_text`, `set_image`, `set_style`, `set_table`, `set_link`, `move`, `resize`, `add_block`, `delete_block`, `align`, `distribute`, `reorder_block`, `add_page`, `duplicate_page`, `delete_page`, `move_page`) with optimistic `baseVersion` locking |
+| `export_asset` | no | Export a design-mode asset to PDF (`file:///asset/{docId}.pdf`), embedding editable source unless `clean: true` |
+| `open_pdf_editor` | yes | Open a PDF (or blank A4) in touch-up mode |
+| `apply_pdf_edits` | no | Apply touch-up edits (`set_watermark`, `set_metadata`, `set_header_footer`, `set_form_values`, `set_flatten_forms`, `rotate_page`, `crop_page`, `delete_page`, `move_page`, `add_page`, `add_component`, `update_component`, `delete_component`) |
+| `get_pdf_forms` | no | Inspect interactive AcroForm fields, current/staged values, and widget geometry |
+| `export_pdf` | no | Export a touch-up document or design-mode asset to PDF (`file:///pdf/{docId}.pdf`) |
+| `split_pdf` | no | Split a PDF by `afterPage` or `ranges` (for example `["1-3", "4-"]`) into new documents and resource links |
+| `merge_pdfs` | yes | Combine multiple PDFs (`files` and/or `docIds`) in order and open the merged result |
+| `compress_pdf` | no | Downsample and re-encode PDF images (`light`, `medium`, `strong`) while leaving text and vectors untouched |
+| `ocr_pdf` | no | Run Tesseract OCR on scanned pages to produce a searchable touch-up PDF |
+| `save_doc` | yes | App-only internal tool called by the touch-up UI to persist edits (not intended for model calls) |
 
-Standalone: drop a PDF onto the page to open it.
-
-Env: `PORT`, `ASSET_STORE_MAX_BYTES`, `MCP_AUTH_TOKEN` (optional bearer for `/mcp`), `PUBLIC_URL` (also `RAILWAY_PUBLIC_DOMAIN`).
+### Key HTTP Routes
+- `GET /health` — Health check (`ok`)
+- `GET /`, `GET /editor` — Standalone editor UI (`?asset=<id>` or `?doc=<id>`)
+- `POST /mcp`, `GET /mcp`, `DELETE /mcp` — MCP Streamable HTTP transport
+- `/api/assets/*` — Design-mode REST API (`POST /api/assets`, `GET /api/assets/:id`, `GET /api/assets/:id/version`, `GET /api/assets/:id/background.pdf`, `PUT /api/assets/:id`, `POST /api/assets/:id/pages`, `GET /api/assets/:id/export.pdf`)
+- `/api/docs/*` — Touch-up REST API (`POST /api/docs`, `GET /api/docs/:id`, `GET /api/docs/:id/file`, `PUT /api/docs/:id`, `POST /api/docs/:id/split`, `POST /api/docs/:id/merge`, `POST /api/docs/:id/compress`, `GET /api/docs/:id/scanned`, `POST /api/docs/:id/ocr`, `GET /api/docs/:id/forms`, `POST /api/docs/:id/extract`)
+- `GET /api/fonts`, `GET /fonts/:file` — Font registry and static `.ttf` files
+- `POST /api/snapshots`, `GET /download/:id` — Temporary download snapshot endpoints
 
 ## Limits
 
-Design mode:
-
-- One font, size and colour per block. Mixed styles inside a paragraph are
-  normalised to the dominant font, with a warning
-- No reflow: longer text does not push blocks below it
-- Rotated pages are not imported (touch-up mode opens instead). Rotated or
-  skewed text, text inside form XObjects and inline images stay in the
-  background
-- Images are PNG or JPEG. Other encodings (for example CMYK, JBIG2, JPX) stay
-  in the background with a warning
-- Page count is fixed by the background PDF
-- Fonts: registry fonts only. A PDF font that is not in the registry is
-  replaced by the fallback, so the typeface differs from the original
-- Assets are kept in memory with a 7-day expiry, a 40 MB cap per PDF and a
-  total cap of 512 MB (`ASSET_STORE_MAX_BYTES`, oldest asset evicted first);
-  a restart clears them
-- `apply_asset_edits` images: 10 MB each, 20 per call, 40 MB per call
-- Designer overflow display can differ from the exported PDF; the export is
-  the result
-- The bundle grows: `dist/mcp-app.html` is about 8.7 MB (2.9 MB gzip),
-  up from about 2.0 MB (0.6 MB gzip), because pdfme UI is inlined in the
-  single file
-- Tested with the standalone page, the smoke scripts and a sandboxed iframe
-  harness. Not tested in a real MCP host
-
-Touch-up mode:
-
-- Edited text is exported in Helvetica (regular/bold); non-Latin characters
-  the standard font cannot encode become `?`
-- No reflow of the original text: an "edit" is cover + new text
-- Rounded corners on rectangles are editor-only
+- **In-memory storage**: Documents and assets expire after 7 days (15 minutes for download snapshots) and are bounded by the configured `*_MAX_BYTES` / `MAX_SNAPSHOT_COUNT` caps; restarting the server clears state.
+- **File size caps**: 40 MB max per input/exported PDF; in `apply_asset_edits`, up to 10 MB per image, 20 images per call, and 40 MB total per call.
+- **Design mode**:
+  - One font, size, and color per text block (mixed inline styles are normalized to the dominant font with a warning).
+  - No automatic text reflow across blocks.
+  - Rotated pages, encrypted PDFs, and full-page scans fall back to touch-up mode.
+  - Only registry fonts (`fonts/fonts.json`) are selectable in the Designer.
+- **Touch-up mode**:
+  - Rewritten original lines are covered with a page-colored rectangle and overlaid with new text (no reflow of surrounding original text).
+  - Rounded rectangle corners are editor-only.

@@ -43,7 +43,7 @@ async function main() {
   let resourceUri = "";
   let downloadUrl = "";
   let exportedBase64 = "";
-  const editedHeadline = "SMOKE TEST HEADLINE — MaVeriK";
+  const editedHeadline = "SMOKE TEST HEADLINE — PDF Editor";
 
   try {
     await step("connect to MCP server", async () => {

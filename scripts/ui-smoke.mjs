@@ -2,7 +2,7 @@
 // Usage: [SMOKE_IMG_DIR=<dir>] node scripts/ui-smoke.mjs [baseUrl]   (default http://127.0.0.1:8789)
 // Start the server first: npx tsx main.ts (or PORT=8790 npx tsx main.ts).
 // Screenshots go to SMOKE_IMG_DIR, or to a temp dir that is printed at the end.
-// Needs Chrome (CHROME env, default /opt/langdock-browser/chrome-linux64/chrome) and pdftotext.
+// Needs Chrome/Chromium (CHROME env or a system-installed browser) and pdftotext.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { execFileSync } from "node:child_process";
@@ -64,8 +64,30 @@ async function modelSetText(id, blockName, text) {
 }
 
 // ---- browser helpers ----
+function resolveChromePath() {
+  if (process.env.CHROME) return process.env.CHROME;
+  const candidates = [
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  for (const bin of ["google-chrome", "chromium", "chromium-browser"]) {
+    try {
+      const found = execFileSync("which", [bin], { encoding: "utf8" }).trim();
+      if (found) return found;
+    } catch {
+      // not on PATH
+    }
+  }
+  throw new Error("Chrome/Chromium executable not found. Set CHROME=/path/to/chrome.");
+}
+
 const browser = await puppeteer.launch({
-  executablePath: process.env.CHROME ?? "/opt/langdock-browser/chrome-linux64/chrome",
+  executablePath: resolveChromePath(),
   headless: true,
   args: ["--no-sandbox", "--disable-gpu"],
 });
