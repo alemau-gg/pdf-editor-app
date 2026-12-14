@@ -22,15 +22,15 @@ An interactive PDF editor built as an MCP App and standalone web application. Us
 - **Signatures**: Draw a signature or type your name in cursive styles (Dancing Script, Caveat, Great Vibes) in black or blue ink, saved for one-click reuse.
 - **Page & document tools**: Reorder, rotate (90°/180°/270°), crop, duplicate, delete, and insert blank pages; find text; apply watermarks, headers/footers, page numbers, and PDF metadata.
 - **AcroForm support**: Inspect interactive PDF form fields (`text`, `checkbox`, `radio`, `dropdown`, `list`) and fill or flatten them via the UI or `apply_pdf_edits`.
-- **OCR (`ocr_pdf`)**: Detect scanned pages and run Tesseract OCR to embed an invisible searchable text layer while keeping page visuals untouched (with auto-orientation support).
+- **OCR (`ocr_pdf`)**: Detect scanned pages and run OCR (PP-OCR ONNX models in isolated worker processes, with Tesseract as fallback) to embed an invisible searchable text layer while keeping page visuals untouched (with auto-orientation support).
 - **Split, merge & compress**: Split by page cut or ranges (`"1-3"`, `"4-"`), merge multiple PDFs while preserving staged edits, and compress images inside PDFs (`light`, `medium`, `strong`).
 
 ## Prerequisites
 
 - **Node.js** `>= 20` and **pnpm** `10` (via Corepack or global install)
 - **System binaries** (required for server-side OCR and true redaction fallback; also included in the provided `Dockerfile`):
-  - `poppler-utils` (`pdftoppm`, `pdffonts`)
-  - `tesseract-ocr` plus desired language data packages (for example `tesseract-ocr-deu`, `tesseract-ocr-fra`, `tesseract-ocr-spa`, `tesseract-ocr-ita`)
+  - `poppler-utils` (`pdftoppm`, `pdfimages`, `pdffonts`)
+  - `tesseract-ocr` plus desired language data packages (for example `tesseract-ocr-deu`, `tesseract-ocr-fra`, `tesseract-ocr-spa`, `tesseract-ocr-ita`) as fallback OCR engine
 
 Example installation on Debian/Ubuntu:
 
@@ -45,6 +45,7 @@ sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr
 ```sh
 cp .env.example .env
 pnpm install
+pnpm ocr:models      # Optional: downloads and verifies PP-OCR ONNX models under models/ocr/
 pnpm build          # Builds the single-file UI into dist/mcp-app.html
 pnpm start          # Starts server at http://localhost:8789/editor and MCP at /mcp
 ```
@@ -60,7 +61,8 @@ pnpm dev
 | Command | Requirements | Description |
 | --- | --- | --- |
 | `./node_modules/.bin/tsc --noEmit` | | TypeScript typecheck |
-| `pnpm test` | `poppler-utils`, `tesseract-ocr` (for OCR/redaction tests) | Runs unit, security, and in-memory MCP tests (`tsx --test`) |
+| `pnpm test` | `poppler-utils`, `tesseract-ocr` (for OCR/redaction tests) | Runs unit, security, OCR, and in-memory MCP tests (`tsx --test`) |
+| `pnpm ocr:models [--check]` | Network (for download) | Downloads or verifies the sha256-pinned PP-OCR ONNX models |
 | `pnpm build` | | Vite single-file build into `dist/mcp-app.html` |
 | `pnpm smoke:mcp [baseUrl]` | Running server (default `http://localhost:8789`) | Exercises the MCP tools end to end over `/mcp` |
 | `pnpm smoke:ui [baseUrl]` | Running server (default `http://127.0.0.1:8789`), Chrome/Chromium (`CHROME` env or system browser), `pdftotext` | Drives the UI in headless Chrome across design mode, touch-up mode, sync/conflict, and sandboxed iframe |
@@ -68,7 +70,7 @@ pnpm dev
 
 ### Docker
 
-The included `Dockerfile` builds the app and packages it on `node:22-slim` with `poppler-utils` and `tesseract-ocr` pre-installed (listening on port `8080` by default):
+The included `Dockerfile` builds the app, fetches and verifies the PP-OCR models, and packages it on `node:22-slim` with `poppler-utils` and `tesseract-ocr` pre-installed (listening on port `8080` by default):
 
 ```sh
 docker build -t langdock-pdf-editor .
@@ -95,6 +97,30 @@ Configure behavior via environment variables (see `.env.example`):
 | `SNAPSHOT_STORE_MAX_BYTES` | `268435456` (256 MiB) | Max total memory for temporary download snapshots |
 | `MAX_SNAPSHOT_COUNT` | `200` | Max number of cached download snapshots (15-minute TTL) |
 
+## OCR
+
+`ocr_pdf` (and `POST /api/docs/:id/ocr`) makes scanned pages searchable by adding an invisible text layer. Result fields include `engine` (`ppocr`, `tesseract`, or `mixed`) and `pagesNotProcessed` when a time budget is exceeded.
+
+### Pipeline
+1. Rasterize via `pdftoppm -cropbox` (using `dpi`, or native image resolution clamped to 150–300, else 200; capped at 36 MP).
+2. Auto-levels for faint scans, DB text detection, textline orientation classification, and CTC recognition (restricted to characters representable by the embedded `NotoSans` font).
+3. XY-cut reading order with column/table awareness and axis-aligned invisible text runs (`stair` baseline-following or `flat` single-line mode).
+4. **Tesseract fallback**: Automatically used if PP-OCR models or the ONNX runtime are unavailable, or if PP-OCR fails on a page. The `lang` parameter applies to the Tesseract fallback only.
+
+Models (Apache-2.0, pinned URLs and sha256 checksums in `src/ocr/models.manifest.json`, ~32 MB total) are stored under `models/ocr/` (gitignored) and downloaded at Docker build time via `pnpm ocr:models`.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `OCR_WORKERS` | `min(2, cpus)`, max `8` | Worker processes |
+| `OCR_THREADS` | `floor(cpus / workers)` | ONNX threads per worker |
+| `OCR_DEADLINE_SEC` | `150` | Time budget per call; unfinished pages are returned in `pagesNotProcessed` |
+| `OCR_PAGE_TIMEOUT_SEC` | `60` | Per-page timeout |
+| `OCR_WORKER_IDLE_SEC` | `10` | Idle worker exit timeout |
+| `OCR_WORKER_MAX_RSS_MB` | `1200` | Recycle workers exceeding this RSS |
+| `OCR_MODELS_DIR` | `models/ocr` | Directory containing PP-OCR ONNX models |
+| `OCR_MODELS_MIRROR` | unset | Alternative download base URL for `pnpm ocr:models` |
+| `OCR_TEXT_PLACEMENT` | `stair` | `stair` (runs follow ink baseline) or `flat` (one run per line on mean baseline) |
+
 ## Fonts
 
 Static `.ttf` font files live in `fonts/` and are mapped via `fonts/fonts.json`. Out of the box, 47 faces across 19 open-source families (SIL OFL 1.1, see `fonts/OFL.txt`) are bundled, including metric-compatible replacements for common office/PDF fonts (`Carlito` for Calibri, `LiberationSerif` for Times New Roman, `LiberationMono` for Courier, `NotoSans` for Helvetica/Arial).
@@ -106,7 +132,7 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 ### Stack
 - **Server (`main.ts`, `server.ts`)**: Express + `@modelcontextprotocol/sdk` (`StreamableHTTPServerTransport`) + `@modelcontextprotocol/ext-apps`.
 - **Frontend (`mcp-app.html`, `src/mcp-app.ts`, `src/asset-editor.ts`, `src/editor.ts`)**: Bundled with Vite + `vite-plugin-singlefile` into `dist/mcp-app.html` so it works inside sandboxed MCP host iframes as well as standalone at `/editor`.
-- **PDF & Image Processing**: `pdfjs-dist` (browser rendering + Node legacy build for design-mode import), `pdf-lib`, `@pdfme/ui` / `@pdfme/generator` / `@pdfme/schemas` (with `src/pdfme-converter-shim.ts`), `fontkit`, `bwip-js`, and `sharp`.
+- **PDF & Image Processing**: `pdfjs-dist` (browser rendering + Node legacy build for design-mode import), `pdf-lib`, `@pdfme/ui` / `@pdfme/generator` / `@pdfme/schemas` (with `src/pdfme-converter-shim.ts`), `fontkit`, `bwip-js`, `sharp`, and `onnxruntime-node`.
 
 ### MCP Tools
 
@@ -123,7 +149,7 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 | `split_pdf` | no | Split a PDF by `afterPage` or `ranges` (for example `["1-3", "4-"]`) into new documents and resource links |
 | `merge_pdfs` | yes | Combine multiple PDFs (`files` and/or `docIds`) in order and open the merged result |
 | `compress_pdf` | no | Downsample and re-encode PDF images (`light`, `medium`, `strong`) while leaving text and vectors untouched |
-| `ocr_pdf` | no | Run Tesseract OCR on scanned pages to produce a searchable touch-up PDF |
+| `ocr_pdf` | no | Run OCR (PP-OCR with Tesseract fallback) on scanned pages to produce a searchable touch-up PDF |
 | `save_doc` | yes | App-only internal tool called by the touch-up UI to persist edits (not intended for model calls) |
 
 ### Key HTTP Routes
@@ -139,6 +165,7 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 
 - **In-memory storage**: Documents and assets expire after 7 days (15 minutes for download snapshots) and are bounded by the configured `*_MAX_BYTES` / `MAX_SNAPSHOT_COUNT` caps; restarting the server clears state.
 - **File size caps**: 40 MB max per input/exported PDF; in `apply_asset_edits`, up to 10 MB per image, 20 images per call, and 40 MB total per call.
+- **OCR limits**: Up to 25 pages per call (`MAX_OCR_PAGES`), up to 200 pages inspected by `detectScannedPages` (`MAX_SCAN_INSPECT_PAGES`), no handwriting, non-Latin scripts are omitted, and complex multi-column newspaper layouts may be weaker.
 - **Design mode**:
   - One font, size, and color per text block (mixed inline styles are normalized to the dominant font with a warning).
   - No automatic text reflow across blocks.

@@ -262,3 +262,44 @@ test("ocrPdf validates MAX_OCR_PAGES cap and rejects invalid languages", async (
     (err: unknown) => err instanceof Error && /not installed/i.test(err.message),
   );
 });
+
+test("ocrPdf names the engine that produced the text and agrees with isOcrAvailable", async () => {
+  const pdf = await createImageOnlyPdfFromDrawing((page, font) => {
+    page.drawText("Engine reporting sample text", { x: 64, y: 740, size: 18, font, color: rgb(0, 0, 0) });
+  });
+  const avail = await isOcrAvailable();
+  assert.ok(avail.engine === "ppocr" || avail.engine === "tesseract");
+  const res = await ocrPdf(pdf);
+  assert.equal(res.engine, avail.engine);
+  assert.equal(res.pagesNotProcessed, undefined);
+  assert.match((await readPdfTextItems(res.bytes, 1)).fullText, /Engine reporting sample text/);
+  if (avail.engine === "ppocr") {
+    const withLang = await ocrPdf(pdf, { lang: "eng" });
+    assert.ok(withLang.warnings.some((w) => /ignores it/.test(w)), "lang is documented as Tesseract-only");
+  }
+});
+
+test("without model files OCR falls back to Tesseract and the warning says so", async () => {
+  const emptyDir = await fsp.mkdtemp(path.join(tmpdir(), "ocr-no-models-"));
+  const previous = process.env.OCR_MODELS_DIR;
+  process.env.OCR_MODELS_DIR = emptyDir;
+  try {
+    const avail = await isOcrAvailable();
+    assert.equal(avail.available, true);
+    assert.equal(avail.engine, "tesseract");
+    assert.match(avail.ppocrUnavailableReason ?? "", /missing/);
+
+    const pdf = await createImageOnlyPdfFromDrawing((page, font) => {
+      page.drawText("Fallback engine sample text", { x: 64, y: 740, size: 18, font, color: rgb(0, 0, 0) });
+    });
+    const res = await ocrPdf(pdf, { lang: "eng" });
+    assert.equal(res.engine, "tesseract");
+    assert.equal(res.language, "eng");
+    assert.ok(res.warnings.some((w) => /Tesseract fallback/.test(w) && /PP-OCR is unavailable/.test(w)), res.warnings.join("|"));
+    assert.match((await readPdfTextItems(res.bytes, 1)).fullText, /Fallback engine sample text/);
+  } finally {
+    if (previous === undefined) delete process.env.OCR_MODELS_DIR;
+    else process.env.OCR_MODELS_DIR = previous;
+    await fsp.rm(emptyDir, { recursive: true, force: true });
+  }
+});

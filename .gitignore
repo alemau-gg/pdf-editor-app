@@ -5,3 +5,5 @@ dist/
 .env.*
 !.env.example
 pnpm-workspace.yaml
+
+models/ocr/
