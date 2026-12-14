@@ -42,13 +42,13 @@ Use open_asset_editor when the PDF was generated from data or templates and its 
 - Prefer replace_text for wording changes across blocks; scope it with block or page. Use all: true only when every match is intended.
 - Prefer relative place on move and add_block (below, above, left_of, right_of with gapMm) over computed coordinates. Use dx/dy for nudges and x/y for absolute positions.
 - Text that must stay inside its box: autoFit "shrink_font" or "expand_height" on set_text, replace_text and add_block. Check diagnostics for overflow.
-- Styles: colours are #rrggbb or #rgb, fontName is a registered font (a close name is resolved; get_asset with includeFonts lists them). Put look fields in style, e.g. {"style":{"fontSize":12,"alignment":"center"}}. Table styling goes in table.headStyles / bodyStyles.
+- Styles: colours are #rrggbb or #rgb, fontName is a registered font (a close name is resolved; get_asset with includeFonts lists them). Put look fields (including rotate in degrees and characterSpacing in pt) in style, e.g. {"style":{"fontSize":12,"alignment":"center"}}. Table styling goes in table.headStyles / bodyStyles.
 - Tables: row numbers are 1-based body rows (header excluded). add_table_row needs one value per column.
 - Barcodes and QR codes take their payload as text. Checkbox and radioGroup use "true" or "false". Date and time use format, e.g. yyyy/MM/dd.
 - Images: attach JPEG or PNG in images and refer to them by 0-based index in set_image or add_block (type image).
 - Links must be http, https or mailto; an empty string removes the link.
 - A block may overlap a page edge but cannot be completely off the page.
-- Also accepted though not in the published schema (to keep it compact): style characterSpacing and rotate; table repeatHead, headWidthPercentages, columnStyles and per-cell fontName, verticalAlignment, padding, borderColor, borderWidth; place.align.
+- Also accepted though not in the published schema (to keep it compact): table columnStyles and per-cell fontName, verticalAlignment, lineHeight, characterSpacing, padding, borderColor, borderWidth.
 
 ## Safety and verification
 - baseVersion is required unless dryRun is true. version_conflict returns currentVersion: call get_asset, reconcile with what the user changed, retry.

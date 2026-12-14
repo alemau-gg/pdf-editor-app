@@ -59,6 +59,8 @@ const STYLE = obj("Colours #rrggbb; pt, radius mm", {
   fontSize: num(),
   fontColor: str(),
   lineHeight: num(),
+  rotate: num(),
+  characterSpacing: num(),
   alignment: enumOf(align),
   verticalAlignment: enumOf(valign),
   opacity: num(),
@@ -74,18 +76,21 @@ const CELL_STYLE = {
   fontColor: str(),
   backgroundColor: str(),
 };
-const TABLE = obj("Table content and styling", {
+const TABLE = obj(undefined, {
   head: list(str()),
   body: list(list(str())),
   showHead: bool(),
+  repeatHead: bool(),
+  headWidthPercentages: list(num()),
   tableStyles: obj(undefined, { borderColor: str(), borderWidth: num() }),
   headStyles: obj(undefined, CELL_STYLE),
   bodyStyles: obj(undefined, { ...CELL_STYLE, alternateBackgroundColor: str() }),
 });
-const PLACE = obj("Next to another block", {
+const PLACE = obj(undefined, {
   relativeTo: str(),
   position: enumOf(["below", "above", "left_of", "right_of"]),
   gapMm: num(),
+  align: enumOf(["start", "center", "end", "left", "right", "top", "bottom"]),
 }, ["relativeTo", "position"]);
 const BLOCK_TYPES = ["text", "image", "rectangle", "ellipse", "line", "qrcode", "code128", "ean13", "code39", "upca", "pdf417", "table", "checkbox", "radioGroup", "date", "time", "svg"];
 
@@ -103,7 +108,7 @@ const TOUCHUP_FIELDS = opFields(pdfEditOpSchema);
 export const DESIGN_OP_NAMES = opNames(assetOpSchema);
 export const TOUCHUP_OP_NAMES = opNames(pdfEditOpSchema);
 
-export const DESIGN_OP_ITEM_SCHEMA = obj("One edit; send only the fields its op uses", {
+export const DESIGN_OP_ITEM_SCHEMA = obj("Only fields for this op", {
   op: enumOf(DESIGN_OP_NAMES),
   block: str("From get_asset"),
   blocks: list(str()),
@@ -115,18 +120,18 @@ export const DESIGN_OP_ITEM_SCHEMA = obj("One edit; send only the fields its op 
   autoFit: enumOf(["none", "expand_height", "shrink_font"]),
   row: int("1-based"),
   column: int("1-based"),
-  value: str("Cell text"),
-  values: list(str(), "Row cells"),
+  value: str(),
+  values: list(str()),
   name: str(),
   targetPage: int(),
-  dx: num("mm"),
-  dy: num("mm"),
-  x: num("mm"),
-  y: num("mm"),
-  width: num("mm"),
-  height: num("mm"),
+  dx: num(),
+  dy: num(),
+  x: num(),
+  y: num(),
+  width: num(),
+  height: num(),
   text: str(),
-  image: int("Index in images"),
+  image: int("0-based in images"),
   link: str("Empty removes"),
   type: enumOf(BLOCK_TYPES),
   group: str(),
@@ -142,7 +147,7 @@ export const DESIGN_OP_ITEM_SCHEMA = obj("One edit; send only the fields its op 
 }, ["op"]);
 
 const POINT = obj(undefined, { x: num(), y: num() });
-export const TOUCHUP_OP_ITEM_SCHEMA = obj("One edit; send only the fields its op uses", {
+export const TOUCHUP_OP_ITEM_SCHEMA = obj("Only fields for this op", {
   op: enumOf(TOUCHUP_OP_NAMES),
   page: int("1-based"),
   id: str("Component id"),
@@ -158,21 +163,25 @@ export const TOUCHUP_OP_ITEM_SCHEMA = obj("One edit; send only the fields its op
   targetPage: int(),
   order: enumOf(["front", "back", "forward", "backward"]),
   type: enumOf(["text", "image", "rect", "arrow", "pen", "barcode", "highlight", "whiteout", "stamp"]),
-  x: num("pt"),
-  y: num("pt"),
-  width: num("pt"),
-  height: num("pt"),
+  x: num(),
+  y: num(),
+  width: num(),
+  height: num(),
   name: str(),
   fontSize: num(),
   fontWeight: num(),
+  lineHeight: num(),
   fontFamily: str(),
   color: str("#rrggbb"),
   textAlign: enumOf(["left", "center", "right"]),
   background: str(),
   border: str(),
+  borderRadius: num(),
+  padding: num(),
+  blend: enumOf(["multiply"]),
   opacity: num(),
   role: enumOf(["whiteout", "highlight", "signature", "stamp"]),
-  image: int("Index in images"),
+  image: int("0-based in images"),
   objectFit: enumOf(["cover", "contain", "fill"]),
   points: list(POINT),
   x2: num(),
@@ -185,11 +194,11 @@ export const TOUCHUP_OP_ITEM_SCHEMA = obj("One edit; send only the fields its op
   replaces: str(),
   coverFor: str(),
   redact: bool("Make text unrecoverable"),
-  watermark: obj(undefined, { text: str(), opacity: num(), fontSize: num(), color: str() }),
+  watermark: obj(undefined, { text: str(), opacity: num(), fontSize: num(), color: str(), angle: num() }),
   metadata: obj(undefined, { title: str(), author: str(), subject: str(), keywords: str() }),
   headerFooter: obj(undefined, {
     headerLeft: str(), headerCenter: str(), headerRight: str(), footerLeft: str(), footerCenter: str(), footerRight: str(),
-    pageNumbers: bool(), startPage: int(),
+    pageNumbers: bool(), startPage: int(), fontSize: num(), color: str(),
   }),
   values: { type: "object", description: "Field name → text, true/false or null", additionalProperties: {} },
   flatten: bool(),
@@ -211,7 +220,7 @@ const common = {
   atomic: bool("Default true"),
   preview: bool(),
   previewPage: int(),
-  images: list(FILE_ITEM, "Indexed by image"),
+  images: list(FILE_ITEM),
 };
 export const DESIGN_INPUT_JSON_SCHEMA = {
   docId: str(),

@@ -94,13 +94,13 @@ ${fence("jsonl", OP_EXAMPLES.design.map((op) => J(op)).join("\n"))}
 - Prefer replace_text for wording changes across blocks; scope it with block or page. Use all: true only when every match is intended.
 - Prefer relative place on move and add_block (below, above, left_of, right_of with gapMm) over computed coordinates. Use dx/dy for nudges and x/y for absolute positions.
 - Text that must stay inside its box: autoFit "shrink_font" or "expand_height" on set_text, replace_text and add_block. Check diagnostics for overflow.
-- Styles: colours are #rrggbb or #rgb, fontName is a registered font (a close name is resolved; get_asset with includeFonts lists them). Put look fields in style, e.g. {"style":{"fontSize":12,"alignment":"center"}}. Table styling goes in table.headStyles / bodyStyles.
+- Styles: colours are #rrggbb or #rgb, fontName is a registered font (a close name is resolved; get_asset with includeFonts lists them). Put look fields (including rotate in degrees and characterSpacing in pt) in style, e.g. {"style":{"fontSize":12,"alignment":"center"}}. Table styling goes in table.headStyles / bodyStyles.
 - Tables: row numbers are 1-based body rows (header excluded). add_table_row needs one value per column.
 - Barcodes and QR codes take their payload as text. Checkbox and radioGroup use "true" or "false". Date and time use format, e.g. yyyy/MM/dd.
 - Images: attach JPEG or PNG in images and refer to them by 0-based index in set_image or add_block (type image).
 - Links must be http, https or mailto; an empty string removes the link.
 - A block may overlap a page edge but cannot be completely off the page.
-- Also accepted though not in the published schema (to keep it compact): style characterSpacing and rotate; table repeatHead, headWidthPercentages, columnStyles and per-cell fontName, verticalAlignment, padding, borderColor, borderWidth; place.align.
+- Also accepted though not in the published schema (to keep it compact): table columnStyles and per-cell fontName, verticalAlignment, lineHeight, characterSpacing, padding, borderColor, borderWidth.
 
 ## Safety and verification
 - baseVersion is required unless dryRun is true. version_conflict returns currentVersion: call get_asset, reconcile with what the user changed, retry.
@@ -136,11 +136,11 @@ ${fence("jsonl", OP_EXAMPLES.touchup.map((op) => J(op)).join("\n"))}
 - add_component types: text, image, rect, arrow (x2/y2 is the end), pen (points), barcode (barcodeFormat, barcodeValue), highlight, whiteout, stamp. role marks signature, stamp, highlight or whiteout.
 - update_component, delete_component, duplicate_component and reorder_component target the id shown by read_pdf or returned by add_component.
 - Signatures: attach a JPEG or PNG in images and add_component {type:"image", role:"signature", image:0}. Place it relative to the nearby label's coordinates from read_pdf.
-- Fonts: fontFamily accepts Helvetica or a bundled font. An unknown name is rejected and the error lists the supported fonts.
+- Fonts: fontFamily accepts Helvetica or a bundled font. Use lineHeight for line spacing. An unknown name is rejected and the error lists the supported fonts.
 
 ## Document settings
-- Also accepted though not in the published schema: lineHeight, borderRadius, padding and blend ("multiply") on components; fontSize and color in headerFooter.
-- set_watermark {watermark:{text,opacity,fontSize,color}} (angle is also accepted), set_metadata, set_header_footer (pageNumbers, startPage). Send clear: true to remove one.
+- Components support borderRadius and padding. Use blend: "multiply" when adding a highlight. headerFooter supports fontSize and color.
+- set_watermark {watermark:{text,opacity,fontSize,color,angle}}, set_metadata, set_header_footer (pageNumbers, startPage). Send clear: true to remove one.
 - Forms: get_pdf_forms lists AcroForm fields; set_form_values {values:{field: text|true|false|null}}; set_flatten_forms {flatten:true} makes values permanent on export.
 - Pages: rotate_page (by 90, -90, 180, 270), crop_page (cropBox in displayed pt, or clear: true), add_page, delete_page, move_page.
 

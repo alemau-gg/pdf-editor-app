@@ -124,6 +124,11 @@ test("Touch-up HTTP and app save require a matching baseVersion, return current 
     assert.equal(conflict.doc.lastEditedClientId, "clientA");
     assert.equal((await call("save_doc", { doc }, true)).code, "missing_version");
     assert.equal((await call("save_doc", { doc, baseVersion: 1 }, true)).doc.version, 2);
+    doc.title = "saved via MCP";
+    const saved = await call("save_doc", { doc, expectedVersion: 2, clientId: "clientB" });
+    assert.equal(saved.version, 3);
+    assert.equal(docStore.get(doc.id!)?.lastEditedClientId, "clientB");
+    assert.equal((await call("save_doc", { doc, expectedVersion: 2 }, true)).code, "version_conflict");
   } finally {
     app.close();
   }

@@ -129,7 +129,7 @@ export function registerModelGuidance(server: McpServer) {
     "get_pdf_guide",
     {
       ...toolMeta("Get PDF editing guide", "read"),
-      description: "For hosts without MCP resources: guide for design-editing, touchup-editing or file-operations.",
+      description: "Editing and file guides without MCP resources.",
       inputSchema: z.strictObject({ topic: z.enum(GUIDE_TOPICS).optional() }),
     },
     async ({ topic }) => ({ content: [{ type: "text", text: guideText(topic ?? "overview") }] }),

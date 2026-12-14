@@ -549,9 +549,9 @@ test("App-only load_asset/load_doc/load_doc_file, PUBLIC_URL connectDomains, and
     assert.deepEqual(editorRes._meta?.ui?.csp?.connectDomains, ["https://canvas.example.com"]);
     assert.ok(editorRes._meta?.ui?.csp?.resourceDomains?.includes("https://canvas.example.com"));
 
-    // Verify app-only visibility on load_asset, load_doc, and load_doc_file
+    // Verify app-only visibility on all four editor tools
     const listedTools = await client.listTools();
-    for (const toolName of ["load_doc", "load_doc_file", "load_asset"]) {
+    for (const toolName of ["load_doc", "load_doc_file", "load_asset", "save_doc"]) {
       const tool = listedTools.tools.find((t) => t.name === toolName) as
         | { name: string; _meta?: { ui?: { visibility?: string[] } } }
         | undefined;

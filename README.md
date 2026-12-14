@@ -141,10 +141,10 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 | --- | --- | --- |
 | `open_asset_editor` | yes | Open a PDF in design mode (`file` or `docId`). Automatically falls back to touch-up mode if the PDF cannot be imported as editable blocks |
 | `get_asset` | no | Read a design-mode asset's `version`, page sizes, and all block properties (without image base64 payloads) |
-| `apply_asset_edits` | no | Apply structured ops (`set_text`, `set_image`, `set_style`, `set_table`, `set_link`, `move`, `resize`, `add_block`, `delete_block`, `align`, `distribute`, `reorder_block`, `add_page`, `duplicate_page`, `delete_page`, `move_page`) with optimistic `baseVersion` locking |
+| `apply_asset_edits` | no | Edit Design blocks, text, tables, styles, links and pages. Pass `baseVersion` unless using `dryRun: true` |
 | `export_asset` | no | Export a design-mode asset to PDF (`file:///asset/{docId}.pdf`), embedding editable source unless `clean: true` |
 | `open_pdf_editor` | yes | Open a PDF (or blank A4) in touch-up mode |
-| `apply_pdf_edits` | no | Apply touch-up edits (`set_watermark`, `set_metadata`, `set_header_footer`, `set_form_values`, `set_flatten_forms`, `rotate_page`, `crop_page`, `delete_page`, `move_page`, `add_page`, `add_component`, `update_component`, `delete_component`) |
+| `apply_pdf_edits` | no | Edit Touch-up text, annotations, forms, settings and pages. Pass `baseVersion` unless using `dryRun: true` |
 | `get_pdf_forms` | no | Inspect interactive AcroForm fields, current/staged values, and widget geometry |
 | `export_pdf` | no | Export a touch-up document or design-mode asset to PDF (`file:///pdf/{docId}.pdf`) |
 | `split_pdf` | no | Split a PDF by `afterPage` or `ranges` (for example `["1-3", "4-"]`) into new documents and resource links |
@@ -153,7 +153,9 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 | `ocr_pdf` | no | Run OCR (PP-OCR with Tesseract fallback) on scanned pages to produce a searchable touch-up PDF |
 | `read_pdf` / `snapshot_pdf` / `undo_pdf` | no | Read touch-up or design documents, render a page, region or object as a picture with diagnostics, and roll back to an earlier version |
 | `get_pdf_guide` | no | Editing guides for hosts without MCP resource support (`overview`, `design-editing`, `touchup-editing`, `file-operations`) |
-| `save_doc` | yes | App-only internal tool called by the touch-up UI to persist edits (not intended for model calls) |
+| `load_asset` | yes | App only: load the Design document and version; set `includeBackground: false` to omit the background PDF |
+| `load_doc` / `load_doc_file` | yes | App only: load the Touch-up document and version or fetch its original PDF |
+| `save_doc` | yes | App only: save Touch-up changes with `baseVersion` or `expectedVersion` and an optional `clientId` |
 
 ### Model guidance and strict inputs
 
@@ -165,8 +167,8 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 - `GET /health` — Health check (`ok`)
 - `GET /`, `GET /editor` — Standalone editor UI (`?asset=<id>` or `?doc=<id>`)
 - `POST /mcp`, `GET /mcp`, `DELETE /mcp` — MCP Streamable HTTP transport
-- `/api/assets/*` — Design-mode REST API (`POST /api/assets`, `GET /api/assets/:id`, `GET /api/assets/:id/version`, `GET /api/assets/:id/background.pdf`, `PUT /api/assets/:id`, `POST /api/assets/:id/pages`, `GET /api/assets/:id/export.pdf`)
-- `/api/docs/*` — Touch-up REST API (`POST /api/docs`, `GET /api/docs/:id`, `GET /api/docs/:id/file`, `PUT /api/docs/:id`, `POST /api/docs/:id/split`, `POST /api/docs/:id/merge`, `POST /api/docs/:id/compress`, `GET /api/docs/:id/scanned`, `POST /api/docs/:id/ocr`, `GET /api/docs/:id/forms`, `POST /api/docs/:id/extract`)
+- `/api/assets/*` — Design-mode REST API (`POST /api/assets`, `GET /api/assets/:id`, `GET /api/assets/:id/version`, `GET /api/assets/:id/events` (SSE), `GET /api/assets/:id/background.pdf`, `PUT /api/assets/:id`, `POST /api/assets/:id/pages`, `GET /api/assets/:id/export.pdf`)
+- `/api/docs/*` — Touch-up REST API (`POST /api/docs`, `GET /api/docs/:id`, `GET /api/docs/:id/version`, `GET /api/docs/:id/events` (SSE), `GET /api/docs/:id/file`, `PUT /api/docs/:id`, `POST /api/docs/:id/split`, `POST /api/docs/:id/merge`, `POST /api/docs/:id/compress`, `GET /api/docs/:id/scanned`, `POST /api/docs/:id/ocr`, `GET /api/docs/:id/forms`, `POST /api/docs/:id/extract`)
 - `GET /api/fonts`, `GET /fonts/:file` — Font registry and static `.ttf` files
 - `POST /api/snapshots`, `GET /download/:id` — Temporary download snapshot endpoints
 

@@ -59,11 +59,10 @@ test("tools/list stays compact and portable (no $ref, oneOf, anyOf, allOf or con
   for (const keyword of ["$ref", "oneOf", "anyOf", "allOf", "const"]) {
     assert.equal(text.includes(`"${keyword}"`), false, keyword);
   }
-  assert.equal(tools.length, 18);
+  assert.equal(tools.length, 20);
 });
 test("apply_* schemas are closed at every object level; other tools are closed at the top", () => {
-  // load_doc and save_doc are internal editor tools (hidden from the model), so they are exempt.
-  for (const t of tools.filter((t) => !["load_doc", "save_doc"].includes(t.name))) {
+  for (const t of tools) {
     assert.equal(t.inputSchema.additionalProperties, false, `${t.name} top level`);
   }
   for (const name of ["apply_asset_edits", "apply_pdf_edits"]) {
@@ -93,10 +92,15 @@ test("published op enums match the internal schemas and unpublished fields are d
     const published = (t.inputSchema as any).properties.ops.items.properties.op.enum as string[];
     assert.deepEqual(published, t.name === "apply_asset_edits" ? DESIGN_OP_NAMES : TOUCHUP_OP_NAMES);
   }
+  const design = (DESIGN_OP_ITEM_SCHEMA as any).properties;
+  const touchup = (TOUCHUP_OP_ITEM_SCHEMA as any).properties;
+  assert.equal(design.style.properties.rotate.type, "number");
+  assert.equal(design.style.properties.characterSpacing.type, "number");
+  assert.equal(touchup.watermark.properties.angle.type, "number");
   // Fields the server accepts but the compact schema omits on purpose (documented in the guides).
   const unpublished: Record<string, Set<string>> = {
     design: new Set(["set_table.head", "set_table.body", "set_table.showHead", "set_table.repeatHead", "set_table.headWidthPercentages", "set_table.tableStyles", "set_table.headStyles", "set_table.bodyStyles", "set_table.columnStyles"]), // published under `table`
-    touchup: new Set(["lineHeight", "borderRadius", "padding", "blend"].flatMap((f) => [`add_component.${f}`, `update_component.${f}`]).filter((f) => !f.startsWith("update_component.blend"))),
+    touchup: new Set(),
   };
   for (const [mode, schema, item] of [["design", assetOpSchema, DESIGN_OP_ITEM_SCHEMA], ["touchup", pdfEditOpSchema, TOUCHUP_OP_ITEM_SCHEMA]] as const) {
     const props = new Set(Object.keys((item as any).properties));

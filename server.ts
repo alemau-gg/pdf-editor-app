@@ -70,7 +70,7 @@ const fileSchema = z
     mimeType: z.string(),
     base64: z.string(),
   })
-  .meta({ format: "file", description: "Attached PDF" });
+  .meta({ format: "file" });
 
 type FileInput = z.infer<typeof fileSchema>;
 
@@ -80,7 +80,7 @@ const inspection = {
   docId: docIdSchema,
   mode: z.enum(["outline", "full"]).optional(),
   pages: z.array(z.number().int().positive()).optional().describe("1-based pages"),
-  query: z.string().optional().describe("Filter by text"),
+  query: z.string().optional(),
 };
 
 function decodePdfFile(file: FileInput): Uint8Array {
@@ -388,7 +388,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Read PDF", "read"),
       description:
-        "Read before editing. Touch-up: version, pt page sizes, components, source text lines. Design: block outline (mm). Filter with query/pages.",
+        "Read version, pages, components and source lines (Touch-up, pt) or blocks (Design, mm).",
       inputSchema: closed({
         ...inspection,
         includeText: z.boolean().optional(),
@@ -417,7 +417,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Preview PDF page", "read"),
       description:
-        "Render a page, region or object as a picture with diagnostics. blockNames (Design) or componentIds (Touch-up) for close-ups.",
+        "Preview with diagnostics. Zoom via region, blockNames (Design) or componentIds (Touch-up).",
       inputSchema: snapshotSchema,
     },
     budgeted(async (input) => {
@@ -430,7 +430,7 @@ export function createServer(baseUrl = ""): McpServer {
     "undo_pdf",
     {
       ...toolMeta("Undo PDF changes", "write"),
-      description: "Restore an earlier version of either mode as a new version. Needs baseVersion; steps or targetVersion.",
+      description: "Restore steps or targetVersion as a new version. Requires baseVersion.",
       inputSchema: undoInputSchema,
     },
     budgeted(async (raw) => {
@@ -463,8 +463,7 @@ export function createServer(baseUrl = ""): McpServer {
     "load_doc",
     {
       ...toolMeta("Load document", "read"),
-      description: "Internal: editor only.",
-      inputSchema: { docId: docIdSchema },
+      inputSchema: closedShape({ docId: docIdSchema }),
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ docId }) => {
@@ -476,8 +475,8 @@ export function createServer(baseUrl = ""): McpServer {
     server,
     "load_asset",
     {
-      ...toolMeta("Load design asset (internal)", "read"),
-      inputSchema: { docId: docIdSchema, includeBackground: z.boolean().optional() },
+      ...toolMeta("Load design asset", "read"),
+      inputSchema: closedShape({ docId: docIdSchema, includeBackground: z.boolean().optional() }),
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ docId, includeBackground }) => {
@@ -497,7 +496,7 @@ export function createServer(baseUrl = ""): McpServer {
   registerAppTool(
     server,
     "load_doc_file",
-    { ...toolMeta("Load source PDF (internal)", "read"), inputSchema: { docId: docIdSchema }, _meta: { ui: { visibility: ["app"] } } },
+    { ...toolMeta("Load source PDF", "read"), inputSchema: closedShape({ docId: docIdSchema }), _meta: { ui: { visibility: ["app"] } } },
     async ({ docId }) => {
       const doc = docStore.get(docId);
       if (!doc) return unknownDoc(docId);
@@ -521,7 +520,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Open design editor", "create"),
       description:
-        "Open a generated PDF in Design mode (editable blocks). Pass file, or docId to reopen. Scans fall back to Touch-up.",
+        "Design: edit PDF blocks (file or docId). Scans open in Touch-up.",
       inputSchema: closedShape({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
@@ -601,7 +600,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Get design blocks", "read"),
       description:
-        "Read a Design asset: version and blocks (name, mm geometry, text, style). Call before apply_asset_edits.",
+        "Read Design version and blocks (mm) before apply_asset_edits.",
       inputSchema: closed({
         ...inspection,
         blockTypes: z.array(z.string()).optional(),
@@ -634,7 +633,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Edit design asset", "write"),
       description:
-        "Apply ordered, atomic edits to a Design asset (mm). Needs docId, baseVersion, ops. dryRun simulates. See pdf://guide/design-editing.",
+        "Ordered Design edits (mm). See pdf://guide/design-editing.",
       inputSchema: designEditInputSchema,
     },
     budgeted(async (raw) => {
@@ -715,7 +714,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Open touch-up editor", "create"),
       description:
-        "Open a PDF in Touch-up mode (annotate, sign, redact, forms, pages). Pass file, or docId to reopen; none = blank page.",
+        "Touch-up: annotate, sign, redact or fill forms (file, docId or blank).",
       inputSchema: closedShape({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
@@ -936,7 +935,7 @@ export function createServer(baseUrl = ""): McpServer {
     "compress_pdf",
     {
       ...toolMeta("Compress PDF", "create"),
-      description: "Shrink a PDF by re-encoding images. Takes file or docId; returns a new document.",
+      description: "Re-encode images in file or docId; returns a new PDF.",
       inputSchema: closed({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
@@ -998,7 +997,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("OCR PDF", "create"),
       description:
-        "Add a searchable text layer to scans. Takes file or docId; returns a new Touch-up docId. See pagesNotProcessed.",
+        "Make scans searchable (file or docId). New Touch-up docId; check pagesNotProcessed.",
       inputSchema: closed({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
@@ -1080,7 +1079,7 @@ export function createServer(baseUrl = ""): McpServer {
     "get_pdf_forms",
     {
       ...toolMeta("Get PDF form fields", "read"),
-      description: "List AcroForm fields (name, type, value, options, readOnly). Takes file or docId.",
+      description: "List AcroForm fields and options from file or docId.",
       inputSchema: closed({ file: fileSchema.optional(), docId: docIdSchema.optional() }),
     },
     budgeted(async (input) => {
@@ -1135,7 +1134,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolMeta("Edit touch-up PDF", "write"),
       description:
-        "Apply ordered, atomic edits to a Touch-up document (pt): text edits, components, watermark, forms, pages. Needs docId, baseVersion, ops. dryRun simulates. See pdf://guide/touchup-editing.",
+        "Ordered Touch-up edits (pt). See pdf://guide/touchup-editing.",
       inputSchema: touchupEditInputSchema,
     },
     budgeted(async (raw) => {
@@ -1252,19 +1251,19 @@ export function createServer(baseUrl = ""): McpServer {
     "save_doc",
     {
       ...toolMeta("Save document", "write"),
-      description: "Internal: editor only.",
-      inputSchema: {
-        doc: z.looseObject({ title: z.string(), pages: z.array(z.unknown()) }).describe("Full document"),
-        baseVersion: z.number().int().optional(),
+      inputSchema: closedShape({
+        doc: z.looseObject({ title: z.string(), pages: z.array(z.unknown()) }),
+        baseVersion: z.number().int().positive().optional(),
+        expectedVersion: z.number().int().positive().optional(),
         clientId: z.string().optional(),
-      },
+      }),
       _meta: { ui: { visibility: ["app"] } },
     },
     async ({ doc: rawDoc, ...opts }) => {
       try {
         const doc = docSchema.parse(rawDoc);
         return docResult(
-          docStore.save(doc as PdfDoc, "user", { expectedVersion: opts.baseVersion, clientId: opts.clientId, requireVersion: true }),
+          docStore.save(doc as PdfDoc, "user", { expectedVersion: opts.baseVersion ?? opts.expectedVersion, clientId: opts.clientId, requireVersion: true }),
           "Saved.",
         );
       } catch (error) {
