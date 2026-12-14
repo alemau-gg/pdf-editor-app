@@ -1,5 +1,8 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { budgeted, toolMeta, touchupSummary, toolFailure } from "./src/model-protocol.ts";
+import { budgeted, closed, closedShape, toolMeta, touchupSummary, toolFailure } from "./src/model-protocol.ts";
+import { designEditInputSchema, invalidArgs, normalizeDesignInput, normalizeTouchupInput, normalizeUndoInput, touchupEditInputSchema, undoInputSchema } from "./src/edit-contract.ts";
+import { SERVER_INSTRUCTIONS } from "./src/model-guides.ts";
+import { registerModelGuidance } from "./src/model-guidance.ts";
 import { snapshotPdf, snapshotSchema } from "./src/visual-snapshot.ts";
 import { checkVersion, VersionConflictError, MissingVersionError } from "./src/versions.ts";
 import { diagnoseAssetPage, diagnoseTouchupPage } from "./src/asset/diagnostics.ts";
@@ -27,7 +30,7 @@ import { docToPdf, rasterizedPages } from "./src/pdf-export.ts";
 import { inspectPdfForms } from "./src/pdf-forms.ts";
 import { describeIndices, parseRanges, splitAfter } from "./src/pdf-pages.ts";
 import { docStore, validatePdfDoc, MAX_PDF_BYTES, titleFromFileName } from "./src/store.ts";
-import { applyTouchupOps, pdfEditOpSchema } from "./src/touchup-ops.ts";
+import { applyTouchupOps } from "./src/touchup-ops.ts";
 import { type PdfDoc, docSummary, fileSlug } from "./src/types.ts";
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const EDITOR_URI = "ui://pdf-editor/editor.html";
@@ -66,290 +69,19 @@ const fileSchema = z
     fileName: z.string(),
     mimeType: z.string(),
     base64: z.string(),
-    size: z.number().optional(),
   })
-  .describe("The PDF the user attached in chat. Always use this for attachments (reference the attached file here).")
-  .meta({ format: "file" });
-
-const imageFileSchema = z
-  .object({
-    fileName: z.string(),
-    mimeType: z.string(),
-    base64: z.string(),
-    size: z.number().optional(),
-  })
-  .describe("An image attached in chat (JPEG or PNG only).")
-  .meta({ format: "file" });
+  .meta({ format: "file", description: "Attached PDF" });
 
 type FileInput = z.infer<typeof fileSchema>;
 
-const docIdSchema = z
-  .string()
-  .describe("Document id returned by open_pdf_editor or open_asset_editor (shown in its result as `docId`).");
+const docIdSchema = z.string();
 
-const assetDocIdSchema = z.string().describe("Asset id returned by open_asset_editor (shown in its result as `docId`).");
-
-const textStyleSchema = z
-  .object({
-    rotate: z.number().optional(),
-    fontName: z
-      .string()
-      .optional()
-      .describe("Font key from the server font registry, e.g. NotoSans-Regular or NotoSans-Bold (text/date/time)."),
-    fontSize: z.number().optional().describe("Font size in pt (1–400, text/date/time)."),
-    fontColor: z.string().optional().describe("Hex colour as #rrggbb or #rgb (text/date/time)."),
-    lineHeight: z.number().optional().describe("Line height multiplier (> 0, text)."),
-    alignment: z.enum(["left", "center", "right", "justify"]).optional().describe("Horizontal alignment (text/date/time)."),
-    verticalAlignment: z.enum(["top", "middle", "bottom"]).optional().describe("Vertical text alignment (text)."),
-    characterSpacing: z.number().optional().describe("Extra letter spacing in pt (text/date/time)."),
-    opacity: z.number().optional().describe("Opacity between 0 and 1 (all styled blocks)."),
-    borderWidth: z.number().optional().describe("Border width in mm >= 0 (rectangle/ellipse)."),
-    borderColor: z.string().optional().describe("Border hex colour #rrggbb/#rgb or empty string for none (rectangle/ellipse)."),
-    color: z
-      .string()
-      .optional()
-      .describe(
-        "Fill hex colour #rrggbb/#rgb or empty string for transparent (rectangle/ellipse), line colour (line), or check colour (checkbox/radioGroup).",
-      ),
-    radius: z.number().optional().describe("Corner radius in mm >= 0 (rectangle/ellipse)."),
-    backgroundColor: z
-      .string()
-      .optional()
-      .describe("Background hex colour #rrggbb/#rgb (barcodes, or text/date/time with empty string allowed)."),
-    barColor: z.string().optional().describe("Barcode bar hex colour #rrggbb or #rgb (qrcode and linear barcodes)."),
-    textColor: z.string().optional().describe("Human-readable text hex colour #rrggbb or #rgb (linear barcodes)."),
-    includetext: z.boolean().optional().describe("Whether to display human-readable text under linear barcodes."),
-    group: z.string().optional().describe("Radio group name (radioGroup)."),
-    format: z.string().optional().describe("Date/time display format string, e.g. yyyy/MM/dd or HH:mm (date/time)."),
-    locale: z.string().optional().describe("Locale code, e.g. en or de (date/time)."),
-    link: z.string().optional().describe("Clickable URI (http:, https:, or mailto:) or empty string to clear."),
-  })
-  .describe("Style and metadata fields to update on a block.");
-
-const tableBoxDimensionSchema = z.union([
-  z.number(),
-  z.object({
-    top: z.number().optional(),
-    right: z.number().optional(),
-    bottom: z.number().optional(),
-    left: z.number().optional(),
-  }),
-]);
-
-const tableCellStylePatchSchema = z.object({
-  fontName: z.string().optional(),
-  alignment: z.enum(["left", "center", "right", "justify"]).optional(),
-  verticalAlignment: z.enum(["top", "middle", "bottom"]).optional(),
-  fontSize: z.number().optional(),
-  lineHeight: z.number().optional(),
-  characterSpacing: z.number().optional(),
-  fontColor: z.string().optional(),
-  backgroundColor: z.string().optional(),
-  borderColor: z.string().optional(),
-  borderWidth: tableBoxDimensionSchema.optional(),
-  padding: tableBoxDimensionSchema.optional(),
-});
-
-const tableBodyStylePatchSchema = tableCellStylePatchSchema.extend({
-  alternateBackgroundColor: z.string().optional(),
-});
-
-const tableColumnStylesSchema = z.object({
-  alignment: z.record(z.string(), z.enum(["left", "center", "right", "justify"])).optional(),
-  verticalAlignment: z.record(z.string(), z.enum(["top", "middle", "bottom"])).optional(),
-  cellType: z.record(z.string(), z.enum(["text", "image"])).optional(),
-  imageHeightMode: z.record(z.string(), z.enum(["fixed", "auto"])).optional(),
-  imageHeight: z.record(z.string(), z.number()).optional(),
-});
-
-const tablePatchSchema = z.object({
-  head: z.array(z.string()).optional().describe("Table header row labels."),
-  body: z.array(z.array(z.string())).optional().describe("Table body rows (2D string array)."),
-  showHead: z.boolean().optional(),
-  repeatHead: z.boolean().optional(),
-  headWidthPercentages: z.array(z.number()).optional().describe("Column width percentages summing to 100."),
-  tableStyles: z
-    .object({
-      borderColor: z.string().optional(),
-      borderWidth: z.number().optional(),
-    })
-    .optional(),
-  headStyles: tableCellStylePatchSchema.optional(),
-  bodyStyles: tableBodyStylePatchSchema.optional(),
-  columnStyles: tableColumnStylesSchema.optional(),
-});
-
-const assetBlockTypeEnum = z.enum([
-  "text",
-  "image",
-  "rectangle",
-  "ellipse",
-  "line",
-  "qrcode",
-  "code128",
-  "ean13",
-  "code39",
-  "upca",
-  "pdf417",
-  "table",
-  "checkbox",
-  "radioGroup",
-  "date",
-  "time",
-  "svg",
-]);
-
-const versionFields = {
-  baseVersion: z.number().int().optional(),
-  expectedVersion: z.number().int().optional(),
-  expectedRevision: z.number().int().optional(),
-};
-const batchFields = {
-  ...versionFields,
-  dryRun: z.boolean().optional(),
-  atomic: z.boolean().optional(),
-  preview: z.boolean().optional(),
-  previewPage: z.number().int().positive().optional(),
-};
 const inspection = {
   docId: docIdSchema,
   mode: z.enum(["outline", "full"]).optional(),
-  pages: z.array(z.number().int().positive()).optional(),
-  query: z.string().optional(),
+  pages: z.array(z.number().int().positive()).optional().describe("1-based pages"),
+  query: z.string().optional().describe("Filter by text"),
 };
-const autoFit = z.enum(["none", "expand_height", "shrink_font"]).optional();
-const place = z
-  .object({
-    relativeTo: z.string(),
-    position: z.enum(["below", "above", "left_of", "right_of"]),
-    gapMm: z.number().nonnegative().optional(),
-    align: z.enum(["start", "center", "end", "left", "right", "top", "bottom"]).optional(),
-  })
-  .optional();
-const row = z.number().int().positive().describe("1-based body row, excluding header");
-const assetOpSchema = z.discriminatedUnion("op", [
-  z.object({
-    op: z.literal("replace_text"),
-    block: z.string().optional(),
-    page: z.number().int().positive().optional(),
-    find: z.string().min(1),
-    replace: z.string(),
-    regex: z.boolean().optional(),
-    all: z.boolean().optional(),
-    autoFit,
-  }),
-  z.object({ op: z.literal("update_table_cell"), block: z.string(), row, column: z.number().int().positive(), value: z.string() }),
-  z.object({ op: z.literal("add_table_row"), block: z.string(), row: row.optional(), values: z.array(z.string()) }),
-  z.object({ op: z.literal("delete_table_row"), block: z.string(), row }),
-  z.object({
-    op: z.literal("duplicate_block"),
-    block: z.string(),
-    name: z.string().optional(),
-    targetPage: z.number().int().positive().optional(),
-    dx: z.number().optional(),
-    dy: z.number().optional(),
-  }),
-  z.object({
-    op: z.literal("set_text"),
-    autoFit,
-    block: z.string().describe("Block name from get_asset (text, barcode, checkbox, radioGroup, date, time, or svg)."),
-    text: z.string().describe('New content for the block (use "true"/"false" for checkbox/radioGroup, SVG markup for svg).'),
-  }),
-  z.object({
-    op: z.literal("set_image"),
-    block: z.string().describe("Image block name from get_asset, e.g. p1-img1."),
-    image: z.number().int().min(0).describe("0-based index into `images` (JPEG or PNG only). Keeps the block's box."),
-  }),
-  z.object({
-    op: z.literal("set_style"),
-    block: z.string().describe("Block name from get_asset."),
-    style: textStyleSchema,
-  }),
-  z.object({
-    op: z.literal("set_table"),
-    block: z.string().describe("Table block name from get_asset."),
-    ...tablePatchSchema.shape,
-  }),
-  z.object({
-    op: z.literal("set_link"),
-    block: z.string().describe("Block name from get_asset."),
-    link: z.string().describe("Clickable URI (http:, https:, or mailto:) or empty string to remove."),
-  }),
-  z.object({
-    op: z.literal("move"),
-    place,
-    block: z.string().describe("Block name from get_asset."),
-    x: z.number().optional().describe("Absolute left coordinate in mm from the page's left edge."),
-    y: z.number().optional().describe("Absolute top coordinate in mm from the page's top edge."),
-    dx: z.number().optional().describe("Relative horizontal shift in mm (positive = right)."),
-    dy: z.number().optional().describe("Relative vertical shift in mm (positive = down)."),
-  }),
-  z.object({
-    op: z.literal("resize"),
-    block: z.string().describe("Block name from get_asset."),
-    width: z.number().optional().describe("New width in mm (> 0)."),
-    height: z.number().optional().describe("New height in mm (> 0)."),
-  }),
-  z.object({
-    op: z.literal("add_block"),
-    autoFit,
-    place,
-    page: z.number().int().describe("1-based page number."),
-    type: assetBlockTypeEnum.describe(
-      "Block type: text, image, rectangle, ellipse, line, qrcode, code128, ean13, code39, upca, pdf417, table, checkbox, radioGroup, date, time, or svg.",
-    ),
-    x: z.number().optional().describe("Left coordinate in mm from the page's left edge."),
-    y: z.number().optional().describe("Top coordinate in mm from the page's top edge."),
-    width: z.number().describe("Width in mm (> 0)."),
-    height: z.number().describe("Height in mm (> 0)."),
-    text: z.string().optional().describe("Initial content (for text, barcodes, checkbox, radioGroup, date, time, or svg)."),
-    style: textStyleSchema.optional().describe("Optional style overrides matching the block type."),
-    image: z.number().int().min(0).optional().describe("0-based index into `images` (required for type 'image', JPEG/PNG only)."),
-    name: z.string().optional().describe("Optional unique block name; auto-generated as p{page}-{prefix}{n} if omitted."),
-    group: z.string().optional().describe("Radio group name (for type 'radioGroup')."),
-    format: z.string().optional().describe("Date/time display format (for type 'date' or 'time')."),
-    link: z.string().optional().describe("Optional clickable URI (http:, https:, or mailto:)."),
-    table: tablePatchSchema.optional().describe("Initial table structure and styling (for type 'table')."),
-  }),
-  z.object({
-    op: z.literal("delete_block"),
-    block: z.string().describe("Block name from get_asset to remove."),
-  }),
-  z.object({
-    op: z.literal("add_page"),
-    afterPage: z.number().int().optional().describe("1-based page after which to insert (0 = before page 1; defaults to end)."),
-    width: z.number().optional().describe("New page width in mm (> 0; defaults to adjacent page or 210 mm)."),
-    height: z.number().optional().describe("New page height in mm (> 0; defaults to adjacent page or 297 mm)."),
-  }),
-  z.object({
-    op: z.literal("duplicate_page"),
-    page: z.number().int().describe("1-based page number to duplicate."),
-  }),
-  z.object({
-    op: z.literal("delete_page"),
-    page: z.number().int().describe("1-based page number to delete (cannot delete the only page)."),
-  }),
-  z.object({
-    op: z.literal("move_page"),
-    page: z.number().int().describe("1-based source page number."),
-    toPage: z.number().int().describe("1-based destination page number."),
-  }),
-  z.object({
-    op: z.literal("align"),
-    blocks: z.array(z.string()).describe("At least 2 distinct block names on the same page to align."),
-    alignment: z.enum(["left", "center", "right", "top", "middle", "bottom"]).describe("Alignment edge or axis."),
-  }),
-  z.object({
-    op: z.literal("distribute"),
-    blocks: z.array(z.string()).describe("At least 3 distinct block names on the same page to distribute evenly."),
-    axis: z.enum(["horizontal", "vertical"]).describe("Distribution axis."),
-  }),
-  z.object({
-    op: z.literal("reorder_block"),
-    block: z.string().describe("Block name from get_asset to reorder in z-order."),
-    order: z.enum(["front", "back", "forward", "backward"]).describe("Z-order movement within its page."),
-  }),
-]);
 
 function decodePdfFile(file: FileInput): Uint8Array {
   const cleaned = file.base64.replace(/\s+/g, "");
@@ -579,20 +311,6 @@ export async function readEditorHtml(baseUrl: string, options?: { injectBaseGlob
   return html;
 }
 
-// Preserve indexed validation failures rather than letting one malformed item
-// abort the entire tool call at SDK argument parsing time.
-function operation<T extends z.ZodType>(schema: T) {
-  return schema.or(
-    z.unknown().transform((raw) => {
-      const parsed = schema.safeParse(raw);
-      const issue = parsed.error?.issues[0];
-      return { op: "invalid" as const, message: `${issue?.path.join(".") || "op"}: ${issue?.message ?? "Invalid operation"}` };
-    }),
-  );
-}
-function expected(input: { baseVersion?: number; expectedVersion?: number; expectedRevision?: number }) {
-  return input.baseVersion ?? input.expectedVersion ?? input.expectedRevision;
-}
 async function batchResult(
   doc: PdfDoc | AssetDoc,
   baseVersion: number,
@@ -659,26 +377,23 @@ export function createServer(baseUrl = ""): McpServer {
   const server = new McpServer(
     { name: "langdock-pdf-editor", version: "0.2.0" },
     {
-      instructions: [
-        "PDF editor with two modes:",
-        "1. Design mode (open_asset_editor): use for editing the content and layout of generated PDF assets (text blocks, tables, barcodes, checkboxes/radios, dates/times, SVGs, shapes, links, typography, moving/resizing/aligning/distributing, replacing images, and adding/duplicating/deleting/reordering pages). It imports the PDF into editable blocks (or restores the editable source embedded in a previously exported PDF) and opens a visual editor where the user and you edit the same live document. If a PDF cannot be imported cleanly (including scanned-image PDFs), open_asset_editor falls back to touch-up mode automatically.",
-        "2. Touch-up mode (open_pdf_editor): use for annotating, drawing arrows/freehand pen, signing, redacting/whiting out, highlighting, filling AcroForm fields, adding watermarks/headers/footers/metadata, cropping, or reordering/rotating/deleting pages of arbitrary PDFs. Programmatic touch-up edits can also be applied via apply_pdf_edits(docId, baseVersion, ops, images?) after read_pdf(docId), and interactive AcroForm fields can be inspected via get_pdf_forms.",
-        "3. OCR (ocr_pdf): converts scanned-image PDFs into searchable PDFs with an invisible text layer (and optional auto-rotation).",
-        "Read-before-write rule for design mode: always call get_asset(docId) first to read exact block names, mm geometry, text, and current version, then call apply_asset_edits(docId, baseVersion, ops, images?). On a version conflict (the user edited the document in the UI), call get_asset again and retry with the new version. Never guess block names or baseVersion.",
-        "When the user asks for the finished file or a download, call export_asset (design mode) or export_pdf (works for both modes) and read the returned resource link to attach the PDF.",
-        "For file operations use split_pdf, merge_pdfs, compress_pdf, ocr_pdf, and get_pdf_forms; each accepts attached files, touch-up docIds, or design-mode asset docIds.",
-        "Pass attached PDFs directly in `file` without reading the file first. Do not call save_doc; the editor UI does that.",
-      ].join(" "),
+      instructions: SERVER_INSTRUCTIONS,
     },
   );
+
+  registerModelGuidance(server);
 
   server.registerTool(
     "read_pdf",
     {
-      ...toolMeta("Read PDF layout and version", "read"),
+      ...toolMeta("Read PDF", "read"),
       description:
-        "Inspect PDF text, dimensions and staged edits in displayed points, or a Design outline in mm. Read before editing.",
-      inputSchema: { ...inspection, includeText: z.boolean().optional(), maxTextLinesPerPage: z.number().int().min(0).optional() },
+        "Read before editing. Touch-up: version, pt page sizes, components, source text lines. Design: block outline (mm). Filter with query/pages.",
+      inputSchema: closed({
+        ...inspection,
+        includeText: z.boolean().optional(),
+        maxTextLinesPerPage: z.number().int().min(0).optional(),
+      }),
     },
     budgeted(async (input) => {
       const doc = docStore.get(input.docId);
@@ -701,8 +416,9 @@ export function createServer(baseUrl = ""): McpServer {
     "snapshot_pdf",
     {
       ...toolMeta("Preview PDF page", "read"),
-      description: "Render one page, region or object in native page units. Use blockNames for Design or componentIds for Touch-up.",
-      inputSchema: snapshotSchema.shape,
+      description:
+        "Render a page, region or object as a picture with diagnostics. blockNames (Design) or componentIds (Touch-up) for close-ups.",
+      inputSchema: snapshotSchema,
     },
     budgeted(async (input) => {
       const doc = docStore.get(input.docId) ?? assetStore.get(input.docId);
@@ -714,20 +430,18 @@ export function createServer(baseUrl = ""): McpServer {
     "undo_pdf",
     {
       ...toolMeta("Undo PDF changes", "write"),
-      description: "Restore a previous version as a new version. Provide baseVersion and either steps (default 1) or targetVersion.",
-      inputSchema: {
-        docId: docIdSchema,
-        ...versionFields,
-        steps: z.number().int().positive().optional(),
-        targetVersion: z.number().int().positive().optional(),
-      },
+      description: "Restore an earlier version of either mode as a new version. Needs baseVersion; steps or targetVersion.",
+      inputSchema: undoInputSchema,
     },
-    budgeted(async (input) => {
+    budgeted(async (raw) => {
+      const normalized = normalizeUndoInput(raw);
+      if ("issue" in normalized) return invalidArgs(normalized.issue);
+      const input = normalized.request;
       const doc = docStore.get(input.docId) ?? assetStore.get(input.docId);
       if (!doc) return unknownDoc(input.docId);
       const design = "origin" in doc;
       try {
-        const version = expected(input);
+        const version = input.baseVersion;
         if (version === undefined) throw new MissingVersionError(doc.version);
         const restored = (design ? assetStore : docStore).rollback(input.docId, version, input);
         return {
@@ -747,7 +461,12 @@ export function createServer(baseUrl = ""): McpServer {
   registerAppTool(
     server,
     "load_doc",
-    { ...toolMeta("Load document (internal)", "read"), inputSchema: { docId: docIdSchema }, _meta: { ui: { visibility: ["app"] } } },
+    {
+      ...toolMeta("Load document", "read"),
+      description: "Internal: editor only.",
+      inputSchema: { docId: docIdSchema },
+      _meta: { ui: { visibility: ["app"] } },
+    },
     async ({ docId }) => {
       const doc = docStore.get(docId);
       return doc ? { content: [], structuredContent: { doc } } : unknownDoc(docId);
@@ -758,17 +477,14 @@ export function createServer(baseUrl = ""): McpServer {
     server,
     "open_asset_editor",
     {
-      ...toolMeta("Open asset editor (design mode)", "create"),
-      description: [
-        "Open a PDF asset in design mode so text blocks and images can be edited directly by the user and via apply_asset_edits.",
-        "Pass exactly one of `file` (the attached PDF) or `docId` (an existing asset or document id to reopen). Do not read the PDF first.",
-        "If the PDF was previously exported from this editor, its embedded editable source is restored losslessly. If the PDF cannot be imported into design mode, this automatically falls back to touch-up mode and reports the reason.",
-      ].join(" "),
-      inputSchema: {
+      ...toolMeta("Open design editor", "create"),
+      description:
+        "Open a generated PDF in Design mode (editable blocks). Pass file, or docId to reopen. Scans fall back to Touch-up.",
+      inputSchema: closedShape({
         file: fileSchema.optional(),
-        docId: z.string().optional().describe("Existing asset or touch-up document id to reopen."),
-        title: z.string().optional().describe("Document title. Defaults to the file name."),
-      },
+        docId: docIdSchema.optional(),
+        title: z.string().optional(),
+      }),
       _meta: { ui: { resourceUri: EDITOR_URI } },
     },
     budgeted(async (input) => {
@@ -841,18 +557,16 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "get_asset",
     {
-      ...toolMeta("Get asset blocks and version", "read"),
-      description: [
-        "Read the current version, lastEditedBy, and every editable block of a design-mode asset (names, mm coordinates/sizes, typography, full text, image mime/byte size).",
-        "Always call this before apply_asset_edits so you have exact block names and the latest baseVersion.",
-      ].join(" "),
-      inputSchema: {
+      ...toolMeta("Get design blocks", "read"),
+      description:
+        "Read a Design asset: version and blocks (name, mm geometry, text, style). Call before apply_asset_edits.",
+      inputSchema: closed({
         ...inspection,
         blockTypes: z.array(z.string()).optional(),
         blockNames: z.array(z.string()).optional(),
         includeDiagnostics: z.boolean().optional(),
         includeFonts: z.boolean().optional(),
-      },
+      }),
     },
     budgeted(async (options) => {
       const { docId } = options;
@@ -876,26 +590,16 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "apply_asset_edits",
     {
-      ...toolMeta("Apply edits to a design-mode asset", "write"),
-      description: [
-        "Apply one or more structured edits to a design-mode asset. Call get_asset first to obtain block names and `baseVersion`.",
-        "Units: positions and sizes (x, y, dx, dy, width, height) are in millimetres (top-left origin); fontSize and characterSpacing are in points (1–400 pt).",
-        "Supported ops: replace_text, duplicate_block, add_table_row, delete_table_row, update_table_cell, set_text (text, qrcode, code128, ean13, code39, upca, pdf417, checkbox, radioGroup, date, time, svg), set_image (image blocks, JPEG/PNG only), set_style (matching block properties + link), set_table (table head/body/styles/columns), set_link (http/https/mailto URI or empty string), move, resize, add_block (all 17 types), delete_block, add_page, duplicate_page, delete_page, move_page, align, distribute, reorder_block.",
-        "Rules: prefer a registered font key; hex colours must be #rrggbb or #rgb; width/height must be > 0; blocks may partially overlap page edges but cannot be completely outside their page.",
-        "Atomic by default. dryRun simulates; preview adds an image. On a version conflict, call get_asset and retry with the new version.",
-      ].join(" "),
-      inputSchema: {
-        docId: assetDocIdSchema,
-        ...batchFields,
-        ops: z.array(operation(assetOpSchema)).min(1).describe("Ordered list of edits to apply."),
-        images: z
-          .array(imageFileSchema)
-          .optional()
-          .describe("Optional JPEG or PNG images referenced by 0-based index from set_image or add_block (type 'image') ops."),
-      },
+      ...toolMeta("Edit design asset", "write"),
+      description:
+        "Apply ordered, atomic edits to a Design asset (mm). Needs docId, baseVersion, ops. dryRun simulates. See pdf://guide/design-editing.",
+      inputSchema: designEditInputSchema,
     },
-    budgeted(async (input) => {
+    budgeted(async (raw) => {
       try {
+        const normalized = normalizeDesignInput(raw);
+        if ("issue" in normalized) return invalidArgs(normalized.issue);
+        const input = normalized.request;
         const rawImages = input.images ?? [];
         if (rawImages.length > MAX_OP_IMAGES_PER_CALL) {
           return errorResult(`Too many images (${rawImages.length}, limit ${MAX_OP_IMAGES_PER_CALL} per call).`);
@@ -920,7 +624,7 @@ export function createServer(baseUrl = ""): McpServer {
           return docStore.get(input.docId)
             ? errorResult("Document is in touch-up mode; use apply_pdf_edits.")
             : unknownAsset(input.docId);
-        const version = expected(input);
+        const version = input.baseVersion;
         checkVersion(current, version, !input.dryRun);
         const result = await assetStore.applyEdits(input.docId, current.version, input.ops, decodedImages, input);
         if (!result.ok) {
@@ -943,18 +647,10 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "export_asset",
     {
-      ...toolMeta("Export design-mode asset PDF", "read"),
-      description: [
-        "Export a design-mode asset to a PDF file (with real embedded fonts and the editable source attached so reopening it restores blocks exactly, unless clean=true).",
-        "Use when the user asks for the finished file or a download. Read the returned resource link to attach the PDF.",
-      ].join(" "),
-      inputSchema: {
-        docId: assetDocIdSchema,
-        clean: z
-          .boolean()
-          .optional()
-          .describe("Set true for a smaller shareable PDF without the embedded editable source JSON (default false)."),
-      },
+      ...toolMeta("Export design PDF", "read"),
+      description:
+        "Export a Design asset as a PDF resource link (clean: no editable source). Only when the user wants the file.",
+      inputSchema: closed({ docId: docIdSchema, clean: z.boolean().optional() }),
     },
     budgeted(async ({ docId, clean }) => {
       const doc = assetStore.get(docId);
@@ -975,17 +671,14 @@ export function createServer(baseUrl = ""): McpServer {
     server,
     "open_pdf_editor",
     {
-      ...toolMeta("Open PDF editor (touch-up mode)", "create"),
-      description: [
-        "Open the interactive touch-up PDF editor for annotate, sign, highlight, whiteout, and page operations (reorder, rotate, delete, add pages). Use open_asset_editor instead when editing the content of generated assets.",
-        "If the user attached a PDF, pass it in `file` directly; do not read the file first.",
-        "Pass `docId` to reopen a touch-up document from earlier in the conversation. With no input, opens a blank A4 page.",
-      ].join(" "),
-      inputSchema: {
+      ...toolMeta("Open touch-up editor", "create"),
+      description:
+        "Open a PDF in Touch-up mode (annotate, sign, redact, forms, pages). Pass file, or docId to reopen; none = blank page.",
+      inputSchema: closedShape({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
-        title: z.string().optional().describe("Document title. Defaults to the file name."),
-      },
+        title: z.string().optional(),
+      }),
       _meta: { ui: { resourceUri: EDITOR_URI } },
     },
     budgeted(async (input) => {
@@ -1029,18 +722,10 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "export_pdf",
     {
-      ...toolMeta("Export edited PDF", "read"),
-      description: [
-        "Return the edited document as a PDF file (accepts either a touch-up docId or a design-mode asset docId). Use only when the user asks for the file or a download.",
-        "The result includes a resource link; read it to hand the user the file as an attachment.",
-      ].join(" "),
-      inputSchema: {
-        docId: docIdSchema,
-        clean: z
-          .boolean()
-          .optional()
-          .describe("For design-mode assets, set true to omit the embedded editable source JSON (default false)."),
-      },
+      ...toolMeta("Export PDF", "read"),
+      description:
+        "Export either mode as a PDF resource link; reports rasterizedPages. Only when the user wants the file.",
+      inputSchema: closed({ docId: docIdSchema, clean: z.boolean().optional().describe("Design: omit editable source") }),
     },
     budgeted(async ({ docId, clean }) => {
       const doc = docStore.get(docId);
@@ -1079,19 +764,14 @@ export function createServer(baseUrl = ""): McpServer {
     "split_pdf",
     {
       ...toolMeta("Split PDF", "create"),
-      description: [
-        'Split a PDF into separate files. Give `afterPage` to cut it in two (pages 1..afterPage and the rest), or `ranges` like ["1-3", "4-"] for any number of parts.',
-        "Takes the attached PDF in `file` or a `docId` from open_pdf_editor or open_asset_editor (edits are kept). Each part is returned as a resource link; read them to hand the user the files.",
-      ].join(" "),
-      inputSchema: {
+      description:
+        'Split a PDF by afterPage or ranges like ["1-3","4-"]. Takes file or docId; one resource link per part.',
+      inputSchema: closed({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
-        afterPage: z.number().int().min(1).optional().describe("Split into two: the first part ends with this page (1-based)."),
-        ranges: z
-          .array(z.string())
-          .optional()
-          .describe('One entry per output file, 1-based inclusive: "1-3", "4", "5-" (to the end), or "1,3-4".'),
-      },
+        afterPage: z.number().int().min(1).optional(),
+        ranges: z.array(z.string()).optional().describe('1-based, e.g. "1-3", "5-", "1,3-4"'),
+      }),
     },
     budgeted(async (input) => {
       try {
@@ -1136,16 +816,12 @@ export function createServer(baseUrl = ""): McpServer {
     "merge_pdfs",
     {
       ...toolMeta("Merge PDFs", "create"),
-      description: [
-        "Combine several PDFs into one, in the given order, and open the result in the editor.",
-        "Pass the attached PDFs in `files` and/or earlier documents in `docIds` (touch-up or design-mode asset ids; their edits are kept). At least two inputs in total.",
-        "Call export_pdf with the returned docId when the user wants the merged file.",
-      ].join(" "),
-      inputSchema: {
-        files: z.array(fileSchema).optional().describe("The PDFs the user attached, in the order they should appear."),
-        docIds: z.array(docIdSchema).optional().describe("Documents from earlier in the conversation, appended after `files`."),
-        title: z.string().optional().describe("Title of the merged document."),
-      },
+      description: "Merge 2+ PDFs in order (files, then docIds) into one Touch-up document.",
+      inputSchema: closedShape({
+        files: z.array(fileSchema).optional(),
+        docIds: z.array(docIdSchema).optional(),
+        title: z.string().optional(),
+      }),
       _meta: { ui: { resourceUri: EDITOR_URI } },
     },
     budgeted(async (input) => {
@@ -1217,18 +893,12 @@ export function createServer(baseUrl = ""): McpServer {
     "compress_pdf",
     {
       ...toolMeta("Compress PDF", "create"),
-      description: [
-        "Reduce a PDF's file size by downsampling and re-encoding its images and dropping unused data. Text and vectors are untouched.",
-        "Takes the attached PDF in `file` or a `docId` (touch-up or design-mode asset; edits are flattened into the result). Returns the compressed file as a new document with a resource link; read it to hand the user the file.",
-      ].join(" "),
-      inputSchema: {
+      description: "Shrink a PDF by re-encoding images. Takes file or docId; returns a new document.",
+      inputSchema: closed({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
-        level: z
-          .enum(["light", "medium", "strong"])
-          .optional()
-          .describe("light: images up to 2400 px, quality 85. medium (default): 1600 px, quality 72. strong: 1000 px, quality 55."),
-      },
+        level: z.enum(["light", "medium", "strong"]).optional().describe("Default medium"),
+      }),
     },
     budgeted(async (input) => {
       try {
@@ -1283,37 +953,19 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "ocr_pdf",
     {
-      ...toolMeta("OCR scanned PDF", "create"),
-      description: [
-        "Run OCR (PP-OCR neural models, with Tesseract as fallback) on a scanned PDF (or selected pages) to add an invisible searchable text layer while keeping page visuals untouched. Large documents are processed within a time budget: pages not finished are listed in the warnings, re-run with `pages` for those.",
-        "Takes the attached PDF in `file` or an existing `docId` (touch-up or design-mode asset). Returns a new searchable touch-up document with a resource link.",
-      ].join(" "),
-      inputSchema: {
+      ...toolMeta("OCR PDF", "create"),
+      description:
+        "Add a searchable text layer to scans. Takes file or docId; returns a new Touch-up docId. See pagesNotProcessed.",
+      inputSchema: closed({
         file: fileSchema.optional(),
         docId: docIdSchema.optional(),
-        pages: z
-          .array(z.number().int().min(1))
-          .optional()
-          .describe("1-based page numbers to OCR. Defaults to scanned pages only (unless force=true)."),
-        lang: z
-          .string()
-          .optional()
-          .describe(
-            "Tesseract language code(s), e.g. 'eng', 'deu', or 'eng+deu'. Only used by the Tesseract fallback engine; the default PP-OCR engine is multilingual (Latin scripts) and ignores it.",
-          ),
-        dpi: z
-          .number()
-          .int()
-          .min(72)
-          .max(600)
-          .optional()
-          .describe(
-            "Rasterization DPI (72–600). Defaults to the scan's own resolution, clamped to 150–300 (200 for pages without an image).",
-          ),
-        force: z.boolean().optional().describe("Set true to OCR pages that already have digital text."),
-        autoRotate: z.boolean().optional().describe("Set true to detect and rotate sideways/upside-down scanned pages."),
-        title: z.string().optional().describe("Title for the searchable output PDF."),
-      },
+        pages: z.array(z.number().int().min(1)).optional().describe("Default: scanned pages"),
+        lang: z.string().optional().describe("Tesseract fallback only, e.g. eng+deu"),
+        dpi: z.number().int().min(72).max(600).optional(),
+        force: z.boolean().optional().describe("Also OCR pages with digital text"),
+        autoRotate: z.boolean().optional(),
+        title: z.string().optional(),
+      }),
     },
     budgeted(async (input) => {
       try {
@@ -1384,15 +1036,9 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "get_pdf_forms",
     {
-      ...toolMeta("Inspect PDF AcroForm fields", "read"),
-      description: [
-        "List interactive AcroForm fields (name, type, current value, options, readOnly, widget rectangles) in a PDF.",
-        "Takes either `file` (attached PDF) or `docId` (touch-up or design-mode asset). For touch-up docs, also returns any staged formValues and flattenForms setting.",
-      ].join(" "),
-      inputSchema: {
-        file: fileSchema.optional(),
-        docId: docIdSchema.optional(),
-      },
+      ...toolMeta("Get PDF form fields", "read"),
+      description: "List AcroForm fields (name, type, value, options, readOnly). Takes file or docId.",
+      inputSchema: closed({ file: fileSchema.optional(), docId: docIdSchema.optional() }),
     },
     budgeted(async (input) => {
       try {
@@ -1444,23 +1090,16 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "apply_pdf_edits",
     {
-      ...toolMeta("Apply edits to a touch-up PDF document", "write"),
-      description: [
-        "Apply one or more touch-up edits to a document opened in touch-up mode: watermarks, metadata, headers/footers/page numbers, AcroForm values & flattening, page rotate/crop/delete/move/add, and annotation/signature/whiteout/highlight/stamp/arrow/pen/barcode/QR/link components.",
-        "Requires baseVersion from read_pdf unless dryRun. Atomic by default. Requires a touch-up `docId` (from open_pdf_editor, ocr_pdf, merge_pdfs, or touch-up fallback of open_asset_editor). For design-mode assets, use apply_asset_edits instead.",
-      ].join(" "),
-      inputSchema: {
-        docId: docIdSchema,
-        ...batchFields,
-        ops: z.array(operation(pdfEditOpSchema)).min(1).describe("Ordered list of touch-up edits to apply."),
-        images: z
-          .array(imageFileSchema)
-          .optional()
-          .describe("Optional JPEG or PNG images referenced by 0-based index from add_component (type 'image') or update_component."),
-      },
+      ...toolMeta("Edit touch-up PDF", "write"),
+      description:
+        "Apply ordered, atomic edits to a Touch-up document (pt): text edits, components, watermark, forms, pages. Needs docId, baseVersion, ops. dryRun simulates. See pdf://guide/touchup-editing.",
+      inputSchema: touchupEditInputSchema,
     },
-    budgeted(async (input) => {
+    budgeted(async (raw) => {
       try {
+        const normalized = normalizeTouchupInput(raw);
+        if ("issue" in normalized) return invalidArgs(normalized.issue);
+        const input = normalized.request;
         const rawImages = input.images ?? [];
         if (rawImages.length > MAX_OP_IMAGES_PER_CALL) {
           return errorResult(`Too many images (${rawImages.length}, limit ${MAX_OP_IMAGES_PER_CALL} per call).`);
@@ -1490,7 +1129,7 @@ export function createServer(baseUrl = ""): McpServer {
           return unknownDoc(input.docId);
         }
 
-        const version = expected(input);
+        const version = input.baseVersion;
         checkVersion(existing, version, !input.dryRun);
         const source = docStore.getSource(input.docId);
         const { nextDoc, results } = await applyTouchupOps(existing, input.ops, decodedImages, source);
@@ -1569,15 +1208,20 @@ export function createServer(baseUrl = ""): McpServer {
     server,
     "save_doc",
     {
-      ...toolMeta("Save document (internal)", "write"),
-      description: "Internal: the editor UI persists its edits with this. Do not call it yourself.",
-      inputSchema: { doc: docSchema, ...versionFields, clientId: z.string().optional() },
+      ...toolMeta("Save document", "write"),
+      description: "Internal: editor only.",
+      inputSchema: {
+        doc: z.looseObject({ title: z.string(), pages: z.array(z.unknown()) }).describe("Full document"),
+        baseVersion: z.number().int().optional(),
+        clientId: z.string().optional(),
+      },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ doc, ...opts }) => {
+    async ({ doc: rawDoc, ...opts }) => {
       try {
+        const doc = docSchema.parse(rawDoc);
         return docResult(
-          docStore.save(doc as PdfDoc, "user", { expectedVersion: expected(opts), clientId: opts.clientId, requireVersion: true }),
+          docStore.save(doc as PdfDoc, "user", { expectedVersion: opts.baseVersion, clientId: opts.clientId, requireVersion: true }),
           "Saved.",
         );
       } catch (error) {

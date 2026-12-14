@@ -102,7 +102,7 @@ async function connectTestClient(): Promise<{ client: Client; close: () => Promi
   };
 }
 
-test("MCP tools/list exposes 15 model-visible tools and two internal tools", async () => {
+test("MCP tools/list exposes 16 model-visible tools and two internal tools", async () => {
   const { client, close } = await connectTestClient();
   try {
     const listed = await client.listTools();
@@ -115,6 +115,7 @@ test("MCP tools/list exposes 15 model-visible tools and two internal tools", asy
       "export_pdf",
       "get_asset",
       "get_pdf_forms",
+      "get_pdf_guide",
       "load_doc",
       "merge_pdfs",
       "ocr_pdf",

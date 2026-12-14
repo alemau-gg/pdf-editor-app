@@ -14,7 +14,9 @@
     "fidelity": "node scripts/fidelity.mjs",
     "bench:ocr": "tsx scripts/ocr-bench/run.ts",
     "ocr:models": "node scripts/fetch-ocr-models.mjs",
-    "pretest": "test -f dist/mcp-app.html || pnpm build"
+    "pretest": "test -f dist/mcp-app.html || pnpm build",
+    "sync:guides": "tsx scripts/sync-pdf-guides.ts",
+    "check:guides": "tsx scripts/sync-pdf-guides.ts --check"
   },
   "engines": {
     "node": ">=20"

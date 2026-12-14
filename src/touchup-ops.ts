@@ -33,29 +33,29 @@ const pairing = {
   redact: z.boolean().optional(),
 };
 export const pdfEditOpSchema = z.discriminatedUnion("op", [
-  z.object({
+  z.strictObject({
     op: z.literal("rewrite_text"),
     ...anchor,
     text: z.string(),
     fontSize: z.number().positive().optional(),
     redact: z.boolean().optional(),
   }),
-  z.object({ op: z.literal("highlight_text"), ...anchor }),
-  z.object({ op: z.literal("redact_text"), ...anchor }),
-  z.object({ op: z.literal("link_text"), ...anchor, link: z.string() }),
-  z.object({
+  z.strictObject({ op: z.literal("highlight_text"), ...anchor }),
+  z.strictObject({ op: z.literal("redact_text"), ...anchor }),
+  z.strictObject({ op: z.literal("link_text"), ...anchor, link: z.string() }),
+  z.strictObject({
     op: z.literal("duplicate_component"),
     id: z.string(),
     dx: z.number().optional(),
     dy: z.number().optional(),
     targetPage: z.number().int().positive().optional(),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("reorder_component"),
     id: z.string(),
     order: z.enum(["front", "back", "forward", "backward"]),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("set_watermark"),
     watermark: z
       .object({
@@ -68,7 +68,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
       .nullable()
       .describe("Diagonal watermark config, or null to remove."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("set_metadata"),
     metadata: z
       .object({
@@ -80,7 +80,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
       .nullable()
       .describe("PDF metadata fields, or null to clear."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("set_header_footer"),
     headerFooter: z
       .object({
@@ -98,7 +98,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
       .nullable()
       .describe("Repeating header/footer and page number configuration, or null to remove."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("set_form_values"),
     values: z
       .record(z.string(), z.union([z.string(), z.boolean(), z.null()]))
@@ -106,18 +106,18 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
         "AcroForm field values keyed by field name (string for text/dropdown/radio/optionList, boolean for checkbox, null to clear).",
       ),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("set_flatten_forms"),
     flatten: z.boolean().describe("When true, flatten AcroForm fields into static page content on export."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("rotate_page"),
     page: z.number().int().describe("1-based page number."),
     by: z
       .union([z.literal(90), z.literal(-90), z.literal(180), z.literal(270)])
       .describe("Rotation increment in degrees."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("crop_page"),
     page: z.number().int().describe("1-based page number."),
     cropBox: z
@@ -130,16 +130,16 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
       .nullable()
       .describe("Crop box in displayed page points (top-left origin), or null to clear."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("delete_page"),
     page: z.number().int().describe("1-based page number to delete (cannot delete the only page)."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("move_page"),
     page: z.number().int().describe("1-based source page number."),
     toPage: z.number().int().describe("1-based destination page number."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("add_page"),
     afterPage: z
       .number()
@@ -149,7 +149,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
     width: z.number().positive().optional().describe("Page width in pt (defaults to adjacent page or A4)."),
     height: z.number().positive().optional().describe("Page height in pt (defaults to adjacent page or A4)."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("add_component"),
     ...pairing,
     page: z.number().int().describe("1-based page number."),
@@ -175,7 +175,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
     blend: z.literal("multiply").optional(),
     image: z.number().int().min(0).optional().describe("0-based index into `images` (required for type 'image')."),
     objectFit: z.enum(["cover", "contain", "fill"]).optional(),
-    points: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+    points: z.array(z.strictObject({ x: z.number(), y: z.number() })).optional(),
     x2: z.number().optional(),
     y2: z.number().optional(),
     strokeWidth: z.number().positive().optional(),
@@ -191,7 +191,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
     includeText: z.boolean().optional().describe("Show human-readable text below 1D barcodes (default true)."),
     link: z.string().optional().describe("Optional clickable URI (http:, https:, or mailto:)."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("update_component"),
     ...pairing,
     id: z.string().describe("Component id to update."),
@@ -214,7 +214,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
     opacity: z.number().min(0).max(1).optional(),
     image: z.number().int().min(0).optional(),
     objectFit: z.enum(["cover", "contain", "fill"]).optional(),
-    points: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+    points: z.array(z.strictObject({ x: z.number(), y: z.number() })).optional(),
     x2: z.number().optional(),
     y2: z.number().optional(),
     strokeWidth: z.number().positive().optional(),
@@ -227,7 +227,7 @@ export const pdfEditOpSchema = z.discriminatedUnion("op", [
       .describe("Show human-readable text below 1D barcodes (barcode components only)."),
     link: z.string().optional().describe("Clickable URI (http:, https:, or mailto:) or empty string to remove."),
   }),
-  z.object({
+  z.strictObject({
     op: z.literal("delete_component"),
     id: z.string().describe("Component id to delete."),
   }),

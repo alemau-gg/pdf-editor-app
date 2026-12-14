@@ -63,6 +63,7 @@ pnpm dev
 | `./node_modules/.bin/tsc --noEmit` | | TypeScript typecheck |
 | `pnpm test` | `poppler-utils`, `tesseract-ocr` (for OCR/redaction tests) | Runs unit, security, OCR, and in-memory MCP tests (`tsx --test`) |
 | `pnpm ocr:models [--check]` | Network (for download) | Downloads or verifies the sha256-pinned PP-OCR ONNX models |
+| `pnpm sync:guides` / `pnpm check:guides` | | Regenerates (or verifies) the companion skill in `skills/pdf-editor/` from `src/model-guides.ts` |
 | `pnpm build` | | Vite single-file build into `dist/mcp-app.html` |
 | `pnpm smoke:mcp [baseUrl]` | Running server (default `http://localhost:8789`) | Exercises the MCP tools end to end over `/mcp` |
 | `pnpm smoke:ui [baseUrl]` | Running server (default `http://127.0.0.1:8789`), Chrome/Chromium (`CHROME` env or system browser), `pdftotext` | Drives the UI in headless Chrome across design mode, touch-up mode, sync/conflict, and sandboxed iframe |
@@ -150,7 +151,15 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 | `merge_pdfs` | yes | Combine multiple PDFs (`files` and/or `docIds`) in order and open the merged result |
 | `compress_pdf` | no | Downsample and re-encode PDF images (`light`, `medium`, `strong`) while leaving text and vectors untouched |
 | `ocr_pdf` | no | Run OCR (PP-OCR with Tesseract fallback) on scanned pages to produce a searchable touch-up PDF |
+| `read_pdf` / `snapshot_pdf` / `undo_pdf` | no | Read touch-up or design documents, render a page, region or object as a picture with diagnostics, and roll back to an earlier version |
+| `get_pdf_guide` | no | Editing guides for hosts without MCP resource support (`overview`, `design-editing`, `touchup-editing`, `file-operations`) |
 | `save_doc` | yes | App-only internal tool called by the touch-up UI to persist edits (not intended for model calls) |
+
+### Model guidance and strict inputs
+
+- The server sends compact `instructions` on initialize, three guide resources (`pdf://guide/design-editing`, `pdf://guide/touchup-editing`, `pdf://guide/file-operations`), a live outline resource (`pdf://doc/{docId}/outline`) and four prompts (`edit_pdf_asset`, `fill_and_sign_pdf`, `prepare_pdf_for_sharing`, `ocr_and_extract`).
+- `apply_asset_edits` and `apply_pdf_edits` publish a flat, closed schema (the whole `tools/list` stays under 22 KB with no `$ref`, `oneOf`, `anyOf`, `allOf` or `const`). Common aliases (`version`, `operations`, `blockName`, `colour`, `bbox`) are normalized; unknown fields or operations reject the whole call with a structured `invalid_args` error and a "Did you mean" suggestion, and nothing is saved.
+- Guide text lives in `src/model-guides.ts`; run `pnpm sync:guides` after editing it to refresh `skills/pdf-editor/`.
 
 ### Key HTTP Routes
 - `GET /health` — Health check (`ok`)

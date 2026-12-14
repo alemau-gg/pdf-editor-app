@@ -15,11 +15,11 @@ import type { PdfDoc } from "./types.ts";
 const exec = promisify(execFile);
 const limit = 180_000;
 const dim = z.number().int().positive().max(4096);
-export const snapshotSchema = z.object({
+export const snapshotSchema = z.strictObject({
   docId: z.string(),
   page: z.number().int().positive(),
   mode: z.enum(["full", "region", "block"]).optional(),
-  region: z.object({ x: z.number(), y: z.number(), w: z.number().positive(), h: z.number().positive() }).optional(),
+  region: z.strictObject({ x: z.number(), y: z.number(), w: z.number().positive(), h: z.number().positive() }).optional(),
   blockNames: z.array(z.string()).optional(),
   componentIds: z.array(z.string()).optional(),
   padding: z.number().nonnegative().optional(),

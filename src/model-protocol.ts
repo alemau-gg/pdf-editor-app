@@ -1,7 +1,20 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod/v4";
 import type { Component, PdfDoc } from "./types.ts";
 import { MissingVersionError, VersionConflictError } from "./versions.ts";
 
+/** Closed input object: published with additionalProperties:false; unknown arguments are rejected, never dropped. */
+export function closed<T extends z.ZodRawShape>(shape: T) {
+  return z.strictObject(shape);
+}
+/** Same, typed as a raw shape for registerAppTool (which forwards the schema object to the SDK unchanged). */
+export function closedShape<T extends z.ZodRawShape>(shape: T): T {
+  return z.strictObject(shape) as unknown as T;
+}
+/**
+ * MCP annotations for every registered tool. read: no change, repeatable. write: modifies a document
+ * (not idempotent). create: makes new documents or files without touching existing ones.
+ */
 export function toolMeta(title: string, mode: "read" | "write" | "create") {
   return {
     title,

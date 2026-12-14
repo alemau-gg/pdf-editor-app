@@ -197,7 +197,8 @@ test("Atomic rollback, dry run with live preview, aliases and optimistic conflic
     assert.equal(rejected.results[1].ok, false);
     assert.deepEqual(store.get(docId), doc);
     const malformed = await call(name, { docId, baseVersion: 1, ops: [add, { op: "wrong_op" }] }, true);
-    assert.equal(malformed.results[1].ok, false);
+    assert.equal(malformed.code, "invalid_args");
+    assert.equal(malformed.opIndex, 1);
     assert.deepEqual(store.get(docId), doc);
     const dry = await call(name, { docId, ops: [add], dryRun: true, preview: true });
     assert.ok(dry.image);
