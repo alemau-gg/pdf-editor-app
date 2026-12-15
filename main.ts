@@ -103,7 +103,7 @@ export function publicBaseUrl(req: Pick<Request, "headers"> & { protocol?: strin
 
 const EDITOR_BASE_SCRIPT_HASH = createHash("sha256").update('window.__CANVAS_BASE__="";').digest("base64");
 const EDITOR_CSP =
-  `default-src 'none'; script-src 'self' 'sha256-${EDITOR_BASE_SCRIPT_HASH}' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'`;
+  `default-src 'none'; script-src 'self' 'sha256-${EDITOR_BASE_SCRIPT_HASH}' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'`;
 const API_CSP = "default-src 'none'; frame-ancestors 'none'";
 const SSE_KEEPALIVE_MS = 25_000;
 
