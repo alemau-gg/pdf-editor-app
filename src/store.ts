@@ -1,3 +1,4 @@
+import { validGroupId } from "./grouping.ts";
 import { isDeepStrictEqual } from "node:util";
 export { VersionConflictError, MissingVersionError } from "./versions.ts";
 import { Versions, type RollbackOptions, type VersionEvent, checkVersion, clientId } from "./versions.ts";
@@ -288,6 +289,8 @@ export function validatePdfDoc(doc: unknown): asserts doc is PdfDoc {
         }
         if (
           (comp.replaces !== undefined && typeof comp.replaces !== "string") ||
+          !validGroupId(comp.groupId) ||
+          (comp.coverFor && comp.groupId !== undefined) ||
           (comp.coverFor !== undefined && typeof comp.coverFor !== "string") ||
           (comp.redact !== undefined && typeof comp.redact !== "boolean")
         )
