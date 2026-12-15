@@ -93,10 +93,11 @@ Configure behavior via environment variables (see `.env.example`):
 | `ALLOWED_HOSTS` | unset | Comma-separated allowlist of `Host[:port]` values accepted when deriving `PUBLIC_URL` from request headers |
 | `ALLOWED_ORIGINS` | unset | Comma-separated allowlist of additional CORS origins permitted for `/api` and `/mcp` (the server origin and `"null"` for sandboxed MCP iframes are always allowed) |
 | `RATE_LIMIT_MAX` | `60` (`/api` heavy) / `240` (`/mcp`) | Overrides the per-IP requests-per-minute limit on rate-limited endpoints |
+| `DOCUMENT_RETENTION` | `7d` | How long documents and design assets are kept after their last change. Whole number plus `m` (minutes), `h` (hours) or `d` (days), from `1m` to `365d` (e.g. `24h`, `30d`). Only real edits extend the time; viewing a document does not. An invalid value stops the server at startup. Download links last 15 minutes, or this value if shorter |
 | `DOC_STORE_MAX_BYTES` | `536870912` (512 MiB) | Max total memory for stored touch-up documents before oldest-first eviction |
 | `ASSET_STORE_MAX_BYTES` | `536870912` (512 MiB) | Max total memory for stored design-mode assets before oldest-first eviction |
 | `SNAPSHOT_STORE_MAX_BYTES` | `268435456` (256 MiB) | Max total memory for temporary download snapshots |
-| `MAX_SNAPSHOT_COUNT` | `200` | Max number of cached download snapshots (15-minute TTL) |
+| `MAX_SNAPSHOT_COUNT` | `200` | Max number of cached download snapshots (short-lived) |
 
 ## OCR
 
@@ -164,7 +165,7 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 - Guide text lives in `src/model-guides.ts`; run `pnpm sync:guides` after editing it to refresh `skills/pdf-editor/`.
 
 ### Key HTTP Routes
-- `GET /health` — Health check (`ok`)
+- `GET /health` — Health check (`status: "ok"` plus the active retention settings)
 - `GET /`, `GET /editor` — Standalone editor UI (`?asset=<id>` or `?doc=<id>`)
 - `POST /mcp`, `GET /mcp`, `DELETE /mcp` — MCP Streamable HTTP transport
 - `/api/assets/*` — Design-mode REST API (`POST /api/assets`, `GET /api/assets/:id`, `GET /api/assets/:id/version`, `GET /api/assets/:id/events` (SSE), `GET /api/assets/:id/background.pdf`, `PUT /api/assets/:id`, `POST /api/assets/:id/pages`, `GET /api/assets/:id/export.pdf`)
@@ -174,7 +175,7 @@ To bundle custom or corporate brand fonts in your own deployment, add the `.ttf`
 
 ## Limits
 
-- **In-memory storage**: Documents and assets expire after 7 days (15 minutes for download snapshots) and are bounded by the configured `*_MAX_BYTES` / `MAX_SNAPSHOT_COUNT` caps; restarting the server clears state.
+- **In-memory storage**: Documents and assets expire after `DOCUMENT_RETENTION` (default 7 days) without edits, and download links after 15 minutes (or less if retention is shorter) and are bounded by the configured `*_MAX_BYTES` / `MAX_SNAPSHOT_COUNT` caps; restarting the server clears state.
 - **File size caps**: 40 MB max per input/exported PDF; in `apply_asset_edits`, up to 10 MB per image, 20 images per call, and 40 MB total per call.
 - **OCR limits**: Up to 25 pages per call (`MAX_OCR_PAGES`), up to 200 pages inspected by `detectScannedPages` (`MAX_SCAN_INSPECT_PAGES`), no handwriting, non-Latin scripts are omitted, and complex multi-column newspaper layouts may be weaker.
 - **Design mode**:
